@@ -60,6 +60,12 @@ python_version = "3.9"
 strict = true
 follow_imports_for_stubs = true
 
+# pytest imports packaging, whose 26.4 release uses match statements that a
+# python_version = "3.9" check cannot parse.
+[[tool.mypy.overrides]]
+module = ["packaging", "packaging.*"]
+follow_imports = "skip"
+
 [[tool.mypy.overrides]]
 module = ["numpy", "numpy.*"]
 follow_imports = "skip"
