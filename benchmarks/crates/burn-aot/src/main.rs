@@ -131,7 +131,7 @@ fn run_sign(
             device,
         );
         let output = model.forward(input).into_data();
-        Ok(output.convert::<f32>().to_vec::<f32>()?)
+        Ok(output.convert::<f32>().try_to_vec::<f32>()?)
     })
 }
 
@@ -191,7 +191,7 @@ where
             device,
         );
         let output = forward(lhs, rhs).into_data();
-        Ok(output.convert::<f32>().to_vec::<f32>()?)
+        Ok(output.convert::<f32>().try_to_vec::<f32>()?)
     })
 }
 
@@ -228,7 +228,7 @@ fn run_matmul_add_relu(
             device,
         );
         let output = model.forward(lhs, rhs, bias).into_data();
-        Ok(output.convert::<f32>().to_vec::<f32>()?)
+        Ok(output.convert::<f32>().try_to_vec::<f32>()?)
     })
 }
 
@@ -260,7 +260,7 @@ fn run_tiny_cnn(
             device,
         );
         let output = model.forward(input).into_data();
-        Ok(output.convert::<f32>().to_vec::<f32>()?)
+        Ok(output.convert::<f32>().try_to_vec::<f32>()?)
     })
 }
 
@@ -293,7 +293,7 @@ fn run_mobilenet(
             device,
         );
         let output = model.forward(input).into_data();
-        Ok(output.convert::<f32>().to_vec::<f32>()?)
+        Ok(output.convert::<f32>().try_to_vec::<f32>()?)
     })
 }
 
