@@ -1,7 +1,9 @@
 //! Bounded ONNX Einsum execution through reductions and batched matrix multiplication.
 
+use std::collections::{BTreeMap, HashSet};
+
 use burn::tensor::Device;
-use onnx_ir::node::einsum::{EinsumNode, ParsedEinsum};
+use onnx_ir::{ArgType, Argument, node::einsum::EinsumNode};
 
 use super::{Env, resolve, shape};
 use crate::{DynTensor, Result, TynxError, Value};
@@ -13,9 +15,15 @@ pub(super) fn einsum(node: &EinsumNode, env: &Env, device: &Device) -> Result<Ve
             node.inputs.len()
         )));
     }
-    let parsed = ParsedEinsum::parse(&node.config.equation).map_err(|error| {
-        TynxError::UnsupportedOp(format!("Einsum '{}': {error}", node.config.equation))
-    })?;
+    let ranks = [
+        operand_rank(&node.inputs[0])?,
+        operand_rank(&node.inputs[1])?,
+    ];
+    let parsed = expand_ellipsis(&node.config.equation, ranks)
+        .and_then(|equation| ParsedEinsum::parse(&equation))
+        .map_err(|error| {
+            TynxError::UnsupportedOp(format!("Einsum '{}': {error}", node.config.equation))
+        })?;
     let left = resolve::at(env, &node.name, &node.inputs, 0, device)?.into_tensor()?;
     let right = resolve::at(env, &node.name, &node.inputs, 1, device)?.into_tensor()?;
     let output = execute_two(left, right, &parsed)?;
@@ -27,6 +35,181 @@ pub(super) fn einsum(node: &EinsumNode, env: &Env, device: &Device) -> Result<Ve
         )?]);
     }
     Ok(vec![Value::Tensor(output)])
+}
+
+fn operand_rank(argument: &Argument) -> Result<usize> {
+    match &argument.ty {
+        ArgType::Tensor(tensor) => Ok(tensor.rank),
+        ArgType::ScalarNative(_) | ArgType::ScalarTensor(_) => Ok(0),
+        other => Err(TynxError::TypeMismatch(format!(
+            "Einsum operand must be a tensor or scalar, got {other:?}"
+        ))),
+    }
+}
+
+/// Labels of a two-operand einsum equation without ellipsis or repeated input labels.
+struct ParsedEinsum {
+    lhs: Vec<char>,
+    rhs: Vec<char>,
+    output: Vec<char>,
+}
+
+impl ParsedEinsum {
+    /// Parse the explicit (`ij,jk->ik`) or implicit (`ij,jk`) form. The implicit output is the
+    /// alphabetically sorted set of labels that appear exactly once across the inputs.
+    fn parse(equation: &str) -> std::result::Result<Self, String> {
+        let equation: String = equation.chars().filter(|c| !c.is_whitespace()).collect();
+        if equation.contains("...") {
+            return Err("ellipsis is not supported".to_string());
+        }
+        let (inputs, output) = match equation.split_once("->") {
+            Some((inputs, output)) => (inputs, output.chars().collect()),
+            None => (
+                equation.as_str(),
+                singleton_labels(&equation.replace(',', "")),
+            ),
+        };
+        let terms: Vec<&str> = inputs.split(',').collect();
+        let [lhs, rhs] = terms.as_slice() else {
+            return Err(format!("expected exactly 2 inputs, got {}", terms.len()));
+        };
+        let lhs: Vec<char> = lhs.chars().collect();
+        let rhs: Vec<char> = rhs.chars().collect();
+        if let Some(c) = lhs
+            .iter()
+            .chain(&rhs)
+            .chain(&output)
+            .find(|c| !c.is_ascii_lowercase())
+        {
+            return Err(format!(
+                "invalid character '{c}'; only lowercase letters are allowed"
+            ));
+        }
+        if has_duplicates(&lhs) || has_duplicates(&rhs) {
+            return Err("repeated input labels (trace) are not supported".to_string());
+        }
+        if has_duplicates(&output) {
+            return Err("repeated output labels".to_string());
+        }
+        if let Some(c) = output.iter().find(|c| !lhs.contains(c) && !rhs.contains(c)) {
+            return Err(format!("output label '{c}' is not found in any input"));
+        }
+        Ok(Self { lhs, rhs, output })
+    }
+
+    fn select(&self, from_lhs: bool, in_other: bool, in_output: bool) -> Vec<char> {
+        let (labels, other) = if from_lhs {
+            (&self.lhs, &self.rhs)
+        } else {
+            (&self.rhs, &self.lhs)
+        };
+        labels
+            .iter()
+            .filter(|c| other.contains(c) == in_other && self.output.contains(c) == in_output)
+            .copied()
+            .collect()
+    }
+
+    fn batch_axes(&self) -> Vec<char> {
+        self.select(true, true, true)
+    }
+
+    fn contraction_axes(&self) -> Vec<char> {
+        self.select(true, true, false)
+    }
+
+    fn free_lhs_axes(&self) -> Vec<char> {
+        self.select(true, false, true)
+    }
+
+    fn free_rhs_axes(&self) -> Vec<char> {
+        self.select(false, false, true)
+    }
+
+    fn reduced_lhs_axes(&self) -> Vec<char> {
+        self.select(true, false, false)
+    }
+
+    fn reduced_rhs_axes(&self) -> Vec<char> {
+        self.select(false, false, false)
+    }
+}
+
+/// Replace each `...` with unused lowercase labels sized from the operand ranks. An implicit
+/// equation becomes explicit, with the ellipsis labels leading the output as ONNX specifies.
+fn expand_ellipsis(equation: &str, ranks: [usize; 2]) -> std::result::Result<String, String> {
+    let equation: String = equation.chars().filter(|c| !c.is_whitespace()).collect();
+    if !equation.contains("...") {
+        return Ok(equation);
+    }
+    let (inputs, output) = match equation.split_once("->") {
+        Some((inputs, output)) => (inputs, Some(output)),
+        None => (equation.as_str(), None),
+    };
+    let terms: Vec<&str> = inputs.split(',').collect();
+    if terms.len() != ranks.len() {
+        return Err(format!(
+            "{} input terms but {} input tensors",
+            terms.len(),
+            ranks.len()
+        ));
+    }
+
+    let mut ellipsis_rank = None;
+    for (term, &rank) in terms.iter().zip(&ranks) {
+        if term.contains("...") {
+            let explicit = term.len() - 3;
+            let width = rank.checked_sub(explicit).ok_or_else(|| {
+                format!("term '{term}' has {explicit} explicit labels but input has rank {rank}")
+            })?;
+            if ellipsis_rank.is_some_and(|previous| previous != width) {
+                return Err("inconsistent ellipsis dimensions".to_string());
+            }
+            ellipsis_rank = Some(width);
+        }
+    }
+    let Some(width) = ellipsis_rank else {
+        return Ok(equation);
+    };
+
+    let used: HashSet<char> = equation.chars().filter(char::is_ascii_lowercase).collect();
+    let available: Vec<char> = ('a'..='z').filter(|c| !used.contains(c)).collect();
+    if available.len() < width {
+        return Err(format!(
+            "not enough free labels for {width} ellipsis dimensions"
+        ));
+    }
+    let labels: String = available[..width].iter().collect();
+    let output = match output {
+        Some(output) => output.to_string(),
+        None => {
+            let expanded = terms
+                .iter()
+                .map(|term| term.replace("...", &labels))
+                .collect::<String>();
+            format!(
+                "{labels}{}",
+                singleton_labels(&expanded).into_iter().collect::<String>()
+            )
+        }
+    };
+    Ok(format!("{inputs}->{output}").replace("...", &labels))
+}
+
+fn singleton_labels(labels: &str) -> Vec<char> {
+    let mut counts = BTreeMap::new();
+    for c in labels.chars() {
+        *counts.entry(c).or_insert(0_usize) += 1;
+    }
+    counts
+        .into_iter()
+        .filter_map(|(c, count)| (count == 1).then_some(c))
+        .collect()
+}
+
+fn has_duplicates(labels: &[char]) -> bool {
+    let mut seen = HashSet::new();
+    labels.iter().any(|c| !seen.insert(c))
 }
 
 fn label_permutation(current: &[char], desired: &[char]) -> Result<Vec<usize>> {

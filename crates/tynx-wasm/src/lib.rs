@@ -84,7 +84,7 @@ impl WasmSession {
             return Err(js_error("model output is not a floating-point tensor"));
         };
         let data = tensor_data(output).await?;
-        data.convert::<f32>().to_vec::<f32>().map_err(js_error)
+        data.convert::<f32>().try_to_vec::<f32>().map_err(js_error)
     }
 }
 

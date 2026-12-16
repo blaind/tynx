@@ -582,7 +582,7 @@ fn resolve_value<N: NodeInputs>(
         if matches!(input.ty, ArgType::Shape(_)) {
             return Ok(Value::Shape(data.iter::<i64>().collect()));
         }
-        let rank = data.shape.len();
+        let rank = data.rank();
         return Value::from_tensor_data(data, rank, device);
     }
     let name = if input.name.is_empty() {

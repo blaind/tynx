@@ -885,7 +885,7 @@ fn argument_shape(argument: &Argument) -> Option<Vec<usize>> {
     argument
         .ty
         .static_shape_known()
-        .or_else(|| argument.value().map(|value| value.shape.to_vec()))
+        .or_else(|| argument.value().map(|value| value.shape().to_vec()))
 }
 
 fn role_proposal(node: &Node, input_index: usize) -> RoleProposal {

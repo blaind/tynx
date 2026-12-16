@@ -7,7 +7,7 @@ use tynx::{
         node::{
             arithmetic::{AddNodeBuilder, MulNodeBuilder, SubNodeBuilder},
             matmul::MatMulNodeBuilder,
-            reduce::{ReduceConfig, ReduceMeanNodeBuilder},
+            reduce::{ReduceAxes, ReduceConfig, ReduceMeanNodeBuilder},
             relu::ReluNodeBuilder,
         },
     },
@@ -19,8 +19,8 @@ fn tensor(values: Vec<f32>, dims: &[usize], device: &Device) -> DynTensor {
 
 fn assert_tensor_close(actual: DynTensor, expected: DynTensor) {
     assert_eq!(actual.dims(), expected.dims());
-    let actual = actual.into_data().to_vec::<f32>().unwrap();
-    let expected = expected.into_data().to_vec::<f32>().unwrap();
+    let actual = actual.into_data().try_to_vec::<f32>().unwrap();
+    let expected = expected.into_data().try_to_vec::<f32>().unwrap();
     assert_eq!(actual.len(), expected.len());
     for (index, (actual, expected)) in actual.into_iter().zip(expected).enumerate() {
         assert!(
@@ -127,8 +127,9 @@ fn eager_mse_primitives_match_equivalent_onnx_nodes() {
             .input_tensor("squared", 2, DType::F32)
             .output_tensor("loss", 2, DType::F32)
             .config(ReduceConfig {
-                dims: vec![0, 1],
+                axes: ReduceAxes::Static(vec![0, 1]),
                 keepdims: true,
+                noop_with_empty_axes: false,
             })
             .build(),
     );

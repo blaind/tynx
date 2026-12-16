@@ -68,10 +68,8 @@ fn backward_parameters<'a>(
             loss.dims()
         )));
     }
-    // This pinned Burn revision exposes leaf `require_grad` but not the underlying tensor's
-    // `is_tracked` state. Derived tracked losses and detached losses both report false, while Burn
-    // panics for the latter. Contain that backend precondition at this Rust facade boundary until
-    // a public graph-membership query is available.
+    // Burn panics when backward starts outside a recorded graph, as a detached loss does, or
+    // reaches consumed intermediates. Contain that precondition at this Rust facade boundary.
     let gradients = catch_unwind(AssertUnwindSafe(|| loss.backward())).map_err(|_| {
         TynxError::TypeMismatch(
             "backward requires a loss attached to an autodiff graph".to_string(),

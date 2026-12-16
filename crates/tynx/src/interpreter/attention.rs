@@ -100,10 +100,12 @@ pub(super) fn attention(node: &AttentionNode, env: &Env, device: &Device) -> Res
         outputs.push(Value::Tensor(present_value));
     }
     if node.outputs.len() >= 4 {
+        // onnx-ir names modes 1 and 2 after the onnx >= 1.22 order (softcap before mask). Tynx
+        // applies the mask first, so mode 1 is the masked product and mode 2 the soft-capped one.
         let qk = match node.config.qk_matmul_output_mode {
             QkOutputMode::Matmul => qk_matmul,
-            QkOutputMode::MatmulPlusAttentionMask => qk_with_mask,
-            QkOutputMode::MatmulAfterSoftcap => qk_after_softcap,
+            QkOutputMode::MatmulAfterSoftcap => qk_with_mask,
+            QkOutputMode::MatmulPlusAttentionMask => qk_after_softcap,
             QkOutputMode::MatmulAfterSoftmax => qk_after_softmax,
         };
         outputs.push(Value::Tensor(qk));

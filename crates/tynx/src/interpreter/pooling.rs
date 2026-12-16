@@ -9,7 +9,7 @@ use burn::tensor::{
         max_pool1d as burn_max_pool1d, max_pool1d_with_indices, max_pool2d as burn_max_pool2d,
         max_pool2d_with_indices,
     },
-    ops::{ConvOptions, PadMode},
+    ops::{ConvOptions, MaxPoolOptions, PadMode},
 };
 use onnx_ir::{
     ModelProto, Node,
@@ -17,8 +17,8 @@ use onnx_ir::{
     node::{
         avg_pool1d::AveragePool1dNode, avg_pool2d::AveragePool2dNode,
         avg_pool3d::AveragePool3dNode, global_avg_pool::GlobalAveragePoolNode,
-        lp_pool1d::LpPool1dNode, lp_pool2d::LpPool2dNode, max_pool1d::MaxPool1dNode,
-        max_pool2d::MaxPool2dNode, max_pool3d::MaxPool3dNode, unsupported::GlobalMaxPoolNode,
+        global_max_pool::GlobalMaxPoolNode, lp_pool1d::LpPool1dNode, lp_pool2d::LpPool2dNode,
+        max_pool1d::MaxPool1dNode, max_pool2d::MaxPool2dNode, max_pool3d::MaxPool3dNode,
     },
 };
 use protobuf::Message;
@@ -319,11 +319,13 @@ pub(super) fn max_pool1d(node: &MaxPool1dNode, env: &Env, device: &Device) -> Re
         }
         let (output, indices) = max_pool1d_with_indices(
             input,
-            node.config.kernel_size,
-            node.config.stride,
-            left,
-            node.config.dilation,
-            node.config.ceil_mode,
+            MaxPoolOptions {
+                kernel_size: [node.config.kernel_size],
+                stride: [node.config.stride],
+                padding: [(left, left)],
+                dilation: [node.config.dilation],
+                ceil_mode: node.config.ceil_mode,
+            },
         );
         let [batch, channels, length] = dims;
         let indices_device = indices.device();
@@ -348,11 +350,13 @@ pub(super) fn max_pool1d(node: &MaxPool1dNode, env: &Env, device: &Device) -> Re
     );
     let output = burn_max_pool1d(
         input.pad(padding, PadMode::Constant(f32::NEG_INFINITY)),
-        node.config.kernel_size,
-        node.config.stride,
-        0,
-        node.config.dilation,
-        false,
+        MaxPoolOptions {
+            kernel_size: [node.config.kernel_size],
+            stride: [node.config.stride],
+            padding: [(0, 0)],
+            dilation: [node.config.dilation],
+            ceil_mode: false,
+        },
     );
     Ok(vec![restore_max_pool(DynTensor::R3(output), integer_dtype)])
 }
@@ -379,11 +383,13 @@ pub(super) fn max_pool2d(node: &MaxPool2dNode, env: &Env, device: &Device) -> Re
         }
         let (output, indices) = max_pool2d_with_indices(
             input,
-            node.config.kernel_size,
-            node.config.strides,
-            [top, left],
-            node.config.dilation,
-            node.config.ceil_mode,
+            MaxPoolOptions {
+                kernel_size: node.config.kernel_size,
+                stride: node.config.strides,
+                padding: [(top, top), (left, left)],
+                dilation: node.config.dilation,
+                ceil_mode: node.config.ceil_mode,
+            },
         );
         let [batch, channels, height, width] = dims;
         let indices_device = indices.device();
@@ -416,11 +422,13 @@ pub(super) fn max_pool2d(node: &MaxPool2dNode, env: &Env, device: &Device) -> Re
     );
     let output = burn_max_pool2d(
         input.pad(padding, PadMode::Constant(f32::NEG_INFINITY)),
-        node.config.kernel_size,
-        node.config.strides,
-        [0; 2],
-        node.config.dilation,
-        false,
+        MaxPoolOptions {
+            kernel_size: node.config.kernel_size,
+            stride: node.config.strides,
+            padding: [(0, 0); 2],
+            dilation: node.config.dilation,
+            ceil_mode: false,
+        },
     );
     Ok(vec![restore_max_pool(DynTensor::R4(output), integer_dtype)])
 }
@@ -445,11 +453,13 @@ pub(super) fn max_pool3d(node: &MaxPool3dNode, env: &Env, device: &Device) -> Re
     let spatial = input.reshape([batch * channels * depth, 1, height, width]);
     let spatial = burn_max_pool2d(
         spatial,
-        [node.config.kernel_size[1], node.config.kernel_size[2]],
-        [node.config.strides[1], node.config.strides[2]],
-        [0; 2],
-        [node.config.dilation[1], node.config.dilation[2]],
-        false,
+        MaxPoolOptions {
+            kernel_size: [node.config.kernel_size[1], node.config.kernel_size[2]],
+            stride: [node.config.strides[1], node.config.strides[2]],
+            padding: [(0, 0); 2],
+            dilation: [node.config.dilation[1], node.config.dilation[2]],
+            ceil_mode: false,
+        },
     );
     let [_, _, out_height, out_width] = spatial.dims();
     let depth_lines = spatial
@@ -458,11 +468,13 @@ pub(super) fn max_pool3d(node: &MaxPool3dNode, env: &Env, device: &Device) -> Re
         .reshape([batch * channels * out_height * out_width, 1, depth]);
     let depth_lines = burn_max_pool1d(
         depth_lines,
-        node.config.kernel_size[0],
-        node.config.strides[0],
-        0,
-        node.config.dilation[0],
-        false,
+        MaxPoolOptions {
+            kernel_size: [node.config.kernel_size[0]],
+            stride: [node.config.strides[0]],
+            padding: [(0, 0)],
+            dilation: [node.config.dilation[0]],
+            ceil_mode: false,
+        },
     );
     let out_depth = depth_lines.dims()[2];
     let output = depth_lines
@@ -517,7 +529,7 @@ pub(super) fn lp_pool1d(node: &LpPool1dNode, env: &Env, device: &Device) -> Resu
         &node.config.auto_pad,
         node.config.ceil_mode,
     );
-    let p = node.config.p as f64;
+    let p = node.config.p;
     let sum = grouped_sum_pool1d(
         input.abs().powf_scalar(p),
         node.config.kernel_size,
@@ -540,7 +552,7 @@ pub(super) fn lp_pool2d(node: &LpPool2dNode, env: &Env, device: &Device) -> Resu
         &node.config.auto_pad,
         node.config.ceil_mode,
     );
-    let p = node.config.p as f64;
+    let p = node.config.p;
     let sum = grouped_sum_pool2d(
         input.abs().powf_scalar(p),
         node.config.kernel_size,
@@ -822,7 +834,7 @@ mod tests {
                 1,
                 false,
                 AutoPad::NotSet,
-                2,
+                2.0,
             ))
             .build();
         let device = Device::default();

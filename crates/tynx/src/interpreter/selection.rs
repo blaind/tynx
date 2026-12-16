@@ -11,6 +11,9 @@ use super::{Env, gather, resolve, shape};
 use crate::{DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value};
 
 pub(super) fn topk(node: &TopKNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
+    if !node.config.largest {
+        return Err(TynxError::UnsupportedOp("TopK with largest=0".to_string()));
+    }
     let input = resolve::first(env, &node.name, &node.inputs, device)?;
     let dims = shape::value_dims(&input);
     let axis_size = *dims.get(node.config.axis).ok_or_else(|| {

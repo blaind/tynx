@@ -55,6 +55,7 @@ fn input_value(
 ) -> Result<f64> {
     match input {
         RangeInput::Static(value) => Ok(*value as f64),
+        RangeInput::StaticFloat(value) => Ok(*value),
         RangeInput::Runtime(reference) => {
             let value = resolve::at(env, node_name, inputs, reference.input_index, device)?;
             match value {

@@ -23,7 +23,7 @@ tynx-train = { path = "../tynx-train" }
 
 [dev-dependencies]
 pollster = "0.4"
-wgpu = { version = "=29.0.3", default-features = false, features = ["noop"] }
+wgpu = { version = "=30.0.1", default-features = false, features = ["noop"] }
 
 [features]
 default = ["extension-module", "abi3"]
