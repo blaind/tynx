@@ -1,0 +1,220 @@
+From e4db02e66364761d7a6e4fe5da693d3f99ab475d Mon Sep 17 00:00:00 2001
+From: Mika Vatanen <blaind@blaind.net>
+Date: Wed, 16 Dec 2026 19:42:12 +0200
+Subject: [PATCH 3/3] fix(wgpu): refuse external buffers that reads or writes
+ could not copy
+
+A handle over an external buffer without COPY_SRC panicked the device
+thread with a wgpu validation error on its first read, which copies the
+buffer into a staging buffer; one without COPY_DST did the same on a
+write. Registration now requires STORAGE, COPY_SRC and COPY_DST and
+refuses the view with `IoError::InvalidResource`, naming the usages it
+lacks.
+
+The device-address check moves after the view checks, so a refusal
+names the same reason whichever compiler the device uses.
+---
+ crates/cubecl-wgpu/src/compute/storage.rs   | 37 +++++----
+ crates/cubecl-wgpu/tests/external_buffer.rs | 87 +++++++++++++++------
+ 2 files changed, 84 insertions(+), 40 deletions(-)
+
+diff --git a/crates/cubecl-wgpu/src/compute/storage.rs b/crates/cubecl-wgpu/src/compute/storage.rs
+index 4514d967..adcf8227 100644
+--- a/crates/cubecl-wgpu/src/compute/storage.rs
++++ b/crates/cubecl-wgpu/src/compute/storage.rs
+@@ -5,6 +5,12 @@ use cubecl_server::storage::{ComputeStorage, StorageHandle, StorageId, StorageUt
+ use std::{any::Any, num::NonZeroU64, ptr::NonNull, sync::Arc};
+ use wgpu::BufferUsages;
+ 
++/// The usages an external buffer needs: kernels bind it, reads copy out of it and writes copy
++/// into it.
++const EXTERNAL_USAGES: BufferUsages = BufferUsages::STORAGE
++    .union(BufferUsages::COPY_SRC)
++    .union(BufferUsages::COPY_DST);
++
+ /// Minimum buffer size in bytes. The WebGPU spec requires buffer sizes > 0, and shaders
+ /// declare typed arrays (e.g. `array<vec4<f32>>`) that impose a minimum binding size.
+ /// 32 bytes covers the largest possible binding type (`vec4<f64>`).
+@@ -84,9 +90,9 @@ impl WgpuResource {
+     /// with [`Client::register_external`](cubecl_server::client::Client::register_external).
+     ///
+     /// The buffer must come from the client's [`wgpu::Device`] and have
+-    /// [`STORAGE`](BufferUsages::STORAGE) usage, and `offset` must be a multiple of the device's
+-    /// memory alignment. Reading the handle also needs [`COPY_SRC`](BufferUsages::COPY_SRC), and
+-    /// writing it [`COPY_DST`](BufferUsages::COPY_DST).
++    /// [`STORAGE`](BufferUsages::STORAGE), [`COPY_SRC`](BufferUsages::COPY_SRC) and
++    /// [`COPY_DST`](BufferUsages::COPY_DST) usage, for kernels, reads and writes, and `offset`
++    /// must be a multiple of the device's memory alignment.
+     ///
+     /// Where kernels address buffers by device address (the SPIR-V compiler), a view without one
+     /// is refused: set [`address`](Self::address) to the buffer's device address.
+@@ -223,17 +229,11 @@ impl ComputeStorage for WgpuStorage {
+         if size == 0 {
+             return Err(invalid("an external buffer view must not be empty".into()));
+         }
+-        if !buffer.usage().contains(BufferUsages::STORAGE) {
+-            return Err(invalid("an external buffer needs STORAGE usage".into()));
+-        }
+-        // SPIR-V kernels reach every buffer through its device address, which a buffer wgpu
+-        // allocated does not have.
+-        if self.vk_storage && address.is_none() {
+-            return Err(invalid(
+-                "kernels on this device address buffers by device address, which the external \
+-                 buffer does not carry"
+-                    .into(),
+-            ));
++        let missing = EXTERNAL_USAGES.difference(buffer.usage());
++        if !missing.is_empty() {
++            return Err(invalid(format!(
++                "an external buffer needs {EXTERNAL_USAGES:?} usage, and lacks {missing:?}"
++            )));
+         }
+         if !offset.is_multiple_of(self.mem_alignment as u64) {
+             return Err(invalid(format!(
+@@ -260,6 +260,15 @@ impl ComputeStorage for WgpuStorage {
+                 buffer.size()
+             )));
+         }
++        // SPIR-V kernels reach every buffer through its device address, which a buffer wgpu
++        // allocated does not have.
++        if self.vk_storage && address.is_none() {
++            return Err(invalid(
++                "kernels on this device address buffers by device address, which the external \
++                 buffer does not carry"
++                    .into(),
++            ));
++        }
+ 
+         let id = StorageId::new();
+         self.external.insert(
+diff --git a/crates/cubecl-wgpu/tests/external_buffer.rs b/crates/cubecl-wgpu/tests/external_buffer.rs
+index c8d68f27..46be23ed 100644
+--- a/crates/cubecl-wgpu/tests/external_buffer.rs
++++ b/crates/cubecl-wgpu/tests/external_buffer.rs
+@@ -25,6 +25,10 @@ const LEN: usize = 64;
+ const VIEW: u64 = (LEN * size_of::<f32>()) as u64;
+ /// A multiple of every storage offset alignment WebGPU allows.
+ const OFFSET: u64 = 256;
++/// What an external buffer needs: kernels bind it, reads copy out of it, writes copy into it.
++const USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
++    .union(wgpu::BufferUsages::COPY_SRC)
++    .union(wgpu::BufferUsages::COPY_DST);
+ 
+ static SETUP: LazyLock<WgpuSetup> = LazyLock::new(|| {
+     cubecl_wgpu::try_init_setup::<AutoGraphicsApi>(
+@@ -123,11 +127,7 @@ fn a_registered_buffer_is_read_and_written_in_place() {
+ 
+     // A view in the middle of the owner's buffer, which the runtime must leave alone around it.
+     let size = OFFSET + VIEW + OFFSET;
+-    let buffer = buffer(
+-        setup,
+-        size,
+-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+-    );
++    let buffer = buffer(setup, size, USAGE);
+     let mut owned = vec![-1.0f32; size as usize / size_of::<f32>()];
+     let view = OFFSET as usize / size_of::<f32>()..(OFFSET + VIEW) as usize / size_of::<f32>();
+     for (i, value) in owned[view.clone()].iter_mut().enumerate() {
+@@ -215,11 +215,7 @@ fn a_registered_buffer_is_read_and_written_in_place() {
+ fn a_released_buffer_goes_back_with_its_retention() {
+     let (setup, device) = runtime();
+     let client = <WgpuRuntime>::client(&device);
+-    let buffer = buffer(
+-        setup,
+-        VIEW,
+-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+-    );
++    let buffer = buffer(setup, VIEW, USAGE);
+     if refused_without_address(&client, &buffer) {
+         return;
+     }
+@@ -274,31 +270,70 @@ fn a_released_buffer_goes_back_with_its_retention() {
+ fn an_invalid_view_is_refused() {
+     let (setup, device) = runtime();
+     let client = <WgpuRuntime>::client(&device);
+-    let storage = buffer(setup, 2 * OFFSET, wgpu::BufferUsages::STORAGE);
+-    let copy_only = buffer(setup, 2 * OFFSET, wgpu::BufferUsages::COPY_DST);
++    let usable = buffer(setup, 2 * OFFSET, USAGE);
++    let without = |usage: wgpu::BufferUsages| buffer(setup, 2 * OFFSET, USAGE.difference(usage));
+     // Two bytes past the offset: a view of both binds a whole word.
+-    let short = buffer(setup, OFFSET + 2, wgpu::BufferUsages::STORAGE);
++    let short = buffer(setup, OFFSET + 2, USAGE);
+ 
++    // Without COPY_SRC a read, and without COPY_DST a write, would fail inside wgpu, on the
++    // device thread: both are refused here instead.
+     let views = [
+-        ("empty", storage.clone(), 0, 0),
+-        ("no storage usage", copy_only, 0, VIEW),
+-        ("misaligned offset", storage.clone(), 4, VIEW),
+-        ("past the end", storage, OFFSET, 2 * OFFSET),
+-        ("rounded past the end", short, OFFSET, 2),
++        ("empty", usable.clone(), 0, 0, "must not be empty"),
++        (
++            "no STORAGE",
++            without(wgpu::BufferUsages::STORAGE),
++            0,
++            VIEW,
++            "lacks BufferUsages(STORAGE)",
++        ),
++        (
++            "no COPY_SRC",
++            without(wgpu::BufferUsages::COPY_SRC),
++            0,
++            VIEW,
++            "lacks BufferUsages(COPY_SRC)",
++        ),
++        (
++            "no COPY_DST",
++            without(wgpu::BufferUsages::COPY_DST),
++            0,
++            VIEW,
++            "lacks BufferUsages(COPY_DST)",
++        ),
++        (
++            "misaligned offset",
++            usable.clone(),
++            4,
++            VIEW,
++            "not a multiple",
++        ),
++        (
++            "past the end",
++            usable,
++            OFFSET,
++            2 * OFFSET,
++            "exceeds the buffer",
++        ),
++        (
++            "rounded past the end",
++            short,
++            OFFSET,
++            2,
++            "exceeds the buffer",
++        ),
+     ];
+-    for (case, buffer, offset, size) in views {
++    for (case, buffer, offset, size, why) in views {
+         let lease = Arc::new(Lease);
+         let retained = Arc::downgrade(&lease);
+         let result = client.register_external::<Server>(
+             WgpuResource::from_external_buffer_with_retention(buffer, offset, size, lease),
+         );
+-        assert!(
+-            matches!(
+-                result,
+-                Err(ServerError::Io(IoError::InvalidResource { .. }))
+-            ),
+-            "{case}: {result:?}"
+-        );
++        match result {
++            Err(ServerError::Io(IoError::InvalidResource { reason, .. })) => {
++                assert!(reason.to_string().contains(why), "{case}: {reason}")
++            }
++            other => panic!("{case}: {other:?}"),
++        }
+         assert!(retained.upgrade().is_none(), "{case}: nothing kept");
+     }
+ 
+-- 
+2.53.0
+

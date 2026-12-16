@@ -1,13 +1,13 @@
 # CubeCL external WGPU patch series
 
-These two patches are the reviewable source record for the CubeCL change Tynx's
+These three patches are the reviewable source record for the CubeCL change Tynx's
 `external-wgpu` adapter needs: registering a buffer another wgpu user allocated
 as a CubeCL handle. Applied in lexical order to CubeCL `v0.11.4`
 (`d092bd99`), they produce the tree of the `feat/external-wgpu-buffers-0.11`
 branch:
 
 ```text
-b2e3996d30accdd1546e6dae06f9f87d38b725a7
+318dcd4ced08b08062c24d6ed2792c7fe55bda4d
 ```
 
 Tynx builds do not apply these files. The workspace `[patch.crates-io]` table
@@ -26,7 +26,8 @@ cargo xtask external-wgpu check
 cargo xtask external-wgpu test
 ```
 
-The adapter remains gated by Tynx's `external-wgpu` and `wgpu` features. It
+The adapter remains gated by Tynx's `external-wgpu` and `wgpu` features. CubeCL
+refuses an engine buffer without `STORAGE`, `COPY_SRC` and `COPY_DST` usage. It
 needs CubeCL's WGSL compiler: SPIR-V kernels address buffers by device address,
 which an engine-allocated buffer does not carry, so builds that also enable
 `vulkan` reject adoption on Vulkan adapters that run SPIR-V. The xtask verifies
