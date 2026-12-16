@@ -8,8 +8,10 @@ use serde::Deserialize;
 
 const CUBECL_VERSION: &str = "0.11.4";
 const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
+/// The CubeCL v0.11.4 fork commit that adds external WGPU buffer registration.
+const CUBECL_SOURCE: &str = "git+https://github.com/blaind/cubecl?rev=4e4edd77204747574f5ef0b1619e5ef5ac56781e#4e4edd77204747574f5ef0b1619e5ef5ac56781e";
 
-/// Every crate of the CubeCL workspace in the graph, all patched to the local checkout.
+/// Every crate of the CubeCL workspace in the graph, all patched to the fork commit.
 const CUBECL_CRATES: &[&str] = &[
     "cubecl",
     "cubecl-common",
@@ -132,7 +134,7 @@ fn verify_topology(root: &Path) -> Result<(), String> {
     verify_lockfile(&lockfile)?;
 
     println!(
-        "external-WGPU topology verified: {} CubeCL {CUBECL_VERSION} packages from the local checkout; {} crates.io WGPU-family packages",
+        "external-WGPU topology verified: {} CubeCL {CUBECL_VERSION} packages from the patched fork; {} crates.io WGPU-family packages",
         CUBECL_CRATES.len(),
         WGPU_CRATES.len()
     );
@@ -154,9 +156,9 @@ fn verify_lockfile(lockfile: &Lockfile) -> Result<(), String> {
             ));
         }
         let package = packages[0];
-        if package.version != CUBECL_VERSION || package.source.is_some() {
+        if package.version != CUBECL_VERSION || package.source.as_deref() != Some(CUBECL_SOURCE) {
             return Err(format!(
-                "{name} resolves as {} from {}, expected {CUBECL_VERSION} from the local CubeCL checkout",
+                "{name} resolves as {} from {}, expected {CUBECL_VERSION} from {CUBECL_SOURCE}",
                 package.version,
                 package.source.as_deref().unwrap_or("<workspace/path>")
             ));
@@ -270,7 +272,7 @@ mod tests {
             .map(|name| Package {
                 name: (*name).to_string(),
                 version: CUBECL_VERSION.to_string(),
-                source: None,
+                source: Some(CUBECL_SOURCE.to_string()),
             })
             .collect::<Vec<_>>();
         package.extend(CUBECL_EXTERNAL_CRATES.iter().map(|name| Package {
@@ -303,7 +305,7 @@ mod tests {
 
         let error = verify_lockfile(&lockfile).unwrap_err();
 
-        assert!(error.contains("expected 0.11.4 from the local CubeCL checkout"));
+        assert!(error.contains("expected 0.11.4 from git+https://github.com/blaind/cubecl"));
     }
 
     #[test]

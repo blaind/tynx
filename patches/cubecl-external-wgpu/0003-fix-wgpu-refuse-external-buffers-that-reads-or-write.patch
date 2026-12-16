@@ -1,7 +1,7 @@
 From e4db02e66364761d7a6e4fe5da693d3f99ab475d Mon Sep 17 00:00:00 2001
 From: Mika Vatanen <blaind@blaind.net>
 Date: Wed, 16 Dec 2026 19:42:12 +0200
-Subject: [PATCH 3/3] fix(wgpu): refuse external buffers that reads or writes
+Subject: [PATCH 3/5] fix(wgpu): refuse external buffers that reads or writes
  could not copy
 
 A handle over an external buffer without COPY_SRC panicked the device
@@ -215,6 +215,3 @@ index c8d68f27..46be23ed 100644
          assert!(retained.upgrade().is_none(), "{case}: nothing kept");
      }
  
--- 
-2.53.0
-

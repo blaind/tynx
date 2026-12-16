@@ -1,0 +1,77 @@
+From 4e4edd77204747574f5ef0b1619e5ef5ac56781e Mon Sep 17 00:00:00 2001
+From: Mika Vatanen <blaind@blaind.net>
+Date: Wed, 16 Dec 2026 20:31:55 +0200
+Subject: [PATCH 5/5] fix(wgpu): pick timing and plane support from the
+ device's features
+
+The runtime chose device timing when the adapter offered timestamp
+queries, but a setup registered through `init_device` enables whatever
+its owner requested, often less. On a device without TIMESTAMP_QUERY
+the first profile created a timestamp query set, a validation error
+that panicked the device thread.
+
+Read the features from the device instead. A device CubeCL requests
+enables every adapter feature it uses, so nothing changes there; plane
+operations, read from the same set, are now advertised only where the
+device enabled subgroups.
+---
+ crates/cubecl-wgpu/src/runtime.rs           |  4 +++-
+ crates/cubecl-wgpu/tests/external_device.rs | 26 +++++++++++++++++++++
+ 2 files changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/crates/cubecl-wgpu/src/runtime.rs b/crates/cubecl-wgpu/src/runtime.rs
+index 0410bdf4..f6d58025 100644
+--- a/crates/cubecl-wgpu/src/runtime.rs
++++ b/crates/cubecl-wgpu/src/runtime.rs
+@@ -752,7 +752,9 @@ fn try_create_server<C: WgpuCompiler>(
+ 
+     let mut compilation_options = Default::default();
+ 
+-    let features = setup.adapter.features();
++    // What the device enabled, which on a setup its owner requested can be less than the adapter
++    // offers: a timestamp query on a device without them is a validation error.
++    let features = setup.device.features();
+ 
+     let time_measurement = if features.contains(wgpu::Features::TIMESTAMP_QUERY) {
+         TimingMethod::Device
+diff --git a/crates/cubecl-wgpu/tests/external_device.rs b/crates/cubecl-wgpu/tests/external_device.rs
+index c6dbdf39..e4394472 100644
+--- a/crates/cubecl-wgpu/tests/external_device.rs
++++ b/crates/cubecl-wgpu/tests/external_device.rs
+@@ -9,6 +9,7 @@
+ 
+ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+ 
++use cubecl_common::profile::TimingMethod;
+ use cubecl_core as cubecl;
+ use cubecl_core::prelude::*;
+ use cubecl_environment::future::block_on;
+@@ -108,3 +109,28 @@ fn only_a_registered_setup_is_reported_lost() {
+     let unregistered = WgpuDevice::new(WgpuDeviceKind::Existing(u32::MAX));
+     assert!(!report_device_lost(&unregistered, "lost"));
+ }
++
++#[test]
++fn a_device_without_timestamp_queries_is_timed_on_the_host() {
++    // The adapter can time on the device; the device its owner requested does not enable it.
++    let adapter = SETUP.adapter.clone();
++    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
++        required_limits: adapter.limits(),
++        ..Default::default()
++    }))
++    .expect("a device without optional features");
++    assert!(!device.features().contains(wgpu::Features::TIMESTAMP_QUERY));
++
++    let device = init_device(
++        WgpuSetup {
++            instance: SETUP.instance.clone(),
++            backend: adapter.get_info().backend,
++            adapter,
++            device,
++            queue,
++        },
++        RuntimeOptions::default(),
++    );
++    let client = <WgpuRuntime>::client(&device);
++    assert_eq!(client.properties().timing_method, TimingMethod::System);
++}

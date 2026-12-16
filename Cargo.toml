@@ -31,26 +31,26 @@ todo = "deny"
 unimplemented = "deny"
 
 # External WGPU buffer registration is not in a CubeCL release yet. Until it is, every CubeCL
-# crate resolves to a checkout of CubeCL v0.11.4 with that change, beside this repository.
+# crate resolves to CubeCL v0.11.4 with that change (patches/cubecl-external-wgpu/).
 [patch.crates-io]
-cubecl = { path = "../cubecl-upstream/crates/cubecl" }
-cubecl-common = { path = "../cubecl-upstream/crates/cubecl-common" }
-cubecl-core = { path = "../cubecl-upstream/crates/cubecl-core" }
-cubecl-cpp = { path = "../cubecl-upstream/crates/cubecl-cpp" }
-cubecl-cpu = { path = "../cubecl-upstream/crates/cubecl-cpu" }
-cubecl-cuda = { path = "../cubecl-upstream/crates/cubecl-cuda" }
-cubecl-environment = { path = "../cubecl-upstream/crates/cubecl-environment" }
-cubecl-hip = { path = "../cubecl-upstream/crates/cubecl-hip" }
-cubecl-ir = { path = "../cubecl-upstream/crates/cubecl-ir" }
-cubecl-llvm = { path = "../cubecl-upstream/crates/cubecl-llvm" }
-cubecl-macros = { path = "../cubecl-upstream/crates/cubecl-macros" }
-cubecl-macros-internal = { path = "../cubecl-upstream/crates/cubecl-macros-internal" }
-cubecl-metal = { path = "../cubecl-upstream/crates/cubecl-metal" }
-cubecl-monitoring = { path = "../cubecl-upstream/crates/cubecl-monitoring" }
-cubecl-opt = { path = "../cubecl-upstream/crates/cubecl-opt" }
-cubecl-runtime = { path = "../cubecl-upstream/crates/cubecl-runtime" }
-cubecl-server = { path = "../cubecl-upstream/crates/cubecl-server" }
-cubecl-spirv = { path = "../cubecl-upstream/crates/cubecl-spirv" }
-cubecl-std = { path = "../cubecl-upstream/crates/cubecl-std" }
-cubecl-wgpu = { path = "../cubecl-upstream/crates/cubecl-wgpu" }
-cubecl-zspace = { path = "../cubecl-upstream/crates/cubecl-zspace" }
+cubecl = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-common = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-core = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-cpp = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-cpu = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-cuda = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-environment = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-hip = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-ir = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-llvm = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-macros = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-macros-internal = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-metal = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-monitoring = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-opt = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-runtime = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-server = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-spirv = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-std = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-wgpu = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-zspace = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }

@@ -1,0 +1,463 @@
+From 5dc5f7f17de1ef698c2be2e7d5e19c51614dc9b0 Mon Sep 17 00:00:00 2001
+From: Mika Vatanen <blaind@blaind.net>
+Date: Wed, 16 Dec 2026 20:30:59 +0200
+Subject: [PATCH 4/5] fix(wgpu): leave an external device's error and loss
+ callbacks to its owner
+
+wgpu keeps one uncaptured-error handler and one device-lost callback per
+device, and every server installed its own. Registering a setup through
+`init_device` therefore took both over from the engine that owns the
+device: the engine's validation errors panicked through CubeCL's handler
+instead of reaching its own, and the engine no longer heard of the
+device being lost.
+
+The runtime now creates the `PoisonWatch` and hands it to the server. A
+device CubeCL requested is watched as before; a registered setup keeps
+the callbacks its owner set. The owner forwards a loss through the new
+`report_device_lost`, after which every sync point on that runtime
+returns `DevicePoisoned`, as on a device CubeCL watches itself.
+
+The poisoning test now uses the runtime that created its device rather
+than registering the same device a second time.
+---
+ .../cubecl-wgpu/src/compute/device_poison.rs  |  22 +++-
+ crates/cubecl-wgpu/src/compute/schedule.rs    |   7 +-
+ crates/cubecl-wgpu/src/compute/server.rs      |   3 +
+ crates/cubecl-wgpu/src/runtime.rs             |  70 ++++++++++-
+ crates/cubecl-wgpu/tests/device_poisoned.rs   |  12 +-
+ crates/cubecl-wgpu/tests/external_device.rs   | 110 ++++++++++++++++++
+ 6 files changed, 206 insertions(+), 18 deletions(-)
+ create mode 100644 crates/cubecl-wgpu/tests/external_device.rs
+
+diff --git a/crates/cubecl-wgpu/src/compute/device_poison.rs b/crates/cubecl-wgpu/src/compute/device_poison.rs
+index e3eee274..b331b565 100644
+--- a/crates/cubecl-wgpu/src/compute/device_poison.rs
++++ b/crates/cubecl-wgpu/src/compute/device_poison.rs
+@@ -6,8 +6,11 @@
+ //! wgpu reports once, through the device-lost callback, and never on the
+ //! operations that follow.
+ //!
+-//! The device is marked poisoned here when the callback fires, shared by every
+-//! stream on the device, and every sync point checks it
++//! The device is marked poisoned when that callback fires, shared by every
++//! stream on the device, and every sync point checks it. wgpu keeps a single
++//! device-lost callback per device, so only a device `CubeCL` created gets one
++//! of ours; the owner of a device registered from its own setup reports the
++//! loss instead, through [`report_device_lost`](crate::report_device_lost).
+ 
+ use cubecl_server::driver::DevicePoison;
+ use cubecl_server::server::ServerError;
+@@ -20,17 +23,21 @@ pub struct PoisonWatch {
+ }
+ 
+ impl PoisonWatch {
+-    /// Start watching `device`, installing the callbacks that poison it once wgpu loses it.
++    /// Start watching `device`, which `CubeCL` created, installing the callbacks that poison it
++    /// once wgpu loses it.
+     ///
+     /// Installs an uncaptured-error handler too. wgpu's default one panics,
+     /// which on a healthy device is what surfaces a validation bug, so it
+     /// still does; but once the device is poisoned every call on it errors.
++    ///
++    /// Each callback replaces the one before it, so this is never called on a device someone
++    /// else owns: their own handlers would stop hearing from it.
+     pub fn watch(device: &wgpu::Device) -> Self {
+         let poison = Self::default();
+ 
+-        let reason = poison.reason.clone();
++        let watch = poison.clone();
+         device.set_device_lost_callback(move |kind, message| {
+-            let _ = reason.set(format!("{kind:?}: {message}"));
++            watch.poison(format!("{kind:?}: {message}"));
+             log::error!("the wgpu device was lost ({kind:?}): {message}");
+         });
+ 
+@@ -46,6 +53,11 @@ impl PoisonWatch {
+         poison
+     }
+ 
++    /// Poison the device. Only the first reason is kept.
++    pub fn poison(&self, reason: String) {
++        let _ = self.reason.set(reason);
++    }
++
+     /// Whether the device is poisoned.
+     pub fn is_poisoned(&self) -> bool {
+         self.reason.get().is_some()
+diff --git a/crates/cubecl-wgpu/src/compute/schedule.rs b/crates/cubecl-wgpu/src/compute/schedule.rs
+index e6782959..3460b60d 100644
+--- a/crates/cubecl-wgpu/src/compute/schedule.rs
++++ b/crates/cubecl-wgpu/src/compute/schedule.rs
+@@ -131,6 +131,10 @@ impl StreamFactory for WgpuStreamFactory {
+ 
+ impl ScheduledWgpuBackend {
+     /// Creates a new `ScheduledWgpuBackend` with the given WGPU device, queue, and configurations.
++    ///
++    /// `poison` is how the device's loss reaches its streams: through the callbacks
++    /// [`PoisonWatch::watch`] installs on a device `CubeCL` created, or from the owner of one it
++    /// did not.
+     #[allow(clippy::too_many_arguments)]
+     pub fn new(
+         device: wgpu::Device,
+@@ -143,6 +147,7 @@ impl ScheduledWgpuBackend {
+         logger: Arc<ServerLogger>,
+         use_vulkan_compiler: bool,
+         captures: DeviceCaptures,
++        poison: PoisonWatch,
+     ) -> Self {
+         // One budget per device. Only Metal caps counter sample buffers; others go unbounded.
+         let timing_budget = Arc::new(match backend {
+@@ -150,8 +155,6 @@ impl ScheduledWgpuBackend {
+             _ => TimestampQuerySetBudget::unbounded(),
+         });
+ 
+-        let poison = PoisonWatch::watch(&device);
+-
+         // Only Vulkan's integrated GPUs map their buffers, and a mapped write has to see the writes
+         // every stream queued.
+         let pending_write_count = (use_vulkan_compiler
+diff --git a/crates/cubecl-wgpu/src/compute/server.rs b/crates/cubecl-wgpu/src/compute/server.rs
+index 1a911dbf..48c40d08 100644
+--- a/crates/cubecl-wgpu/src/compute/server.rs
++++ b/crates/cubecl-wgpu/src/compute/server.rs
+@@ -4,6 +4,7 @@ use cubecl_server::kernel::DebugInformation;
+ use std::collections::HashMap;
+ use std::marker::PhantomData;
+ 
++use super::device_poison::PoisonWatch;
+ use super::graph::WgpuGraph;
+ use super::storage::{WgpuResource, WgpuStorage};
+ use crate::WgpuCompiler;
+@@ -140,6 +141,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
+         timing_method: TimingMethod,
+         utilities: ServerUtilities,
+         captures: DeviceCaptures,
++        poison: PoisonWatch,
+     ) -> Self {
+         #[cfg(feature = "spirv")]
+         let adapter_info = device.adapter_info();
+@@ -154,6 +156,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
+             utilities.logger.clone(),
+             compilation_options.supports_vulkan_compiler,
+             captures,
++            poison,
+         );
+ 
+         let config = CubeClRuntimeConfig::get();
+diff --git a/crates/cubecl-wgpu/src/runtime.rs b/crates/cubecl-wgpu/src/runtime.rs
+index cf085879..0410bdf4 100644
+--- a/crates/cubecl-wgpu/src/runtime.rs
++++ b/crates/cubecl-wgpu/src/runtime.rs
+@@ -1,6 +1,8 @@
++use std::collections::BTreeMap;
+ use std::marker::PhantomData;
+ 
+ use crate::WgpuCompiler;
++use crate::compute::device_poison::PoisonWatch;
+ use crate::{
+     AutoCompiler, AutoGraphicsApi, GraphicsApi, WgpuBackend, WgpuDevice, WgpuDeviceKind, backend,
+     compute::WgpuServer, contiguous_strides,
+@@ -49,8 +51,15 @@ impl<C: WgpuCompiler> DeviceService for WgpuServer<C> {
+         let device = WgpuDevice::from_id(device_id);
+         let setup =
+             future::block_on(try_create_setup(&device)).expect("Unable to acquire wgpu device");
+-        try_create_server(setup, RuntimeOptions::default(), device_id, device.backend)
+-            .expect("Unable to initialize wgpu runtime")
++        let poison = PoisonWatch::watch(&setup.device);
++        try_create_server(
++            setup,
++            RuntimeOptions::default(),
++            device_id,
++            device.backend,
++            poison,
++        )
++        .expect("Unable to initialize wgpu runtime")
+     }
+ 
+     fn utilities(&self) -> ServerUtilitiesHandle {
+@@ -228,6 +237,11 @@ fn backend_candidates(backend: WgpuBackend) -> alloc::vec::Vec<wgpu::Backend> {
+ /// instances come and go on several threads at once.
+ static INSTANCES: Mutex<Vec<(wgpu::Backend, wgpu::Instance)>> = Mutex::new(Vec::new());
+ 
++/// The poisoning of each device registered from a caller's setup, by its
++/// [`WgpuDeviceKind::Existing`] id. Its owner keeps the device's callbacks, so the loss arrives
++/// through [`report_device_lost`] rather than through a callback of ours.
++static REPORTED_LOSSES: Mutex<BTreeMap<u32, PoisonWatch>> = Mutex::new(BTreeMap::new());
++
+ /// The adapters `backend` has on this machine, asked through an instance limited to it.
+ #[cfg(not(target_family = "wasm"))]
+ fn probe(backend: wgpu::Backend) -> Vec<wgpu::AdapterInfo> {
+@@ -408,6 +422,10 @@ pub struct WgpuSetup {
+ /// Create a [`WgpuDevice`] on an existing [`WgpuSetup`].
+ /// Useful when you want to share a device between `CubeCL` and other wgpu-dependent libraries.
+ ///
++/// The device stays its owner's: `CubeCL` installs neither an uncaptured-error handler nor a
++/// device-lost callback on it, so the ones its owner set keep receiving its errors. The owner
++/// forwards the device's loss through [`report_device_lost`].
++///
+ /// Uses [`AutoCompiler`] with WGSL fallback. Use [`init_device_with_api`] to request a graphics
+ /// API explicitly, including native MSL on Metal when `msl` is enabled.
+ ///
+@@ -494,6 +512,9 @@ pub async fn init_setup_async<G: GraphicsApi>(
+ /// validate every native requirement. Each call allocates a new runtime identity;
+ /// repeated registration of the same handles is not detected. Register once, then
+ /// clone the returned device.
++///
++/// As with [`init_device`], the device's error and device-lost callbacks stay with its owner,
++/// who forwards its loss through [`report_device_lost`].
+ pub fn try_init_device(
+     setup: WgpuSetup,
+     options: RuntimeOptions,
+@@ -549,14 +570,48 @@ pub fn try_init_device_with_api<G: GraphicsApi>(
+             message: "external wgpu device IDs exhausted".into(),
+         })?;
+     let device = WgpuDevice::new(WgpuDeviceKind::Existing(id));
+-    let server =
+-        try_create_server::<AutoCompiler>(setup, options, device.to_id(), requested_backend)?;
++    // The caller owns the device and its callbacks; its loss is reported, not watched for.
++    let poison = PoisonWatch::default();
++    let server = try_create_server::<AutoCompiler>(
++        setup,
++        options,
++        device.to_id(),
++        requested_backend,
++        poison.clone(),
++    )?;
+     Client::try_init(device.to_id(), server).map_err(|err| WgpuInitError::Registration {
+         message: format!("{device:?}: {err:?}"),
+     })?;
++    REPORTED_LOSSES.lock().insert(id, poison);
+     Ok(device)
+ }
+ 
++/// Mark a device registered from a caller's [`WgpuSetup`] as lost.
++///
++/// wgpu keeps one device-lost callback and one uncaptured-error handler per device. `CubeCL`
++/// installs its own only on devices it creates, so the owner of a device registered through
++/// [`init_device`] keeps hearing from it, and `CubeCL` does not: forward the device-lost
++/// callback here, and any out-of-memory error after which the owner gives up on the device.
++/// From then on every sync point on `device` returns [`ServerError::DevicePoisoned`] instead
++/// of results the lost device never computed. Only the first reason is kept.
++///
++/// Returns `false`, changing nothing, when `device` was not registered from a setup; a device
++/// `CubeCL` created learns of its own loss.
++///
++/// [`ServerError::DevicePoisoned`]: cubecl_core::server::ServerError::DevicePoisoned
++pub fn report_device_lost(device: &WgpuDevice, reason: impl Into<String>) -> bool {
++    let WgpuDeviceKind::Existing(id) = device.kind else {
++        return false;
++    };
++    match REPORTED_LOSSES.lock().get(&id) {
++        Some(poison) => {
++            poison.poison(reason.into());
++            true
++        }
++        None => false,
++    }
++}
++
+ /// Fallible synchronous initialization. Use [`try_init_setup_async`] on wasm.
+ #[cfg(not(target_family = "wasm"))]
+ pub fn try_init_setup<G: GraphicsApi>(
+@@ -597,11 +652,13 @@ pub async fn try_init_setup_async<G: GraphicsApi>(
+     let mut selected = device.clone();
+     selected.backend = requested_backend;
+     let setup = try_create_setup(&selected).await?;
++    let poison = PoisonWatch::watch(&setup.device);
+     let server = try_create_server::<AutoCompiler>(
+         setup.clone(),
+         options,
+         device.to_id(),
+         requested_backend,
++        poison,
+     )?;
+     Client::try_init(device.to_id(), server).map_err(|err| WgpuInitError::Registration {
+         message: format!("{device:?}: {err:?}"),
+@@ -621,11 +678,13 @@ fn runtime_name(backend: wgpu::Backend, options: &WgpuCompilationOptions) -> &'s
+     }
+ }
+ 
++/// Create the server for `setup`, whose loss `poison` carries to its streams.
+ fn try_create_server<C: WgpuCompiler>(
+     setup: WgpuSetup,
+     options: RuntimeOptions,
+     device_id: DeviceId,
+     requested_backend: WgpuBackend,
++    poison: PoisonWatch,
+ ) -> Result<WgpuServer<C>, WgpuInitError> {
+     let limits = setup.device.limits();
+     let adapter_limits = setup.adapter.limits();
+@@ -771,6 +830,7 @@ fn try_create_server<C: WgpuCompiler>(
+         time_measurement,
+         utilities,
+         captures,
++        poison,
+     ))
+ }
+ 
+@@ -1085,6 +1145,7 @@ mod device_tests {
+                 RuntimeOptions::default(),
+                 selector.to_id(),
+                 WgpuBackend::Auto,
++                PoisonWatch::default(),
+             ),
+             Err(WgpuInitError::InvalidConfiguration { message })
+                 if message.contains("MslCompiler") && message.contains("Metal")
+@@ -1097,6 +1158,7 @@ mod device_tests {
+                 RuntimeOptions::default(),
+                 selector.to_id(),
+                 WgpuBackend::Metal,
++                PoisonWatch::default(),
+             ),
+             Err(WgpuInitError::InvalidConfiguration { .. })
+         ));
+diff --git a/crates/cubecl-wgpu/tests/device_poisoned.rs b/crates/cubecl-wgpu/tests/device_poisoned.rs
+index 41570970..20c8de47 100644
+--- a/crates/cubecl-wgpu/tests/device_poisoned.rs
++++ b/crates/cubecl-wgpu/tests/device_poisoned.rs
+@@ -6,14 +6,13 @@
+ //! the same path, and the device-lost callback fires just as it would then.
+ //!
+ //! Every sync point after that must fail and say the device is poisoned, never
+-//! panic.
++//! panic. A device `CubeCL` created hears of its loss through a callback of its
++//! own; one its owner registered is covered in `external_device.rs`.
+ 
+ use cubecl_core as cubecl;
+ use cubecl_core::prelude::*;
+ use cubecl_server::runtime::Runtime;
+-use cubecl_wgpu::{
+-    AutoGraphicsApi, RuntimeOptions, WgpuDevice, WgpuRuntime, init_device, init_setup,
+-};
++use cubecl_wgpu::{AutoGraphicsApi, RuntimeOptions, WgpuDevice, WgpuRuntime, init_setup};
+ 
+ #[cube(launch)]
+ fn fill(out: &mut [u32]) {
+@@ -24,9 +23,8 @@ fn fill(out: &mut [u32]) {
+ 
+ #[test]
+ fn a_poisoned_device_surfaces_at_every_sync_point() {
+-    let setup = init_setup::<AutoGraphicsApi>(&WgpuDevice::default(), RuntimeOptions::default());
+-    let wgpu_device = setup.device.clone();
+-    let device = init_device(setup, RuntimeOptions::default());
++    let device = WgpuDevice::default();
++    let wgpu_device = init_setup::<AutoGraphicsApi>(&device, RuntimeOptions::default()).device;
+     let client = <WgpuRuntime>::client(&device);
+     let size = core::mem::size_of::<u32>();
+ 
+diff --git a/crates/cubecl-wgpu/tests/external_device.rs b/crates/cubecl-wgpu/tests/external_device.rs
+new file mode 100644
+index 00000000..c6dbdf39
+--- /dev/null
++++ b/crates/cubecl-wgpu/tests/external_device.rs
+@@ -0,0 +1,110 @@
++//! A wgpu device its owner registered through `init_device`.
++//!
++//! wgpu keeps one uncaptured-error handler and one device-lost callback per
++//! device. An engine sharing its device set both long before `CubeCL` runs on
++//! it, and they must keep hearing from the device after that: the engine logs
++//! its own validation errors and reacts to the device going away. `CubeCL`
++//! learns of the loss when the owner forwards it through `report_device_lost`.
++#![cfg(not(target_family = "wasm"))]
++
++use std::sync::{Arc, LazyLock, Mutex, OnceLock};
++
++use cubecl_core as cubecl;
++use cubecl_core::prelude::*;
++use cubecl_environment::future::block_on;
++use cubecl_server::runtime::Runtime;
++use cubecl_wgpu::{
++    AutoGraphicsApi, RuntimeOptions, WgpuDevice, WgpuDeviceKind, WgpuRuntime, WgpuSetup,
++    init_device, init_setup, report_device_lost, wgpu,
++};
++
++/// A device requested the way `CubeCL` requests its own, which the tests hand over as an
++/// engine hands over its setup.
++static SETUP: LazyLock<WgpuSetup> = LazyLock::new(|| {
++    init_setup::<AutoGraphicsApi>(&WgpuDevice::default(), RuntimeOptions::default())
++});
++
++#[cube(launch)]
++fn fill(out: &mut [u32]) {
++    if ABSOLUTE_POS < out.len() {
++        out[ABSOLUTE_POS] = 7u32;
++    }
++}
++
++#[test]
++fn a_registered_device_keeps_its_owners_callbacks() {
++    let setup = SETUP.clone();
++
++    // The owner's callbacks, set before `CubeCL` sees the device. The device-lost one forwards
++    // the loss once there is a registered device to forward it to.
++    let errors = Arc::new(Mutex::new(Vec::new()));
++    let recorded = errors.clone();
++    setup.device.on_uncaptured_error(Arc::new(move |error| {
++        recorded.lock().unwrap().push(error.to_string());
++    }));
++    let registered = Arc::new(OnceLock::<WgpuDevice>::new());
++    let losses = Arc::new(Mutex::new(Vec::new()));
++    let (forward_to, recorded) = (registered.clone(), losses.clone());
++    setup.device.set_device_lost_callback(move |kind, message| {
++        let reason = format!("{kind:?}: {message}");
++        let forwarded = forward_to
++            .get()
++            .is_some_and(|device| report_device_lost(device, reason.clone()));
++        recorded.lock().unwrap().push((reason, forwarded));
++    });
++
++    let device = init_device(setup.clone(), RuntimeOptions::default());
++    registered.set(device.clone()).unwrap();
++    let client = <WgpuRuntime>::client(&device);
++    let size = core::mem::size_of::<u32>();
++
++    let launch_fill = |out: &cubecl_core::server::Handle| {
++        fill::launch(
++            &client,
++            CubeCount::new_single(),
++            CubeDim::new_1d(1),
++            unsafe { BufferArg::from_raw_parts(out.clone(), 1) },
++        );
++    };
++
++    let before = client.empty(size);
++    launch_fill(&before);
++    let bytes = client.read_one(before).expect("the device is healthy");
++    assert_eq!(u32::from_bytes(&bytes), &[7]);
++
++    // An error outside any scope reaches the owner's handler, not a panic of ours.
++    let _ = setup.device.create_buffer(&wgpu::BufferDescriptor {
++        label: Some("no usage"),
++        size: 4,
++        usage: wgpu::BufferUsages::empty(),
++        mapped_at_creation: false,
++    });
++    let errors = errors.lock().unwrap().clone();
++    assert_eq!(errors.len(), 1, "got: {errors:?}");
++    assert!(errors[0].contains("no usage"), "got: {}", errors[0]);
++
++    setup.device.destroy();
++    // `destroy` defers the device-lost notification to the device's next poll.
++    let _ = setup.device.poll(wgpu::PollType::wait_indefinitely());
++    let losses = losses.lock().unwrap().clone();
++    assert_eq!(losses.len(), 1, "the owner hears of the loss: {losses:?}");
++    assert!(losses[0].1, "the loss reached the registered device");
++
++    let sync = block_on(client.sync()).expect_err("a sync on a lost device must fail");
++    assert!(sync.is_device_poisoned(), "got: {sync}");
++    assert!(sync.to_string().contains(&losses[0].0), "got: {sync}");
++
++    let after = client.empty(size);
++    launch_fill(&after);
++    let read = client
++        .read_one(after)
++        .expect_err("nothing written after the loss can be trusted");
++    assert!(read.is_device_poisoned(), "got: {read}");
++}
++
++#[test]
++fn only_a_registered_setup_is_reported_lost() {
++    assert!(!report_device_lost(&WgpuDevice::default(), "lost"));
++    let unregistered = WgpuDevice::new(WgpuDeviceKind::Existing(u32::MAX));
++    assert!(!report_device_lost(&unregistered, "lost"));
++}
