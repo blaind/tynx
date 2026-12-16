@@ -1,0 +1,693 @@
+From a7bfe98017a5b18e07c420b2deab63d1bd5718ba Mon Sep 17 00:00:00 2001
+From: Mika Vatanen <blaind@blaind.net>
+Date: Wed, 16 Dec 2026 19:13:40 +0200
+Subject: [PATCH 1/2] feat(server): register external storage in a dedicated
+ memory pool
+
+Let a runtime adopt storage allocated outside it as an ordinary handle.
+
+`MemoryManagement::register_external` hands the resource to the storage
+and tracks it in a new `ExternalPool` at a fixed sentinel position. Its
+slices are found, bound, tainted and guarded like any other, so handles
+and bindings over external memory behave exactly like managed ones. The
+pool never serves a reservation and never relocates; once nothing holds
+a slice, an explicit cleanup deallocates it, which hands the resource
+back to its owner. Periodic cleanups leave it alone so the owner gets
+its memory back at a point the caller chose.
+
+The entry points default to `UnsupportedIoOperation`:
+`ComputeStorage::register_external`, `ServerStorage::register_external`
+and the typed `Client::register_external::<S>`, mirroring `get_resource`.
+`IoError::InvalidResource` reports a resource a storage refuses, and
+memory reports gain the external pool.
+---
+ crates/cubecl-runtime/src/client.rs           |  35 +++
+ .../src/memory_management/base.rs             |  16 +-
+ .../src/memory_management/policy.rs           |   5 +
+ crates/cubecl-runtime/src/server/base.rs      |  28 ++
+ crates/cubecl-runtime/src/storage/base.rs     |  13 +
+ .../src/memory_management/dynamic/adaptive.rs |   6 +-
+ .../src/memory_management/memory_manage.rs    |  47 ++-
+ .../memory_pool/external_pool.rs              | 277 ++++++++++++++++++
+ .../src/memory_management/memory_pool/mod.rs  |   2 +
+ 9 files changed, 416 insertions(+), 13 deletions(-)
+ create mode 100644 crates/cubecl-server/src/memory_management/memory_pool/external_pool.rs
+
+diff --git a/crates/cubecl-runtime/src/client.rs b/crates/cubecl-runtime/src/client.rs
+index be88cf63..e069a0bc 100644
+--- a/crates/cubecl-runtime/src/client.rs
++++ b/crates/cubecl-runtime/src/client.rs
+@@ -489,6 +489,41 @@ impl Client {
+             .unwrap_or_resume()
+     }
+ 
++    /// Registers a resource allocated outside the runtime and returns a handle to it, without
++    /// copying.
++    ///
++    /// The resource must live on this client's device. The handle is used like any other;
++    /// the runtime holds the resource until the handle and every binding derived from it are
++    /// dropped and a [memory cleanup](Self::memory_cleanup) hands it back to its owner.
++    ///
++    /// # Errors
++    ///
++    /// [`ServerError::ServiceMismatch`] when this client's server is not an `S`, and whatever
++    /// the server refuses: a resource that does not meet its requirements, or a runtime that
++    /// cannot adopt resources at all.
++    pub fn register_external<S: ServerStorage>(
++        &self,
++        resource: <S::Storage as ComputeStorage>::Resource,
++    ) -> Result<Handle, ServerError> {
++        let stream_id = self.stream_id();
++        if !self.is_service::<S>() {
++            return Err(ServerError::ServiceMismatch {
++                client: format!("{}", self.service_id()),
++                requested: String::from(core::any::type_name::<S>()),
++                backtrace: BackTrace::capture(),
++            });
++        }
++
++        self.device
++            .submit_blocking(move |server| {
++                let server = (server as &mut dyn Any)
++                    .downcast_mut::<S>()
++                    .expect("is_service passed, so this is the server's type");
++                server.register_external(resource, stream_id)
++            })
++            .unwrap_or_resume()
++    }
++
+     fn do_create_from_slices(
+         &self,
+         descriptors: Vec<MemoryLayoutDescriptor>,
+diff --git a/crates/cubecl-runtime/src/memory_management/base.rs b/crates/cubecl-runtime/src/memory_management/base.rs
+index 3faa061d..7f3f8841 100644
+--- a/crates/cubecl-runtime/src/memory_management/base.rs
++++ b/crates/cubecl-runtime/src/memory_management/base.rs
+@@ -127,6 +127,9 @@ pub enum MemoryPoolKind {
+     Direct,
+     /// Exact-fit slices that are reused only by identical size.
+     Persistent,
++    /// Storage allocated outside the runtime and registered with it: never
++    /// reserved from, and handed back to its owner once nothing uses it.
++    External,
+ }
+ 
+ /// A structured snapshot of one memory pool: its shape, its current usage, and
+@@ -207,6 +210,8 @@ pub struct MemoryPoolsReport {
+     pub persistent: MemoryPoolReport,
+     /// The dedicated allocations, each its own device allocation.
+     pub dedicated: MemoryPoolReport,
++    /// The registered external storage, owned outside the runtime.
++    pub external: MemoryPoolReport,
+ }
+ 
+ impl MemoryReport {
+@@ -237,7 +242,7 @@ impl MemoryPoolsReport {
+     pub fn usage(&self) -> MemoryUsage {
+         self.dynamic
+             .iter()
+-            .chain([&self.persistent, &self.dedicated])
++            .chain([&self.persistent, &self.dedicated, &self.external])
+             .fold(MemoryUsage::default(), |usage, pool| {
+                 usage.combine(pool.usage.clone())
+             })
+@@ -296,6 +301,7 @@ mod tests {
+                 dynamic: vec![pool(bytes)],
+                 persistent: pool(bytes),
+                 dedicated: pool(bytes),
++                external: pool(bytes),
+             },
+             auxiliary: Vec::new(),
+         }
+@@ -307,9 +313,9 @@ mod tests {
+         let report = MemoryReport {
+             streams: vec![stream(0, 1), stream(1, 10)],
+         };
+-        assert_eq!(report.streams[0].usage().bytes_in_use, 3);
+-        assert_eq!(report.usage().bytes_in_use, 33);
+-        assert_eq!(report.usage().number_allocs, 6);
++        assert_eq!(report.streams[0].usage().bytes_in_use, 4);
++        assert_eq!(report.usage().bytes_in_use, 44);
++        assert_eq!(report.usage().number_allocs, 8);
+     }
+ 
+     /// The memories a runtime keeps for itself count toward the stream.
+@@ -320,6 +326,6 @@ mod tests {
+             name: "staging".to_string(),
+             pools: stream(0, 10).pools,
+         });
+-        assert_eq!(report.usage().bytes_in_use, 33);
++        assert_eq!(report.usage().bytes_in_use, 44);
+     }
+ }
+diff --git a/crates/cubecl-runtime/src/memory_management/policy.rs b/crates/cubecl-runtime/src/memory_management/policy.rs
+index dcf1c88b..b44c2fc5 100644
+--- a/crates/cubecl-runtime/src/memory_management/policy.rs
++++ b/crates/cubecl-runtime/src/memory_management/policy.rs
+@@ -68,3 +68,8 @@ pub const PERSISTENT_POOL_POS: u8 = u8::MAX;
+ /// a fixed sentinel for the same reason as [`PERSISTENT_POOL_POS`].
+ #[doc(hidden)]
+ pub const DEDICATED_POOL_POS: u8 = u8::MAX - 1;
++
++/// The pool position stamped on registered external storage, a fixed
++/// sentinel for the same reason as [`PERSISTENT_POOL_POS`].
++#[doc(hidden)]
++pub const EXTERNAL_POOL_POS: u8 = u8::MAX - 2;
+diff --git a/crates/cubecl-runtime/src/server/base.rs b/crates/cubecl-runtime/src/server/base.rs
+index 913ca640..6dc049f1 100644
+--- a/crates/cubecl-runtime/src/server/base.rs
++++ b/crates/cubecl-runtime/src/server/base.rs
+@@ -854,6 +854,24 @@ pub trait ServerStorage: Server {
+         binding: BufferBinding,
+         stream_id: StreamId,
+     ) -> Result<ManagedResource<<Self::Storage as ComputeStorage>::Resource>, ServerError>;
++
++    /// Registers a resource allocated outside the server and returns a handle to it.
++    ///
++    /// The handle is used like any other: bound to kernels, read, written and sliced. Only
++    /// the storage stays its owner's: the server holds the resource until the handle and
++    /// every binding derived from it are dropped and a [memory cleanup](Server::memory_cleanup)
++    /// hands it back, and never reuses it for another allocation. Unsupported by default.
++    fn register_external(
++        &mut self,
++        resource: <Self::Storage as ComputeStorage>::Resource,
++        stream_id: StreamId,
++    ) -> Result<Handle, ServerError> {
++        let _ = (resource, stream_id);
++        Err(IoError::UnsupportedIoOperation {
++            backtrace: BackTrace::capture(),
++        }
++        .into())
++    }
+ }
+ 
+ /// An ID unique to any unordered combination of devices.
+@@ -1302,6 +1320,16 @@ pub enum IoError {
+     #[error("The device is poisoned: {0}")]
+     DevicePoisoned(#[from] DevicePoison),
+ 
++    /// A resource registered from outside the runtime does not meet its requirements.
++    #[error("the registered resource is invalid: {reason}\n{backtrace}")]
++    InvalidResource {
++        /// Why the resource was refused.
++        reason: Reason,
++        /// The backtrace.
++        #[cfg_attr(serializable, serde(skip))]
++        backtrace: BackTrace,
++    },
++
+     /// Unknown error happened during execution
+     #[error("Unknown error happened during execution: {description}\n{backtrace}")]
+     Unknown {
+diff --git a/crates/cubecl-runtime/src/storage/base.rs b/crates/cubecl-runtime/src/storage/base.rs
+index eb5bba1a..790a220f 100644
+--- a/crates/cubecl-runtime/src/storage/base.rs
++++ b/crates/cubecl-runtime/src/storage/base.rs
+@@ -1,5 +1,6 @@
+ use crate::{memory_management::ManagedMemoryBinding, server::IoError, storage_id_type};
+ use core::fmt::Debug;
++use cubecl_environment::backtrace::BackTrace;
+ 
+ // This ID is used to map a handle to its actual data.
+ storage_id_type!(StorageId);
+@@ -91,6 +92,18 @@ pub trait ComputeStorage: Send {
+     /// Allocates `size` units of memory and returns a handle to it
+     fn alloc(&mut self, size: u64) -> Result<StorageHandle, IoError>;
+ 
++    /// Registers a resource allocated outside this storage and returns a handle to it.
++    ///
++    /// The storage holds the resource until [`dealloc`](Self::dealloc) is called for the
++    /// returned id, and never counts it in [`bytes_allocated`](Self::bytes_allocated): the
++    /// memory stays its owner's. Storages that cannot adopt resources refuse.
++    fn register_external(&mut self, resource: Self::Resource) -> Result<StorageHandle, IoError> {
++        let _ = resource;
++        Err(IoError::UnsupportedIoOperation {
++            backtrace: BackTrace::capture(),
++        })
++    }
++
+     /// Deallocates the memory pointed by the given storage id.
+     ///
+     /// These deallocations might need to be flushed with [`Self::flush`].
+diff --git a/crates/cubecl-server/src/memory_management/dynamic/adaptive.rs b/crates/cubecl-server/src/memory_management/dynamic/adaptive.rs
+index 8454706e..b6d65a27 100644
+--- a/crates/cubecl-server/src/memory_management/dynamic/adaptive.rs
++++ b/crates/cubecl-server/src/memory_management/dynamic/adaptive.rs
+@@ -6,7 +6,7 @@ use crate::{
+     config::memory::MemoryLogLevel,
+     logging::ServerLogger,
+     memory_management::{
+-        DEDICATED_POOL_POS, ErrorGraph, ManagedMemoryBinding, ManagedMemoryHandle,
++        EXTERNAL_POOL_POS, ErrorGraph, ManagedMemoryBinding, ManagedMemoryHandle,
+         MemoryPoolReport,
+         memory_pool::{
+             ExclusiveLayout, ExclusiveMemoryPool, MemoryPool, PageMapping, SlicedLayout, SlicedPool,
+@@ -28,9 +28,9 @@ const SMALL_POOL: u8 = 1;
+ const ARENA_POOLS: u8 = 2;
+ 
+ // The arena's pools are addressed from `ARENA_POOLS` on, and must stay clear
+-// of the fixed indices the dedicated and persistent pools carry.
++// of the fixed indices the external, dedicated and persistent pools carry.
+ const _: () = assert!(
+-    ARENA_POOLS as usize + ARENA_SLOTS <= DEDICATED_POOL_POS as usize,
++    ARENA_POOLS as usize + ARENA_SLOTS <= EXTERNAL_POOL_POS as usize,
+     "the arena's pool indices would reach the fixed ones"
+ );
+ 
+diff --git a/crates/cubecl-server/src/memory_management/memory_manage.rs b/crates/cubecl-server/src/memory_management/memory_manage.rs
+index e3f70dbf..bb799387 100644
+--- a/crates/cubecl-server/src/memory_management/memory_manage.rs
++++ b/crates/cubecl-server/src/memory_management/memory_manage.rs
+@@ -1,8 +1,8 @@
+ use super::{
+-    DEDICATED_POOL_POS, ManagedMemoryBinding, ManagedMemoryDescriptor, ManagedMemoryHandle,
+-    MemoryAllocationMode, MemoryConfiguration, MemoryLocation, MemoryPoolsReport,
+-    PERSISTENT_POOL_POS, PageGuard,
+-    memory_pool::{DirectPool, MemoryPool, PageMapping, PersistentPool},
++    DEDICATED_POOL_POS, EXTERNAL_POOL_POS, ManagedMemoryBinding, ManagedMemoryDescriptor,
++    ManagedMemoryHandle, MemoryAllocationMode, MemoryConfiguration, MemoryLocation,
++    MemoryPoolsReport, PERSISTENT_POOL_POS, PageGuard,
++    memory_pool::{DirectPool, ExternalPool, MemoryPool, PageMapping, PersistentPool},
+ };
+ use crate::{
+     config::{
+@@ -24,12 +24,13 @@ use cubecl_environment::backtrace::BackTrace;
+ use cubecl_environment::sync::Arc;
+ use cubecl_ir::MemoryDeviceProperties;
+ 
+-/// Which pool a slice's location routes to: the two fixed sentinels, or a
++/// Which pool a slice's location routes to: the three fixed sentinels, or a
+ /// dynamic pool by index.
+ #[derive(Clone, Copy)]
+ enum PoolPosition {
+     Persistent,
+     Dedicated,
++    External,
+     Dynamic(u8),
+ }
+ 
+@@ -38,6 +39,7 @@ impl PoolPosition {
+         match pool {
+             PERSISTENT_POOL_POS => PoolPosition::Persistent,
+             DEDICATED_POOL_POS => PoolPosition::Dedicated,
++            EXTERNAL_POOL_POS => PoolPosition::External,
+             index => PoolPosition::Dynamic(index),
+         }
+     }
+@@ -82,6 +84,10 @@ pub struct MemoryManagement<Storage> {
+     /// Allocations made under [`MemoryAllocationMode::Dedicated`]: each its own
+     /// device allocation, returned to the driver on the tick after it is freed.
+     dedicated: DirectPool,
++    /// Storage registered from outside (see
++    /// [`register_external`](Self::register_external)): never reserved from,
++    /// and handed back by an explicit cleanup once nothing holds it.
++    external: ExternalPool,
+     pools: DynamicMemory,
+     storage: Storage,
+     alloc_reserve_count: u64,
+@@ -163,6 +169,7 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
+             ),
+             // A watermark of zero: every free slice goes back on the next tick.
+             dedicated: DirectPool::new(properties.alignment, DEDICATED_POOL_POS, Some(0)),
++            external: ExternalPool::new(EXTERNAL_POOL_POS),
+             pools,
+             storage,
+             alloc_reserve_count: 0,
+@@ -234,6 +241,13 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
+             self.storage.flush();
+         }
+ 
++        self.external.cleanup(
++            &mut self.storage,
++            self.alloc_reserve_count,
++            cleanup,
++            failures,
++        );
++
+         self.pools.cleanup(
+             &mut self.storage,
+             self.alloc_reserve_count,
+@@ -277,6 +291,7 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
+         match PoolPosition::new(location.pool) {
+             PoolPosition::Persistent => Ok(&self.persistent),
+             PoolPosition::Dedicated => Ok(&self.dedicated),
++            PoolPosition::External => Ok(&self.external),
+             PoolPosition::Dynamic(index) => self
+                 .pools
+                 .pool(index)
+@@ -289,6 +304,7 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
+         match PoolPosition::new(location.pool) {
+             PoolPosition::Persistent => Ok(&mut self.persistent),
+             PoolPosition::Dedicated => Ok(&mut self.dedicated),
++            PoolPosition::External => Ok(&mut self.external),
+             PoolPosition::Dynamic(index) => self
+                 .pools
+                 .pool_mut(index)
+@@ -357,6 +373,7 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
+         match PoolPosition::new(location.pool) {
+             PoolPosition::Persistent => self.persistent.materialize(&mut self.storage, binding),
+             PoolPosition::Dedicated => self.dedicated.materialize(&mut self.storage, binding),
++            PoolPosition::External => self.external.materialize(&mut self.storage, binding),
+             PoolPosition::Dynamic(_) => self.pools.materialize(&mut self.storage, binding),
+         }
+     }
+@@ -542,6 +559,25 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
+         }
+     }
+ 
++    /// Register a resource allocated outside this memory and return the
++    /// handle that owns it.
++    ///
++    /// The handle resolves like a reserved one, but its storage stays the
++    /// owner's: it never serves a reservation and never moves, and once
++    /// nothing holds it, an explicit cleanup hands it back to the storage.
++    ///
++    /// # Errors
++    ///
++    /// Whatever the storage refuses: a resource that does not meet its
++    /// requirements, or a storage that cannot adopt resources at all.
++    pub fn register_external(
++        &mut self,
++        resource: Storage::Resource,
++    ) -> Result<ManagedMemoryHandle, IoError> {
++        let storage = self.storage.register_external(resource)?;
++        Ok(self.external.register(storage))
++    }
++
+     /// Fetch the storage used by the memory manager.
+     ///
+     /// # Notes
+@@ -564,6 +600,7 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
+             dynamic: self.pools.report(),
+             persistent: self.persistent.report(),
+             dedicated: self.dedicated.report(),
++            external: self.external.report(),
+         }
+     }
+ 
+diff --git a/crates/cubecl-server/src/memory_management/memory_pool/external_pool.rs b/crates/cubecl-server/src/memory_management/memory_pool/external_pool.rs
+new file mode 100644
+index 00000000..47f546f6
+--- /dev/null
++++ b/crates/cubecl-server/src/memory_management/memory_pool/external_pool.rs
+@@ -0,0 +1,277 @@
++use super::{ManagedMemoryBinding, ManagedMemoryHandle, MemoryPool, PageMapping, Slice};
++use crate::memory_management::{
++    Cleanup, ErrorGraph, MemoryLocation, MemoryPoolKind, MemoryPoolReport, MemoryUsage, PageGuard,
++};
++use crate::server::IoError;
++use crate::storage::{ComputeStorage, StorageHandle};
++use alloc::vec::Vec;
++use cubecl_environment::backtrace::BackTrace;
++
++/// Storage allocated outside the runtime and registered with it, so kernels
++/// can use it in place.
++///
++/// A registered slice is addressed, bound and resolved like any other, and is
++/// tainted and guarded the same way. What sets the pool apart is that it owns
++/// none of its memory: it never serves a reservation, never relocates a
++/// slice, and once nothing holds a slice an explicit cleanup hands its
++/// storage back, which forgets the resource and leaves the memory to its
++/// owner. A periodic cleanup leaves it alone, so the owner gets it back at a
++/// point the caller chose.
++pub struct ExternalPool {
++    /// Each registered slice, indexed by [`MemoryLocation::slice`]. Released
++    /// entries are tombstoned rather than removed, so a live handle's
++    /// location keeps pointing at its own slice.
++    slices: Vec<Option<Slice>>,
++    /// Positions of the tombstones, reused by the next registration.
++    vacant: Vec<usize>,
++    location_base: MemoryLocation,
++    /// The most slices ever registered at once.
++    pages_peak: u64,
++    /// The largest resource ever registered, in bytes.
++    largest_alloc: u64,
++}
++
++impl ExternalPool {
++    /// Create an empty pool whose slices carry `pool_pos`.
++    pub fn new(pool_pos: u8) -> Self {
++        Self {
++            slices: Vec::new(),
++            vacant: Vec::new(),
++            location_base: MemoryLocation::new(pool_pos, 0, 0),
++            pages_peak: 0,
++            largest_alloc: 0,
++        }
++    }
++
++    /// Track `storage`, registered with the storage beforehand, and return
++    /// the handle that owns it.
++    pub fn register(&mut self, storage: StorageHandle) -> ManagedMemoryHandle {
++        let size = storage.size();
++        let slice = Slice::new(storage, 0);
++
++        let index = match self.vacant.pop() {
++            Some(index) => index,
++            None => {
++                self.slices.push(None);
++                self.slices.len() - 1
++            }
++        };
++        let mut location = self.location_base;
++        location.slice = index as u32;
++        slice.descriptor().update_location(location);
++
++        let handle = slice.handle.clone();
++        self.slices[index] = Some(slice);
++        self.pages_peak = self.pages_peak.max(self.live().count() as u64);
++        self.largest_alloc = self.largest_alloc.max(size);
++
++        handle
++    }
++
++    /// A structured snapshot of the pool: shape, usage, high-water marks.
++    pub(crate) fn report(&self) -> MemoryPoolReport {
++        MemoryPoolReport {
++            kind: MemoryPoolKind::External,
++            usage: self.get_memory_usage(),
++            pages: self.live().count() as u64,
++            pages_peak: self.pages_peak,
++            pages_unmapped: 0,
++            largest_alloc: self.largest_alloc,
++        }
++    }
++
++    fn live(&self) -> impl Iterator<Item = &Slice> {
++        self.slices.iter().flatten()
++    }
++
++    fn slice_mut(&mut self, index: usize) -> Result<&mut Slice, IoError> {
++        self.slices
++            .get_mut(index)
++            .and_then(|slice| slice.as_mut())
++            .ok_or_else(|| missing(index))
++    }
++}
++
++fn missing(index: usize) -> IoError {
++    IoError::NotFound {
++        backtrace: BackTrace::capture(),
++        reason: alloc::format!("External memory slice {index} doesn't exist").into(),
++    }
++}
++
++impl MemoryPool for ExternalPool {
++    fn accept(&self, _size: u64) -> bool {
++        false
++    }
++
++    fn bind(
++        &mut self,
++        reserved: ManagedMemoryHandle,
++        assigned: ManagedMemoryHandle,
++        _cursor: u64,
++        failures: &mut ErrorGraph,
++    ) -> Result<(), IoError> {
++        let slice = self.slice_mut(reserved.descriptor().slice())?;
++
++        assigned
++            .descriptor()
++            .update_location(reserved.descriptor().location());
++        slice.bind(assigned, failures);
++
++        Ok(())
++    }
++
++    fn find(&self, binding: &ManagedMemoryBinding) -> Result<&Slice, IoError> {
++        let index = binding.descriptor().slice();
++
++        self.slices
++            .get(index)
++            .and_then(|slice| slice.as_ref())
++            .ok_or_else(|| missing(index))
++    }
++
++    fn find_mut(&mut self, binding: &ManagedMemoryBinding) -> Result<&mut Slice, IoError> {
++        self.slice_mut(binding.descriptor().slice())
++    }
++
++    /// Registered storage is the owner's to size: it never serves a
++    /// reservation, however well it fits.
++    fn try_reserve(
++        &mut self,
++        _size: u64,
++        _failures: &mut ErrorGraph,
++    ) -> Option<ManagedMemoryHandle> {
++        None
++    }
++
++    fn alloc<Storage: ComputeStorage>(
++        &mut self,
++        _storage: &mut Storage,
++        _size: u64,
++        _mapping: PageMapping,
++        _failures: &mut ErrorGraph,
++    ) -> Result<ManagedMemoryHandle, IoError> {
++        Err(IoError::UnsupportedIoOperation {
++            backtrace: BackTrace::capture(),
++        })
++    }
++
++    fn get_memory_usage(&self) -> MemoryUsage {
++        let used: Vec<_> = self.live().filter(|slice| !slice.is_free()).collect();
++
++        MemoryUsage {
++            number_allocs: used.len() as u64,
++            bytes_in_use: used.iter().map(|slice| slice.storage.size()).sum(),
++            bytes_padding: 0,
++            bytes_reserved: self.live().map(|slice| slice.storage.size()).sum(),
++        }
++    }
++
++    fn guard(&mut self, location: MemoryLocation) -> Option<PageGuard> {
++        let slice = self.slices.get(location.slice as usize)?.as_ref()?;
++        Some(PageGuard::allocation(slice.handle.clone().binding()))
++    }
++
++    /// On an explicit cleanup, hand every slice nothing holds back to the
++    /// storage. Periodic cleanups are ignored: the owner gets its memory back
++    /// when the caller asks, not whenever a reservation passes by.
++    fn cleanup<Storage: ComputeStorage>(
++        &mut self,
++        storage: &mut Storage,
++        _alloc_nr: u64,
++        cleanup: Cleanup,
++        failures: &mut ErrorGraph,
++    ) {
++        if cleanup == Cleanup::Periodic {
++            return;
++        }
++
++        for (index, entry) in self.slices.iter_mut().enumerate() {
++            let Some(slice) = entry else { continue };
++            if !slice.is_free() {
++                continue;
++            }
++            storage.dealloc(slice.storage.id);
++            slice.tainted.clear(failures);
++            *entry = None;
++            self.vacant.push(index);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::memory_management::EXTERNAL_POOL_POS;
++    use crate::storage::{StorageId, StorageUtilization};
++    use alloc::vec;
++
++    #[derive(Default)]
++    struct ReleaseLog {
++        released: Vec<StorageId>,
++    }
++
++    impl ComputeStorage for ReleaseLog {
++        type Resource = ();
++
++        fn alignment(&self) -> usize {
++            1
++        }
++
++        fn get(&mut self, _handle: &StorageHandle) -> Result<Self::Resource, IoError> {
++            Ok(())
++        }
++
++        fn alloc(&mut self, _size: u64) -> Result<StorageHandle, IoError> {
++            unreachable!("the external pool never allocates")
++        }
++
++        fn dealloc(&mut self, id: StorageId) {
++            self.released.push(id);
++        }
++
++        fn flush(&mut self) {}
++
++        fn bytes_allocated(&self) -> u64 {
++            0
++        }
++    }
++
++    fn storage(size: u64) -> StorageHandle {
++        StorageHandle::new(StorageId::new(), StorageUtilization { offset: 0, size })
++    }
++
++    #[test]
++    fn registered_storage_never_serves_a_reservation() {
++        let mut pool = ExternalPool::new(EXTERNAL_POOL_POS);
++        let mut failures = ErrorGraph::default();
++        drop(pool.register(storage(64)));
++
++        assert!(!pool.accept(64));
++        assert!(pool.try_reserve(64, &mut failures).is_none());
++    }
++
++    #[test]
++    fn explicit_cleanup_releases_free_storage_and_keeps_live_locations() {
++        let mut pool = ExternalPool::new(EXTERNAL_POOL_POS);
++        let mut log = ReleaseLog::default();
++        let mut failures = ErrorGraph::default();
++        let released = pool.register(storage(64));
++        let released_id = pool.find(&released.clone().binding()).unwrap().storage.id;
++        let retained = pool.register(storage(128));
++        drop(released);
++
++        pool.cleanup(&mut log, 0, Cleanup::Periodic, &mut failures);
++        assert!(log.released.is_empty());
++
++        pool.cleanup(&mut log, 0, Cleanup::Explicit, &mut failures);
++        assert_eq!(log.released, vec![released_id]);
++        assert_eq!(retained.descriptor().slice(), 1);
++        let slice = pool.find(&retained.clone().binding()).unwrap();
++        assert_eq!(slice.storage.size(), 128);
++        assert_eq!(pool.get_memory_usage().bytes_reserved, 128);
++
++        let reused = pool.register(storage(32));
++        assert_eq!(reused.descriptor().slice(), 0);
++    }
++}
+diff --git a/crates/cubecl-server/src/memory_management/memory_pool/mod.rs b/crates/cubecl-server/src/memory_management/memory_pool/mod.rs
+index b7474014..0608352e 100644
+--- a/crates/cubecl-server/src/memory_management/memory_pool/mod.rs
++++ b/crates/cubecl-server/src/memory_management/memory_pool/mod.rs
+@@ -3,6 +3,7 @@ pub(crate) use cubecl_runtime::memory_management::*;
+ mod base;
+ mod direct_pool;
+ mod exclusive_pool;
++mod external_pool;
+ mod memory_page;
+ mod persistent_pool;
+ mod sliced_pool;
+@@ -10,6 +11,7 @@ mod sliced_pool;
+ pub(crate) use base::*;
+ pub(crate) use direct_pool::*;
+ pub(crate) use exclusive_pool::*;
++pub(crate) use external_pool::*;
+ pub(crate) use memory_page::*;
+ pub(crate) use persistent_pool::*;
+ pub(crate) use sliced_pool::*;
+-- 
+2.53.0
+

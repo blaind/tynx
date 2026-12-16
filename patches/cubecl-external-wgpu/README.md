@@ -1,29 +1,38 @@
 # CubeCL external WGPU patch series
 
-These six patches are the reviewable source record for Tynx's temporary CubeCL
-fork. Applied in lexical order to upstream CubeCL
-`ba103c7f118524652647338dec09abf69a24a53e`, they produce the exact tree stored
-at `blaind/cubecl@74718177ac8357a70241dba74159700f955b1c7c`:
+These two patches are the reviewable source record for the CubeCL change Tynx's
+`external-wgpu` adapter needs: registering a buffer another wgpu user allocated
+as a CubeCL handle. Applied in lexical order to CubeCL `v0.11.4`
+(`d092bd99`), they produce the tree of the `feat/external-wgpu-buffers-0.11`
+branch:
 
 ```text
-3e706371a24c3fde1618bb7e19246bef5be8e422
+b2e3996d30accdd1546e6dae06f9f87d38b725a7
 ```
 
-Tynx builds do not apply these files. The workspace Cargo patch redirects the
-complete CubeCL dependency graph to that pinned fork so ordinary downstream
-Cargo builds are reproducible without a preparation step or a local checkout.
+Tynx builds do not apply these files. The workspace `[patch.crates-io]` table
+points every CubeCL crate at a checkout of that branch in `../cubecl-upstream`,
+beside this repository. To recreate it:
 
-Validate the pinned dependency topology and external-WGPU behavior with:
+```console
+git clone --branch v0.11.4 https://github.com/tracel-ai/cubecl ../cubecl-upstream
+git -C ../cubecl-upstream am "$PWD"/patches/cubecl-external-wgpu/*.patch
+```
+
+Validate the dependency topology and external-WGPU behavior with:
 
 ```console
 cargo xtask external-wgpu check
 cargo xtask external-wgpu test
 ```
 
-The adapter remains gated by Tynx's `external-wgpu` feature. The xtask verifies
-that every CubeCL package resolves to the fork revision and that the WGPU family
-has one released version identity. It does not apply or hash this patch series.
+The adapter remains gated by Tynx's `external-wgpu` and `wgpu` features. It
+needs CubeCL's WGSL compiler: SPIR-V kernels address buffers by device address,
+which an engine-allocated buffer does not carry, so builds that also enable
+`vulkan` reject adoption on Vulkan adapters that run SPIR-V. The xtask verifies
+that every CubeCL crate resolves to the local checkout at 0.11.4 and that the
+WGPU family has one released version identity. It does not apply or hash this
+patch series.
 
-Once the external-device and buffer-adoption API is available upstream, replace
-the workspace Cargo patch with the qualified upstream revision and retire this
-directory.
+Once a CubeCL release contains the external buffer API, drop the workspace
+Cargo patch and retire this directory.

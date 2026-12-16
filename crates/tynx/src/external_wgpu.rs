@@ -8,20 +8,18 @@ use std::{
 
 #[cfg(feature = "training")]
 use burn::backend::{Autodiff, AutodiffBackend};
-use burn::prelude::{DeviceKind, Shape, Tensor};
-use burn_fusion::{
-    Fusion, FusionBackend, FusionRuntime as BurnFusionRuntime, FusionTensor, NoOp, get_client,
-    stream::StreamId,
+use burn::{
+    backend::wgpu::{CubeBackend, CubeTensor},
+    prelude::{DeviceKind, Shape, Tensor},
 };
+use burn_fusion::{Fusion, FusionTensor, NoOp, get_client, stream::StreamId};
 use burn_ir::{BackendIr, InitOperationIr, OperationIr};
-#[cfg(feature = "wgpu")]
-use cubecl::wgpu::AutoCompiler;
-#[cfg(feature = "vulkan")]
-use cubecl::wgpu::SpirvCompiler;
 use cubecl::{
-    Runtime,
-    ir::{ElemType, FloatKind, StorageType},
-    wgpu::{RuntimeOptions, WgpuCompiler, WgpuDevice, WgpuResource, WgpuRuntime, WgpuSetup},
+    ir::{ElemType, FloatKind},
+    wgpu::{
+        AutoCompiler, RuntimeOptions, WgpuDevice, WgpuDeviceKind, WgpuResource, WgpuServer,
+        WgpuSetup,
+    },
 };
 
 use crate::{
@@ -29,16 +27,7 @@ use crate::{
     ExternalBufferLease, ExternalBufferUsage, Result, TynxError,
 };
 
-type RawWgpu<C> = burn::backend::wgpu::CubeBackend<WgpuRuntime<C>>;
-type FusedWgpu<C> = Fusion<RawWgpu<C>>;
-
-#[derive(Debug, Clone, Copy)]
-enum Compiler {
-    #[cfg(feature = "wgpu")]
-    Automatic,
-    #[cfg(feature = "vulkan")]
-    Vulkan,
-}
+type FusedWgpu = Fusion<CubeBackend>;
 
 /// An engine-owned WGPU buffer paired with its logical allocation lease.
 ///
@@ -51,50 +40,50 @@ struct ExternalWgpuBuffer {
 }
 
 macro_rules! copy_rank_f32 {
-    ($fused_backend:ty, $raw_backend:ty, $source:expr, $destination:expr) => {{
+    ($source:expr, $destination:expr) => {{
         let source = $source
-            .try_into_primitive::<$fused_backend>()
+            .try_into_primitive::<FusedWgpu>()
             .map_err(|error| external_error(format!("invalid external copy source: {error:?}")))?;
         let destination = $destination
-            .try_into_primitive::<$fused_backend>()
+            .try_into_primitive::<FusedWgpu>()
             .map_err(|error| {
                 external_error(format!("invalid external copy destination: {error:?}"))
             })?;
         let source_client = source.client.clone();
-        let source = source_client.resolve_tensor_float::<$raw_backend>(source);
+        let source = source_client.resolve_tensor_float::<CubeBackend>(source);
         let destination_client = destination.client.clone();
-        let destination = destination_client.resolve_tensor_float::<$raw_backend>(destination);
+        let destination = destination_client.resolve_tensor_float::<CubeBackend>(destination);
         let client = source.client.clone();
         cubecl::std::tensor::copy_into(
             &client,
             source.binding(),
             destination.binding(),
-            StorageType::Scalar(ElemType::Float(FloatKind::F32)),
+            ElemType::Float(FloatKind::F32),
         );
         Ok(())
     }};
 }
 
 macro_rules! copy_dyn_f32 {
-    ($fused_backend:ty, $raw_backend:ty, $source:expr, $destination:expr) => {{
+    ($source:expr, $destination:expr) => {{
         match ($source, $destination) {
             (DynTensor::R1(source), DynTensor::R1(destination)) => {
-                copy_rank_f32!($fused_backend, $raw_backend, source, destination)
+                copy_rank_f32!(source, destination)
             }
             (DynTensor::R2(source), DynTensor::R2(destination)) => {
-                copy_rank_f32!($fused_backend, $raw_backend, source, destination)
+                copy_rank_f32!(source, destination)
             }
             (DynTensor::R3(source), DynTensor::R3(destination)) => {
-                copy_rank_f32!($fused_backend, $raw_backend, source, destination)
+                copy_rank_f32!(source, destination)
             }
             (DynTensor::R4(source), DynTensor::R4(destination)) => {
-                copy_rank_f32!($fused_backend, $raw_backend, source, destination)
+                copy_rank_f32!(source, destination)
             }
             (DynTensor::R5(source), DynTensor::R5(destination)) => {
-                copy_rank_f32!($fused_backend, $raw_backend, source, destination)
+                copy_rank_f32!(source, destination)
             }
             (DynTensor::R6(source), DynTensor::R6(destination)) => {
-                copy_rank_f32!($fused_backend, $raw_backend, source, destination)
+                copy_rank_f32!(source, destination)
             }
             _ => Err(external_error(
                 "external copy requires source and destination to have the same rank",
@@ -117,12 +106,15 @@ impl Debug for ExternalWgpuBuffer {
 /// The context capability must be cloned into every external buffer lease, tensor descriptor, and
 /// producer submission token submitted to this context. Adoption registers a view of the original
 /// WGPU buffer with CubeCL; it does not allocate a staging buffer or copy tensor data.
+///
+/// Adoption needs WGSL kernels. SPIR-V kernels address buffers by device address, which an
+/// engine-allocated buffer does not carry, so a build that also enables Tynx's `vulkan` feature
+/// rejects adoption on Vulkan adapters that run SPIR-V.
 #[derive(Debug, Clone)]
 pub struct ExternalWgpuContext {
     capability: DeviceContextCapability,
     runtime_device: WgpuDevice,
     device: Device,
-    compiler: Compiler,
     binding_alignment: u64,
 }
 
@@ -131,7 +123,6 @@ impl ExternalWgpuContext {
     ///
     /// This is the integration-oriented convenience form of [`Self::from_wgpu_setup`]. It avoids
     /// requiring downstream engines to depend on CubeCL merely to construct its setup value.
-    #[cfg(feature = "wgpu")]
     pub fn from_wgpu_handles(
         instance: wgpu::Instance,
         adapter: wgpu::Adapter,
@@ -155,37 +146,19 @@ impl ExternalWgpuContext {
     ///
     /// Create at most one Tynx context for each engine device generation. Other runtimes may use
     /// the same underlying device and queue through their own CubeCL runtime identities.
-    #[cfg(feature = "wgpu")]
     pub fn from_wgpu_setup(setup: WgpuSetup, options: RuntimeOptions) -> Result<Self> {
         let binding_alignment =
             u64::from(setup.device.limits().min_storage_buffer_offset_alignment);
-        let runtime_device = cubecl::wgpu::init_device(setup, options);
+        let runtime_device = cubecl::wgpu::try_init_device(setup, options).map_err(|error| {
+            external_error(format!(
+                "CubeCL could not register the engine device: {error}"
+            ))
+        })?;
         let device = Device::wgpu(existing_device_kind(&runtime_device)?);
         Ok(Self {
             capability: DeviceContextCapability::new(),
             runtime_device,
             device,
-            compiler: Compiler::Automatic,
-            binding_alignment,
-        })
-    }
-
-    /// Initialize the SPIR-V compiler on an existing engine device and queue.
-    ///
-    /// Create at most one Tynx context for each engine device generation. Other runtimes may use
-    /// the same underlying device and queue through their own CubeCL runtime identities.
-    #[cfg(feature = "vulkan")]
-    pub fn from_vulkan_setup(setup: WgpuSetup, options: RuntimeOptions) -> Result<Self> {
-        let binding_alignment =
-            u64::from(setup.device.limits().min_storage_buffer_offset_alignment);
-        let runtime_device =
-            cubecl::wgpu::init_device_with_compiler::<SpirvCompiler>(setup, options);
-        let device = Device::vulkan(existing_device_kind(&runtime_device)?);
-        Ok(Self {
-            capability: DeviceContextCapability::new(),
-            runtime_device,
-            device,
-            compiler: Compiler::Vulkan,
             binding_alignment,
         })
     }
@@ -256,37 +229,22 @@ impl ExternalWgpuContext {
     /// If the adapter is actually lost, synchronization may return a visible device error; the
     /// integration must still drop the old context after dropping its tensors and tapes.
     pub fn reclaim_unused_external_buffers(&self) -> Result<()> {
-        match self.compiler {
-            #[cfg(feature = "wgpu")]
-            Compiler::Automatic => {
-                reclaim_unused_external::<AutoCompiler>(&self.runtime_device, &self.device)
-            }
-            #[cfg(feature = "vulkan")]
-            Compiler::Vulkan => {
-                reclaim_unused_external::<SpirvCompiler>(&self.runtime_device, &self.device)
-            }
-        }
+        // Complete queued bindings before asking CubeCL which external registrations are unused.
+        // Cleaning first leaves the just-submitted binding live until an unrelated later cleanup.
+        crate::synchronize(&self.device)?;
+        runtime_client(&self.runtime_device)
+            .memory_cleanup()
+            .map_err(|error| external_error(format!("CubeCL memory cleanup failed: {error}")))?;
+        // Process the allocator release queued by cleanup so external owners observe reclamation
+        // before this explicit transaction boundary returns.
+        crate::synchronize(&self.device)
     }
 
     /// Adopt an acquired descriptor as a read-only inference tensor without copying.
     pub fn adopt_f32(&self, descriptor: AcquiredExternalTensorDescriptor) -> Result<DynTensor> {
         self.ensure_context(&descriptor)?;
-        match self.compiler {
-            #[cfg(feature = "wgpu")]
-            Compiler::Automatic => {
-                let (tensor, shape) =
-                    register_external::<AutoCompiler>(descriptor, self.runtime_device.clone())?;
-                let tensor = into_fusion::<AutoCompiler>(tensor, &shape);
-                into_dyn_inference::<FusedWgpu<AutoCompiler>>(tensor, &shape)
-            }
-            #[cfg(feature = "vulkan")]
-            Compiler::Vulkan => {
-                let (tensor, shape) =
-                    register_external::<SpirvCompiler>(descriptor, self.runtime_device.clone())?;
-                let tensor = into_fusion::<SpirvCompiler>(tensor, &shape);
-                into_dyn_inference::<FusedWgpu<SpirvCompiler>>(tensor, &shape)
-            }
-        }
+        let (tensor, shape) = register_external(descriptor, &self.runtime_device)?;
+        into_dyn_inference::<FusedWgpu>(into_fusion(tensor, &shape), &shape)
     }
 
     /// Adopt a writable engine-owned f32 buffer.
@@ -334,26 +292,7 @@ impl ExternalWgpuContext {
             )));
         }
 
-        match self.compiler {
-            #[cfg(feature = "wgpu")]
-            Compiler::Automatic => {
-                copy_dyn_f32!(
-                    FusedWgpu<AutoCompiler>,
-                    RawWgpu<AutoCompiler>,
-                    source,
-                    destination
-                )
-            }
-            #[cfg(feature = "vulkan")]
-            Compiler::Vulkan => {
-                copy_dyn_f32!(
-                    FusedWgpu<SpirvCompiler>,
-                    RawWgpu<SpirvCompiler>,
-                    source,
-                    destination
-                )
-            }
-        }
+        copy_dyn_f32!(source, destination)
     }
 
     /// Adopt an acquired descriptor as a read-only tensor on the autodiff backend.
@@ -366,22 +305,8 @@ impl ExternalWgpuContext {
         descriptor: AcquiredExternalTensorDescriptor,
     ) -> Result<DynTensor> {
         self.ensure_context(&descriptor)?;
-        match self.compiler {
-            #[cfg(feature = "wgpu")]
-            Compiler::Automatic => {
-                let (tensor, shape) =
-                    register_external::<AutoCompiler>(descriptor, self.runtime_device.clone())?;
-                let tensor = into_fusion::<AutoCompiler>(tensor, &shape);
-                into_dyn_training::<FusedWgpu<AutoCompiler>>(tensor, &shape)
-            }
-            #[cfg(feature = "vulkan")]
-            Compiler::Vulkan => {
-                let (tensor, shape) =
-                    register_external::<SpirvCompiler>(descriptor, self.runtime_device.clone())?;
-                let tensor = into_fusion::<SpirvCompiler>(tensor, &shape);
-                into_dyn_training::<FusedWgpu<SpirvCompiler>>(tensor, &shape)
-            }
-        }
+        let (tensor, shape) = register_external(descriptor, &self.runtime_device)?;
+        into_dyn_training::<FusedWgpu>(into_fusion(tensor, &shape), &shape)
     }
 
     fn ensure_context(&self, descriptor: &AcquiredExternalTensorDescriptor) -> Result<()> {
@@ -403,32 +328,23 @@ impl ExternalWgpuContext {
     }
 }
 
-fn reclaim_unused_external<C: WgpuCompiler>(
-    runtime_device: &WgpuDevice,
-    device: &Device,
-) -> Result<()> {
-    // Complete queued bindings before asking CubeCL which external registrations are unused.
-    // Cleaning first leaves the just-submitted binding live until an unrelated later cleanup.
-    crate::synchronize(device)?;
-    WgpuRuntime::<C>::client(runtime_device).memory_cleanup();
-    // Process the allocator release queued by cleanup so external owners observe reclamation
-    // before this explicit transaction boundary returns.
-    crate::synchronize(device)
+fn runtime_client(device: &WgpuDevice) -> cubecl::client::Client {
+    cubecl::Device::from(device.clone()).client()
 }
 
 fn existing_device_kind(device: &WgpuDevice) -> Result<DeviceKind> {
-    match device {
-        WgpuDevice::Existing(id) => Ok(DeviceKind::Existing(*id)),
+    match &device.kind {
+        WgpuDeviceKind::Existing(id) => Ok(DeviceKind::Existing(*id)),
         other => Err(external_error(format!(
             "CubeCL external-device initialization returned unexpected device {other:?}"
         ))),
     }
 }
 
-fn register_external<C: WgpuCompiler>(
+fn register_external(
     descriptor: AcquiredExternalTensorDescriptor,
-    device: WgpuDevice,
-) -> Result<(burn::backend::wgpu::CubeTensor<WgpuRuntime<C>>, Vec<usize>)> {
+    device: &WgpuDevice,
+) -> Result<(CubeTensor, Vec<usize>)> {
     let buffer = descriptor
         .buffer()
         .resource::<ExternalWgpuBuffer>()
@@ -436,7 +352,7 @@ fn register_external<C: WgpuCompiler>(
             external_error("external buffer was not created by ExternalWgpuContext::lease_buffer")
         })?;
     let shape = descriptor.shape().to_vec();
-    let client = WgpuRuntime::<C>::client(&device);
+    let client = runtime_client(device);
     let resource = WgpuResource::from_external_buffer_with_retention(
         buffer.buffer.clone(),
         descriptor.offset_bytes(),
@@ -444,11 +360,11 @@ fn register_external<C: WgpuCompiler>(
         Arc::new(descriptor.retain()),
     );
     let handle = client
-        .register_external(resource)
+        .register_external::<WgpuServer<AutoCompiler>>(resource)
         .map_err(|error| external_error(format!("CubeCL rejected external buffer: {error}")))?;
-    let tensor = burn::backend::wgpu::CubeTensor::new_contiguous(
+    let tensor = CubeTensor::new_contiguous(
         client,
-        device,
+        cubecl::Device::from(device.clone()),
         Shape::from(shape.clone()),
         handle,
         descriptor.dtype(),
@@ -456,23 +372,14 @@ fn register_external<C: WgpuCompiler>(
     Ok((tensor, shape))
 }
 
-fn into_fusion<C>(
-    tensor: burn::backend::wgpu::CubeTensor<WgpuRuntime<C>>,
+fn into_fusion(
+    tensor: CubeTensor,
     shape: &[usize],
-) -> FusionTensor<<RawWgpu<C> as FusionBackend>::FusionRuntime>
-where
-    C: WgpuCompiler,
-    RawWgpu<C>: FusionBackend
-        + burn::backend::Backend<
-            Device = WgpuDevice,
-            FloatTensorPrimitive = burn::backend::wgpu::CubeTensor<WgpuRuntime<C>>,
-        >,
-    <RawWgpu<C> as FusionBackend>::FusionRuntime: BurnFusionRuntime<FusionDevice = WgpuDevice>,
-{
+) -> FusionTensor<<CubeBackend as burn_fusion::FusionBackend>::FusionRuntime> {
     let device = tensor.device.clone();
     let dtype = tensor.dtype;
-    let handle = <RawWgpu<C> as BackendIr>::float_tensor_handle(tensor);
-    let client = get_client::<RawWgpu<C>>(&device);
+    let handle = <CubeBackend as BackendIr>::float_tensor_handle(tensor);
+    let client = get_client::<CubeBackend>(&device);
     let descriptor = InitOperationIr::create(Shape::from(shape.to_vec()), dtype, || {
         client.register_tensor_handle(handle)
     });
@@ -480,7 +387,7 @@ where
         .register(
             StreamId::current(),
             OperationIr::Init(descriptor),
-            NoOp::<RawWgpu<C>>::new(),
+            NoOp::<CubeBackend>::new(),
         )
         .remove(0)
 }
@@ -585,7 +492,10 @@ mod tests {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::NOOP,
             backend_options: wgpu::BackendOptions {
-                noop: wgpu::NoopBackendOptions { enable: true },
+                noop: wgpu::NoopBackendOptions {
+                    enable: true,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -614,20 +524,19 @@ mod tests {
             power_preference: wgpu::PowerPreference::LowPower,
             force_fallback_adapter: false,
             compatible_surface: None,
+            ..Default::default()
         }))
         .ok()?;
-        let (device, queue) = pollster::block_on(
-            adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("Tynx external WGPU execution test"),
-                required_features: adapter
-                    .features()
-                    .difference(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS),
-                required_limits: adapter.limits(),
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-                trace: wgpu::Trace::Off,
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            }),
-        )
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("Tynx external WGPU execution test"),
+            required_features: adapter.features().difference(
+                wgpu::Features::MAPPABLE_PRIMARY_BUFFERS | wgpu::Features::all_experimental_mask(),
+            ),
+            required_limits: adapter.limits(),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        }))
         .ok()?;
         let backend = adapter.get_info().backend;
         Some(WgpuSetup {
@@ -746,7 +655,10 @@ mod tests {
         let buffer = setup.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Tynx external execution test"),
             size: 256,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            // Reading an adopted tensor back copies out of the engine buffer.
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let context =
@@ -769,10 +681,10 @@ mod tests {
             _ => panic!("expected rank-1 external tensor"),
         };
         let client = primitive.client.clone();
-        let primitive = client.resolve_tensor_float::<RawWgpu<AutoCompiler>>(primitive);
+        let primitive = client.resolve_tensor_float::<CubeBackend>(primitive);
         let resource = primitive
             .client
-            .get_resource(primitive.handle.clone())
+            .get_resource::<WgpuServer<AutoCompiler>>(primitive.handle.clone())
             .unwrap();
         assert_eq!(resource.resource().buffer, buffer);
         assert_eq!(resource.resource().offset, 0);
@@ -920,7 +832,7 @@ mod tests {
         drop(gradients);
         drop(loss);
         drop(parameter);
-        crate::synchronize(&context.training_device()).unwrap();
+        context.reclaim_unused_external_buffers().unwrap();
         assert!(owner_weak.upgrade().is_none());
         assert_eq!(releases.load(Ordering::SeqCst), 1);
     }

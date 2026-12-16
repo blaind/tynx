@@ -6,11 +6,10 @@ use std::{
 
 use serde::Deserialize;
 
-const CUBECL_REVISION: &str = "74718177ac8357a70241dba74159700f955b1c7c";
-const CUBECL_SOURCE: &str = "git+https://github.com/blaind/cubecl?";
-const UPSTREAM_CUBECL_SOURCE: &str = "git+https://github.com/tracel-ai/cubecl";
+const CUBECL_VERSION: &str = "0.11.4";
 const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
+/// Every crate of the CubeCL workspace in the graph, all patched to the local checkout.
 const CUBECL_CRATES: &[&str] = &[
     "cubecl",
     "cubecl-common",
@@ -18,28 +17,36 @@ const CUBECL_CRATES: &[&str] = &[
     "cubecl-cpp",
     "cubecl-cpu",
     "cubecl-cuda",
+    "cubecl-environment",
     "cubecl-hip",
     "cubecl-ir",
+    "cubecl-llvm",
     "cubecl-macros",
     "cubecl-macros-internal",
+    "cubecl-metal",
+    "cubecl-monitoring",
     "cubecl-opt",
     "cubecl-runtime",
+    "cubecl-server",
     "cubecl-spirv",
     "cubecl-std",
     "cubecl-wgpu",
     "cubecl-zspace",
 ];
 
+/// Released crates outside the CubeCL workspace that keep their crates.io source.
+const CUBECL_EXTERNAL_CRATES: &[&str] = &["cubecl-hip-sys"];
+
 const WGPU_CRATES: &[(&str, &str)] = &[
-    ("naga", "29.0.4"),
-    ("wgpu", "29.0.3"),
-    ("wgpu-core", "29.0.4"),
-    ("wgpu-core-deps-apple", "29.0.4"),
-    ("wgpu-core-deps-emscripten", "29.0.4"),
-    ("wgpu-core-deps-windows-linux-android", "29.0.4"),
-    ("wgpu-hal", "29.0.4"),
-    ("wgpu-naga-bridge", "29.0.4"),
-    ("wgpu-types", "29.0.4"),
+    ("naga", "30.0.1"),
+    ("wgpu", "30.0.1"),
+    ("wgpu-core", "30.0.1"),
+    ("wgpu-core-deps-apple", "30.0.1"),
+    ("wgpu-core-deps-emscripten", "30.0.1"),
+    ("wgpu-core-deps-windows-linux-android", "30.0.1"),
+    ("wgpu-hal", "30.0.1"),
+    ("wgpu-naga-bridge", "30.0.1"),
+    ("wgpu-types", "30.0.1"),
 ];
 
 #[derive(Deserialize)]
@@ -75,18 +82,6 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
                     "--no-default-features",
                     "--features",
                     "external-wgpu,flex,training,wgpu",
-                ],
-            )?;
-            cargo(
-                &root,
-                &[
-                    "check",
-                    "-p",
-                    "tynx",
-                    "--locked",
-                    "--no-default-features",
-                    "--features",
-                    "external-wgpu,flex,training,vulkan",
                 ],
             )
         }
@@ -137,7 +132,7 @@ fn verify_topology(root: &Path) -> Result<(), String> {
     verify_lockfile(&lockfile)?;
 
     println!(
-        "external-WGPU topology verified: {} CubeCL packages at blaind/cubecl@{CUBECL_REVISION}; {} crates.io WGPU-family packages",
+        "external-WGPU topology verified: {} CubeCL {CUBECL_VERSION} packages from the local checkout; {} crates.io WGPU-family packages",
         CUBECL_CRATES.len(),
         WGPU_CRATES.len()
     );
@@ -159,26 +154,22 @@ fn verify_lockfile(lockfile: &Lockfile) -> Result<(), String> {
             ));
         }
         let package = packages[0];
-        let source = package.source.as_deref().unwrap_or("<workspace/path>");
-        if !source.starts_with(CUBECL_SOURCE) || !source.ends_with(&format!("#{CUBECL_REVISION}")) {
+        if package.version != CUBECL_VERSION || package.source.is_some() {
             return Err(format!(
-                "{name} {} resolves from {source}, expected blaind/cubecl@{CUBECL_REVISION}",
-                package.version
+                "{name} resolves as {} from {}, expected {CUBECL_VERSION} from the local CubeCL checkout",
+                package.version,
+                package.source.as_deref().unwrap_or("<workspace/path>")
             ));
         }
     }
 
     for package in &lockfile.package {
-        let source = package.source.as_deref().unwrap_or("<workspace/path>");
-        if source.starts_with(UPSTREAM_CUBECL_SOURCE) {
+        if is_cubecl_package(package)
+            && !CUBECL_CRATES.contains(&package.name.as_str())
+            && !CUBECL_EXTERNAL_CRATES.contains(&package.name.as_str())
+        {
             return Err(format!(
-                "{} {} still resolves from upstream CubeCL: {source}",
-                package.name, package.version
-            ));
-        }
-        if is_cubecl_git_package(package) && !CUBECL_CRATES.contains(&package.name.as_str()) {
-            return Err(format!(
-                "unexpected CubeCL git package {} {}; update the complete topology contract",
+                "unexpected CubeCL package {} {}; update the complete topology contract",
                 package.name, package.version
             ));
         }
@@ -223,12 +214,8 @@ fn verify_lockfile(lockfile: &Lockfile) -> Result<(), String> {
     Ok(())
 }
 
-fn is_cubecl_git_package(package: &Package) -> bool {
-    (package.name == "cubecl" || package.name.starts_with("cubecl-"))
-        && package
-            .source
-            .as_deref()
-            .is_some_and(|source| source.starts_with("git+"))
+fn is_cubecl_package(package: &Package) -> bool {
+    package.name == "cubecl" || package.name.starts_with("cubecl-")
 }
 
 fn package_identities(packages: &[&Package]) -> String {
@@ -282,12 +269,15 @@ mod tests {
             .iter()
             .map(|name| Package {
                 name: (*name).to_string(),
-                version: "0.11.0-pre.1".to_string(),
-                source: Some(format!(
-                    "{CUBECL_SOURCE}rev={CUBECL_REVISION}#{CUBECL_REVISION}"
-                )),
+                version: CUBECL_VERSION.to_string(),
+                source: None,
             })
             .collect::<Vec<_>>();
+        package.extend(CUBECL_EXTERNAL_CRATES.iter().map(|name| Package {
+            name: (*name).to_string(),
+            version: "7.14.6085002".to_string(),
+            source: Some(CRATES_IO_SOURCE.to_string()),
+        }));
         package.extend(WGPU_CRATES.iter().map(|(name, version)| Package {
             name: (*name).to_string(),
             version: (*version).to_string(),
@@ -302,19 +292,32 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_residual_upstream_cubecl_package() {
+    fn rejects_an_unpatched_cubecl_package() {
+        let mut lockfile = valid_lockfile();
+        let package = lockfile
+            .package
+            .iter_mut()
+            .find(|package| package.name == "cubecl-wgpu")
+            .unwrap();
+        package.source = Some(CRATES_IO_SOURCE.to_string());
+
+        let error = verify_lockfile(&lockfile).unwrap_err();
+
+        assert!(error.contains("expected 0.11.4 from the local CubeCL checkout"));
+    }
+
+    #[test]
+    fn rejects_an_unexpected_cubecl_package() {
         let mut lockfile = valid_lockfile();
         lockfile.package.push(Package {
             name: "cubecl-new".to_string(),
-            version: "0.11.0-pre.1".to_string(),
-            source: Some(format!(
-                "{UPSTREAM_CUBECL_SOURCE}?rev={CUBECL_REVISION}#{CUBECL_REVISION}"
-            )),
+            version: CUBECL_VERSION.to_string(),
+            source: None,
         });
 
         let error = verify_lockfile(&lockfile).unwrap_err();
 
-        assert!(error.contains("still resolves from upstream CubeCL"));
+        assert!(error.contains("unexpected CubeCL package"));
     }
 
     #[test]
@@ -322,7 +325,7 @@ mod tests {
         let mut lockfile = valid_lockfile();
         lockfile.package.push(Package {
             name: "wgpu".to_string(),
-            version: "30.0.0".to_string(),
+            version: "30.0.2".to_string(),
             source: Some(CRATES_IO_SOURCE.to_string()),
         });
 
@@ -336,7 +339,7 @@ mod tests {
         let mut lockfile = valid_lockfile();
         lockfile.package.push(Package {
             name: "wgpu-new-platform".to_string(),
-            version: "29.0.4".to_string(),
+            version: "30.0.1".to_string(),
             source: Some(CRATES_IO_SOURCE.to_string()),
         });
 

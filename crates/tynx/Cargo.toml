@@ -20,8 +20,8 @@ onnx-ir = "0.22.0"
 pollster = { version = "0.4", optional = true }
 protobuf = "3"
 thiserror = "2"
-# Keep this exact release aligned with Bevy 0.20. The external-wgpu xtask applies the same
-# dependency to its patched CubeCL checkout so engine and learner share one Rust type identity.
+# Keep this exact release aligned with Bevy 0.20. The external-wgpu xtask verifies that CubeCL
+# resolves the same version, so engine and learner share one Rust type identity.
 wgpu = { version = "=30.0.1", optional = true, default-features = false }
 
 [features]

@@ -29,3 +29,28 @@ unsafe_code = "forbid"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+
+# External WGPU buffer registration is not in a CubeCL release yet. Until it is, every CubeCL
+# crate resolves to a checkout of CubeCL v0.11.4 with that change, beside this repository.
+[patch.crates-io]
+cubecl = { path = "../cubecl-upstream/crates/cubecl" }
+cubecl-common = { path = "../cubecl-upstream/crates/cubecl-common" }
+cubecl-core = { path = "../cubecl-upstream/crates/cubecl-core" }
+cubecl-cpp = { path = "../cubecl-upstream/crates/cubecl-cpp" }
+cubecl-cpu = { path = "../cubecl-upstream/crates/cubecl-cpu" }
+cubecl-cuda = { path = "../cubecl-upstream/crates/cubecl-cuda" }
+cubecl-environment = { path = "../cubecl-upstream/crates/cubecl-environment" }
+cubecl-hip = { path = "../cubecl-upstream/crates/cubecl-hip" }
+cubecl-ir = { path = "../cubecl-upstream/crates/cubecl-ir" }
+cubecl-llvm = { path = "../cubecl-upstream/crates/cubecl-llvm" }
+cubecl-macros = { path = "../cubecl-upstream/crates/cubecl-macros" }
+cubecl-macros-internal = { path = "../cubecl-upstream/crates/cubecl-macros-internal" }
+cubecl-metal = { path = "../cubecl-upstream/crates/cubecl-metal" }
+cubecl-monitoring = { path = "../cubecl-upstream/crates/cubecl-monitoring" }
+cubecl-opt = { path = "../cubecl-upstream/crates/cubecl-opt" }
+cubecl-runtime = { path = "../cubecl-upstream/crates/cubecl-runtime" }
+cubecl-server = { path = "../cubecl-upstream/crates/cubecl-server" }
+cubecl-spirv = { path = "../cubecl-upstream/crates/cubecl-spirv" }
+cubecl-std = { path = "../cubecl-upstream/crates/cubecl-std" }
+cubecl-wgpu = { path = "../cubecl-upstream/crates/cubecl-wgpu" }
+cubecl-zspace = { path = "../cubecl-upstream/crates/cubecl-zspace" }
