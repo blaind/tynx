@@ -14,4 +14,5 @@ wildcards = "allow"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# CubeCL v0.11.4 with external WGPU buffer registration; see patches/cubecl-external-wgpu.
+allow-git = ["https://github.com/blaind/cubecl"]
