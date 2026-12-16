@@ -188,6 +188,10 @@ impl ExternalWgpuContext {
     /// The returned lease derives its byte length, storage usage, and binding alignment from the
     /// actual WGPU objects. The owner can release an engine read lease from its `Drop`
     /// implementation; Tynx keeps it alive through asynchronous execution and autodiff.
+    ///
+    /// Adoption requires `STORAGE`, `COPY_SRC` and `COPY_DST` usage: kernels bind the buffer,
+    /// reads copy out of it and writes copy into it. CubeCL refuses a buffer that lacks any of
+    /// them when it is adopted.
     pub fn lease_buffer<R>(
         &self,
         buffer: wgpu::Buffer,
@@ -622,11 +626,21 @@ mod tests {
     }
 
     fn context_and_buffer() -> (ExternalWgpuContext, wgpu::Buffer) {
+        context_and_buffer_with_usage(
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+        )
+    }
+
+    fn context_and_buffer_with_usage(
+        usage: wgpu::BufferUsages,
+    ) -> (ExternalWgpuContext, wgpu::Buffer) {
         let setup = noop_setup();
         let buffer = setup.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Tynx external adoption test"),
             size: 256,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage,
             mapped_at_creation: false,
         });
         (
@@ -655,7 +669,6 @@ mod tests {
         let buffer = setup.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Tynx external execution test"),
             size: 256,
-            // Reading an adopted tensor back copies out of the engine buffer.
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
@@ -863,6 +876,22 @@ mod tests {
 
         assert!(error.to_string().contains("generation is retired"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn refuses_an_engine_buffer_without_copy_usages() {
+        let (context, buffer) = context_and_buffer_with_usage(wgpu::BufferUsages::STORAGE);
+        let (descriptor, _, owner, calls) = descriptor(&context, buffer);
+
+        let error = context.adopt_f32(descriptor).unwrap_err().to_string();
+
+        assert!(error.contains("CubeCL rejected external buffer"), "{error}");
+        assert!(
+            error.contains("lacks BufferUsages(COPY_SRC | COPY_DST)"),
+            "{error}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(owner.upgrade().is_none());
     }
 
     #[test]
