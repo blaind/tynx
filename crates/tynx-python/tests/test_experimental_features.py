@@ -42,8 +42,16 @@ def test_fourier_features_capture_and_backpropagate() -> None:
 
     assert output.shape == (1, 27)
     assert replay.shape == (1, 27)
+    scales = [math.pi * 2.0**exponent for exponent in range(4)]
     assert input.grad is not None
-    assert all(math.isfinite(cast(float, value)) for value in input.grad.flatten().tolist())
+    assert input.grad.flatten().tolist() == pytest.approx(
+        [
+            1.0 + sum(scale * (math.cos(scale * x) - math.sin(scale * x)) for scale in scales)
+            for x in (0.1, 0.2, 0.3)
+        ],
+        rel=1e-4,
+        abs=1e-4,
+    )
     assert compiled.compile_count == 1
     assert compiled.replay_count == 1
 
@@ -53,6 +61,7 @@ def test_fourier_features_capture_and_backpropagate() -> None:
     [
         (lambda: tynx.experimental.nn.FourierFeatures(0, frequencies=1), "in_features"),
         (lambda: tynx.experimental.nn.FourierFeatures(2, frequencies=0), "frequencies"),
+        (lambda: tynx.experimental.nn.FourierFeatures(2, frequencies=21), "at most 20"),
         (
             lambda: tynx.experimental.nn.FourierFeatures(
                 2,
@@ -68,6 +77,15 @@ def test_fourier_features_reject_invalid_configuration(
 ) -> None:
     with pytest.raises((TypeError, ValueError), match=message):
         factory()
+
+
+def test_fourier_features_highest_band_stays_finite() -> None:
+    layer = tynx.experimental.nn.FourierFeatures(1, frequencies=20, include_input=False)
+
+    values = layer(tynx.Tensor([[1.0]])).flatten().tolist()
+
+    assert len(values) == 40
+    assert all(math.isfinite(cast(float, value)) for value in values)
 
 
 def test_fourier_features_reject_wrong_shape_and_dtype() -> None:

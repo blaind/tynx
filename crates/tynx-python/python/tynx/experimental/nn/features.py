@@ -5,9 +5,17 @@ import math
 from ..._tynx import Tensor, cat
 from ...nn.modules.module import Module
 
+# With more bands, float32 rounds the highest band of a unit input by over 1/8 radian.
+_MAX_FREQUENCIES = 20
+
 
 class FourierFeatures(Module):
-    """Append fixed power-of-two sine/cosine features on the final dimension."""
+    """Append fixed power-of-two sine/cosine features on the final dimension.
+
+    This is the deterministic NeRF-style positional encoding: band ``k`` appends
+    ``sin(2**k * pi * x)`` and then ``cos(2**k * pi * x)``, after the input when
+    ``include_input`` is true. ``frequencies`` counts the bands, at most 20.
+    """
 
     def __init__(
         self,
@@ -19,6 +27,11 @@ class FourierFeatures(Module):
         super().__init__()
         self.in_features = _positive_integer(in_features, "in_features")
         self.frequencies = _positive_integer(frequencies, "frequencies")
+        if self.frequencies > _MAX_FREQUENCIES:
+            raise ValueError(
+                f"frequencies must be at most {_MAX_FREQUENCIES}, got {frequencies}: "
+                "float32 cannot resolve the phase of higher bands"
+            )
         if type(include_input) is not bool:
             raise TypeError(f"include_input must be a bool, got {type(include_input).__qualname__}")
         self.include_input = include_input
