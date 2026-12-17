@@ -10,8 +10,8 @@ device work internally; that does not change Python-visible eager semantics.
 | --- | --- |
 | Tensor storage | `float32`, `int64`, and `bool`; ranks 1 to 6; Python scalars and rectangular sequences; NumPy interchange |
 | Differentiation | Reverse-mode autograd for `float32`, leaf and parameter gradients, `backward()` from a one-element loss or with an explicit gradient, accumulation until `zero_grad`, `detach`, and `no_grad` |
-| Core math | Broadcast arithmetic, matmul, reductions, extrema, activations, softmax/log-softmax, clamp, reshape/flatten/transpose/permute/squeeze/unsqueeze, masks/where, and differentiable gather |
-| Layers | `Linear`, `Conv2d`, `Embedding`, pooling, `LayerNorm`, `BatchNorm1d`, `BatchNorm2d`, `Dropout`, `ReLU`, and `Sequential` |
+| Core math | Broadcast arithmetic, matmul, reductions, extrema, activations, sine/cosine, softmax/log-softmax, clamp, reshape/flatten/transpose/permute/squeeze/unsqueeze, masks/where, and differentiable gather |
+| Layers | `Linear`, `Conv2d`, `Embedding`, pooling, `LayerNorm`, `BatchNorm1d`, `BatchNorm2d`, `Dropout`, `ReLU`, `SiLU`, and `Sequential`; `tynx.experimental.nn.FourierFeatures`, which may change between minor releases |
 | Losses | MSE, cross entropy, and binary cross entropy with logits; `reduction` supports `none`, `mean`, and `sum` |
 | Optimizers | SGD, Adam, and AdamW; parameter groups; learning-rate schedulers; gradient clipping; native resumable state |
 | State | Stable `Parameter`/`Buffer` identity, deterministic named traversal, state dictionaries, hard/Polyak target updates, and atomic model-plus-optimizer checkpoints |
