@@ -2,7 +2,11 @@
 
 use std::sync::Mutex;
 
+use burn::tensor::DType;
+
 use crate::error::{Result, TynxError};
+#[cfg(all(feature = "external-wgpu", feature = "wgpu"))]
+use crate::external_wgpu::engine_device_supports;
 
 static LAST_DEVICE_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
@@ -183,6 +187,19 @@ pub fn default_device() -> burn::tensor::Device {
         probe::configure_default_device();
     }
     burn::tensor::Device::default()
+}
+
+/// Whether `device` can compute in `dtype`, not only store it.
+///
+/// This is Burn's report for the backend, narrowed for an engine-owned WGPU device registered
+/// by `ExternalWgpuContext`: CubeCL derives half precision from the adapter, while kernels can
+/// only use what the engine enabled on its device.
+pub fn supports_dtype(device: &burn::tensor::Device, dtype: DType) -> bool {
+    #[cfg(all(feature = "external-wgpu", feature = "wgpu"))]
+    if let Some(supported) = engine_device_supports(device, dtype) {
+        return supported;
+    }
+    device.supports_dtype(dtype)
 }
 
 /// Return the maximum single storage allocation for the selected default GPU.

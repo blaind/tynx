@@ -30,6 +30,34 @@ use crate::{
 
 type FusedWgpu = Fusion<CubeBackend>;
 
+/// Half-precision support of every engine device a context registered.
+///
+/// CubeCL derives its type support from the adapter, so Burn reports f16 for an engine device
+/// created without `SHADER_F16` even though its kernels cannot use half precision.
+static ENGINE_F16: Mutex<Vec<(Device, bool)>> = Mutex::new(Vec::new());
+
+fn same_device(left: &Device, right: &Device) -> bool {
+    left.clone().inner() == right.clone().inner()
+}
+
+fn register_engine_device(device: &Device, supports_f16: bool) {
+    let mut devices = ENGINE_F16.lock().unwrap_or_else(PoisonError::into_inner);
+    devices.retain(|(known, _)| !same_device(known, device));
+    devices.push((device.clone(), supports_f16));
+}
+
+/// Whether a registered engine device computes in `dtype`, when its own features decide it.
+pub(crate) fn engine_device_supports(device: &Device, dtype: DType) -> Option<bool> {
+    if dtype != DType::F16 {
+        return None;
+    }
+    let devices = ENGINE_F16.lock().unwrap_or_else(PoisonError::into_inner);
+    devices
+        .iter()
+        .find(|(known, _)| same_device(known, device))
+        .map(|(_, supported)| *supported)
+}
+
 /// Storage bindings are bound in whole 32-bit words.
 const BINDING_WORD_BYTES: u64 = 4;
 
@@ -277,6 +305,7 @@ impl ExternalWgpuContext {
             .max(BINDING_WORD_BYTES);
         let supports_f16 = device_f16 && properties.supports_type(ElemType::Float(FloatKind::F16));
         let device = Device::wgpu(existing_device_kind(&runtime_device)?);
+        register_engine_device(&device, supports_f16);
         Ok(Self {
             capability: DeviceContextCapability::new(),
             runtime_device,
@@ -976,6 +1005,7 @@ mod tests {
     use super::*;
     use crate::{
         DType, ExternalAccess, ExternalSubmission, ExternalTensorDescriptor, SubmissionToken,
+        supports_dtype,
     };
 
     #[derive(Debug)]
@@ -1778,6 +1808,19 @@ mod tests {
         assert!(weak.upgrade().is_none());
         assert_eq!(releases.load(Ordering::SeqCst), 1);
         assert_eq!(context.registrations.len(), 0);
+    }
+
+    #[test]
+    fn reports_no_f16_compute_for_an_engine_device_without_shader_f16() {
+        let (context, _buffer) = context_and_buffer();
+        let device = context.device();
+
+        // Burn reads CubeCL's adapter-derived support, which still lists f16 here.
+        assert!(device.supports_dtype(DType::F16));
+        assert!(!supports_dtype(&device, DType::F16));
+        assert!(!supports_dtype(&device.clone().autodiff(), DType::F16));
+        assert!(supports_dtype(&device, DType::F32));
+        assert!(supports_dtype(&Device::flex(), DType::F16));
     }
 
     #[test]
