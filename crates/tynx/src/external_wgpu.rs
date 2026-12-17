@@ -341,25 +341,65 @@ impl ExternalWgpuContext {
 
     /// Release external allocations whose Tynx handles and queued bindings are no longer live.
     ///
-    /// CubeCL deliberately keeps external registrations out of its reusable allocation pools.
-    /// Calling this at an engine transaction boundary lets the external owner recycle completed
-    /// slots without waiting for an unrelated later dispatch. This is the only context operation
-    /// intentionally allowed after retirement. Live tensors and autodiff tapes remain retained.
+    /// CubeCL deliberately keeps external registrations out of its reusable allocation pools, and
+    /// this context holds every registration until a reclaim finds no tensor reaching it, so this
+    /// is the call that returns adopted buffers to their owners. Calling it at an engine
+    /// transaction boundary lets the external owner recycle completed slots. Each owner is
+    /// released exactly once. This is the only context operation intentionally allowed after
+    /// retirement. Live tensors and autodiff tapes remain retained. So does a tensor dropped on
+    /// another thread while its drop is still queued on that thread's fusion stream, and host
+    /// data read from an adopted tensor with no kernel in between (`into_data` of the tensor
+    /// itself or of a view), which Burn copies from the buffer lazily until the data is dropped.
+    /// A later reclaim releases them.
     /// If the adapter is actually lost, synchronization may return a visible device error; the
     /// integration must still drop the old context after dropping its tensors and tapes.
+    ///
+    /// This blocks on the device. On wasm, where a browser cannot block, use
+    /// [`Self::reclaim_unused_external_buffers_async`].
     pub fn reclaim_unused_external_buffers(&self) -> Result<()> {
         // Complete queued bindings before asking CubeCL which external registrations are unused.
         // Cleaning first leaves the just-submitted binding live until an unrelated later cleanup.
         crate::synchronize(&self.device)?;
-        // Synchronization also processed the drops of fused tensors, so a read-only registration
-        // that no tensor reaches now holds only its pin.
-        self.registrations.release_unused();
-        runtime_client(&self.runtime_device)
-            .memory_cleanup()
-            .map_err(|error| external_error(format!("CubeCL memory cleanup failed: {error}")))?;
+        self.release_unused_registrations()?;
         // Process the allocator release queued by cleanup so external owners observe reclamation
         // before this explicit transaction boundary returns.
         crate::synchronize(&self.device)
+    }
+
+    /// Release unused external allocations without blocking on the device.
+    ///
+    /// The asynchronous form of [`Self::reclaim_unused_external_buffers`], with the same effect,
+    /// for targets that cannot block, such as wasm in a browser. It runs Tynx's queued work and
+    /// then awaits the device instead of waiting for it.
+    pub async fn reclaim_unused_external_buffers_async(&self) -> Result<()> {
+        self.synchronize_async().await?;
+        self.release_unused_registrations()?;
+        self.synchronize_async().await
+    }
+
+    /// Drop the pins of registrations no tensor reaches, then hand their buffers back.
+    ///
+    /// The caller has synchronized, which also processed the drops of fused tensors, so a
+    /// registration that no tensor reaches now holds only its pin.
+    fn release_unused_registrations(&self) -> Result<()> {
+        self.registrations.release_unused();
+        runtime_client(&self.runtime_device)
+            .memory_cleanup()
+            .map_err(|error| external_error(format!("CubeCL memory cleanup failed: {error}")))
+    }
+
+    /// Run the operations fusion has queued on this thread's stream, including tensor drops, and
+    /// await the device's completion of all submitted work.
+    async fn synchronize_async(&self) -> Result<()> {
+        let device = cubecl::Device::from(self.runtime_device.clone());
+        get_client::<CubeBackend>(&device)
+            .try_sync(|| ())
+            .map_err(|error| TynxError::DeviceSynchronization(format!("{error:?}")))?;
+        let synchronized = runtime_client(&self.runtime_device).sync().await;
+        if let Some(error) = crate::take_device_error() {
+            return Err(TynxError::AsynchronousDevice(error));
+        }
+        synchronized.map_err(|error| TynxError::DeviceSynchronization(error.to_string()))
     }
 
     /// Adopt an acquired `F32` descriptor as a read-only inference tensor without copying.
