@@ -214,7 +214,27 @@ impl ExternalWgpuContext {
     ///
     /// Create at most one Tynx context for each engine device generation. Other runtimes may use
     /// the same underlying device and queue through their own CubeCL runtime identities.
+    ///
+    /// On wasm the device must have been created with WebGPU's optional `timestamp-query`
+    /// feature ([`wgpu::Features::TIMESTAMP_QUERY`]). Without it CubeCL would time kernels on the
+    /// host, which needs blocking and panics in the browser, so such a device is refused before
+    /// CubeCL registers it.
     pub fn from_wgpu_setup(setup: WgpuSetup, options: RuntimeOptions) -> Result<Self> {
+        // CubeCL picks host timing for a device without timestamp queries and creates that timer
+        // with the first stream; on wasm that panics. Registration cannot be undone, so check
+        // first.
+        #[cfg(target_family = "wasm")]
+        if !setup
+            .device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+        {
+            return Err(external_error(
+                "the engine WebGPU device must be created with the timestamp-query feature \
+                 (wgpu::Features::TIMESTAMP_QUERY); CubeCL cannot run kernels in the browser \
+                 without it",
+            ));
+        }
         let limits = setup.device.limits();
         let storage_alignment = u64::from(limits.min_storage_buffer_offset_alignment);
         let max_binding_bytes = limits.max_storage_buffer_binding_size;
