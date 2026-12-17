@@ -3,7 +3,7 @@
 use std::{
     any::Any,
     fmt::{Debug, Formatter},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 #[cfg(feature = "training")]
@@ -16,6 +16,7 @@ use burn_fusion::{Fusion, FusionTensor, NoOp, get_client, stream::StreamId};
 use burn_ir::{BackendIr, InitOperationIr, OperationIr};
 use cubecl::{
     ir::{ElemType, FloatKind},
+    server::Handle,
     wgpu::{
         AutoCompiler, RuntimeOptions, WgpuDevice, WgpuDeviceKind, WgpuResource, WgpuServer,
         WgpuSetup,
@@ -37,6 +38,58 @@ type FusedWgpu = Fusion<CubeBackend>;
 struct ExternalWgpuBuffer {
     buffer: wgpu::Buffer,
     _owner: Arc<dyn Any + Send + Sync>,
+}
+
+/// One extra CubeCL handle for every read-only registration that tensors may still reach.
+///
+/// Burn reuses an input allocation for a kernel's output once nothing else holds its handle.
+/// For an adopted read-only buffer that would write into engine storage, so the context holds
+/// one more handle until every tensor derived from the registration is gone.
+#[derive(Clone, Default)]
+struct ReadOnlyPins {
+    handles: Arc<Mutex<Vec<Handle>>>,
+}
+
+impl ReadOnlyPins {
+    fn pin(&self, handle: &Handle) {
+        self.handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(handle.clone());
+    }
+
+    /// Drop the pins whose registration no tensor holds any longer.
+    ///
+    /// A registration reports itself mutable once only the memory pool and this pin hold it.
+    fn release_unused(&self) {
+        self.handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|handle| !handle.can_mut());
+    }
+
+    fn len(&self) -> usize {
+        self.handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
+impl Debug for ReadOnlyPins {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReadOnlyPins")
+            .field("pinned", &self.len())
+            .finish()
+    }
+}
+
+/// Whether an adoption may write into the external buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Adoption {
+    ReadOnly,
+    Writable,
 }
 
 macro_rules! copy_rank_f32 {
@@ -107,6 +160,9 @@ impl Debug for ExternalWgpuBuffer {
 /// producer submission token submitted to this context. Adoption registers a view of the original
 /// WGPU buffer with CubeCL; it does not allocate a staging buffer or copy tensor data.
 ///
+/// Kernels never write into a read-only adopted buffer, including when Burn would otherwise
+/// reuse a dropped input for an output.
+///
 /// Adoption needs WGSL kernels. SPIR-V kernels address buffers by device address, which an
 /// engine-allocated buffer does not carry, so a build that also enables Tynx's `vulkan` feature
 /// rejects adoption on Vulkan adapters that run SPIR-V.
@@ -116,6 +172,7 @@ pub struct ExternalWgpuContext {
     runtime_device: WgpuDevice,
     device: Device,
     binding_alignment: u64,
+    read_only_pins: ReadOnlyPins,
 }
 
 impl ExternalWgpuContext {
@@ -160,6 +217,7 @@ impl ExternalWgpuContext {
             runtime_device,
             device,
             binding_alignment,
+            read_only_pins: ReadOnlyPins::default(),
         })
     }
 
@@ -236,6 +294,9 @@ impl ExternalWgpuContext {
         // Complete queued bindings before asking CubeCL which external registrations are unused.
         // Cleaning first leaves the just-submitted binding live until an unrelated later cleanup.
         crate::synchronize(&self.device)?;
+        // Synchronization also processed the drops of fused tensors, so a read-only registration
+        // that no tensor reaches now holds only its pin.
+        self.read_only_pins.release_unused();
         runtime_client(&self.runtime_device)
             .memory_cleanup()
             .map_err(|error| external_error(format!("CubeCL memory cleanup failed: {error}")))?;
@@ -245,9 +306,10 @@ impl ExternalWgpuContext {
     }
 
     /// Adopt an acquired descriptor as a read-only inference tensor without copying.
+    ///
+    /// The adopted tensor never writes into the buffer.
     pub fn adopt_f32(&self, descriptor: AcquiredExternalTensorDescriptor) -> Result<DynTensor> {
-        self.ensure_context(&descriptor)?;
-        let (tensor, shape) = register_external(descriptor, &self.runtime_device)?;
+        let (tensor, shape) = self.register(descriptor, Adoption::ReadOnly)?;
         into_dyn_inference::<FusedWgpu>(into_fusion(tensor, &shape), &shape)
     }
 
@@ -260,7 +322,8 @@ impl ExternalWgpuContext {
         &self,
         descriptor: AcquiredExternalTensorDescriptor,
     ) -> Result<DynTensor> {
-        self.adopt_f32(descriptor)
+        let (tensor, shape) = self.register(descriptor, Adoption::Writable)?;
+        into_dyn_inference::<FusedWgpu>(into_fusion(tensor, &shape), &shape)
     }
 
     /// Copy one dense inference tensor into a writable adopted tensor on the shared GPU queue.
@@ -308,9 +371,23 @@ impl ExternalWgpuContext {
         &self,
         descriptor: AcquiredExternalTensorDescriptor,
     ) -> Result<DynTensor> {
-        self.ensure_context(&descriptor)?;
-        let (tensor, shape) = register_external(descriptor, &self.runtime_device)?;
+        let (tensor, shape) = self.register(descriptor, Adoption::ReadOnly)?;
         into_dyn_training::<FusedWgpu>(into_fusion(tensor, &shape), &shape)
+    }
+
+    /// Register a descriptor's buffer view, pinning it when the adoption is read-only.
+    fn register(
+        &self,
+        descriptor: AcquiredExternalTensorDescriptor,
+        adoption: Adoption,
+    ) -> Result<(CubeTensor, Vec<usize>)> {
+        self.ensure_context(&descriptor)?;
+        self.read_only_pins.release_unused();
+        let (tensor, handle, shape) = register_external(descriptor, &self.runtime_device)?;
+        if adoption == Adoption::ReadOnly {
+            self.read_only_pins.pin(&handle);
+        }
+        Ok((tensor, shape))
     }
 
     fn ensure_context(&self, descriptor: &AcquiredExternalTensorDescriptor) -> Result<()> {
@@ -348,7 +425,7 @@ fn existing_device_kind(device: &WgpuDevice) -> Result<DeviceKind> {
 fn register_external(
     descriptor: AcquiredExternalTensorDescriptor,
     device: &WgpuDevice,
-) -> Result<(CubeTensor, Vec<usize>)> {
+) -> Result<(CubeTensor, Handle, Vec<usize>)> {
     let buffer = descriptor
         .buffer()
         .resource::<ExternalWgpuBuffer>()
@@ -370,10 +447,10 @@ fn register_external(
         client,
         cubecl::Device::from(device.clone()),
         Shape::from(shape.clone()),
-        handle,
+        handle.clone(),
         descriptor.dtype(),
     );
-    Ok((tensor, shape))
+    Ok((tensor, handle, shape))
 }
 
 fn into_fusion(
@@ -932,5 +1009,38 @@ mod tests {
         let error = context.copy_f32_into(source, destination).unwrap_err();
 
         assert!(error.to_string().contains("generation is retired"));
+    }
+
+    #[test]
+    fn read_only_adoption_never_writes_into_engine_storage() {
+        let Some((context, buffer, queue)) = executing_context_and_buffer() else {
+            eprintln!("skipping external WGPU read-only test: no executing adapter");
+            return;
+        };
+        queue.write_buffer(&buffer, 0, &f32_bytes(&[1.0, -2.0, 3.0, -4.0]));
+        let (input, buffer, owner, _) = descriptor(&context, buffer);
+        let adopted = context.adopt_f32(input).unwrap();
+
+        // Each operation consumes the only handle to its input, which Burn would otherwise
+        // reuse as the output allocation.
+        let values = adopted
+            .relu()
+            .mul_scalar(3.0)
+            .into_data()
+            .iter::<f32>()
+            .collect::<Vec<_>>();
+        assert_eq!(values, [3.0, 0.0, 9.0, 0.0]);
+        context.reclaim_unused_external_buffers().unwrap();
+        assert!(owner.upgrade().is_none());
+        assert_eq!(context.read_only_pins.len(), 0);
+
+        let (reread, _, _, _) = descriptor(&context, buffer);
+        let engine = context
+            .adopt_f32(reread)
+            .unwrap()
+            .into_data()
+            .iter::<f32>()
+            .collect::<Vec<_>>();
+        assert_eq!(engine, [1.0, -2.0, 3.0, -4.0]);
     }
 }
