@@ -65,7 +65,10 @@ F16 and I32 work:
   32-bit words, passes the buffer's end or exceeds the device's storage
   binding limit.
 - `tynx-python`'s `wrap_external_tensor` raises `TypeError` for dtypes other
-  than F32 and F16 instead of labelling them `float32`.
+  than F32 and F16 instead of labelling them `float32`. Python computes on F16
+  and I32 only with operands of the same dtype, raising `TypeError` before any
+  mixed-dtype kernel, and runs F16 only where `tynx::supports_dtype` reports
+  half-precision kernels for the engine device.
 - On wasm, release adopted buffers with
   `reclaim_unused_external_buffers_async`; the blocking form needs a device
   wait that a browser cannot do.

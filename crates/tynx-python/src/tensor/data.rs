@@ -8,7 +8,7 @@ use pyo3::{
 };
 use tynx_core::{BoolStore, DType, Device, DynBool, DynInt, DynTensor, TensorData, Value};
 
-use super::factory::validate_allocation;
+use super::{factory::validate_allocation, storage};
 use crate::to_python_error;
 
 #[derive(Debug, Clone)]
@@ -18,15 +18,16 @@ pub(super) enum TensorValue {
     /// An int64 tensor.
     Int(DynInt),
     Bool(DynBool),
-    /// External storage in a dtype the Python surface stores but does not compute with.
+    /// Adopted external storage that computes only with operands of its own dtype.
     Storage(StorageValue),
 }
 
 /// Adopted external storage that keeps its float16 or int32 element type.
 ///
-/// Python tensors compute in float32, int64 and bool. Storage in another dtype reports that
-/// dtype, reads back exactly and moves between devices, but every other operation requires an
-/// explicit `cast()` first, so storage is never relabelled or converted implicitly.
+/// Storage reports its dtype, reads back exactly and computes with operands of the same dtype;
+/// Python scalars take its dtype. It never joins autograd or a captured graph, and anything that
+/// would mix it with another dtype requires an explicit `cast()`, so storage is never relabelled
+/// or converted implicitly.
 #[derive(Debug, Clone)]
 pub(super) enum StorageValue {
     /// float16 storage.
@@ -36,7 +37,7 @@ pub(super) enum StorageValue {
 }
 
 impl StorageValue {
-    fn dtype_name(&self) -> &'static str {
+    pub(super) fn dtype_name(&self) -> &'static str {
         match self {
             Self::Float16(_) => "float16",
             Self::Int32(_) => "int32",
@@ -50,13 +51,24 @@ impl StorageValue {
         }
     }
 
-    /// The error every computing operation raises for storage-only dtypes.
+    /// The error an operation that storage does not support raises.
     pub(super) fn unsupported(&self, operation: &str) -> PyErr {
         PyTypeError::new_err(format!(
             "{operation} does not support {} Tensors; convert it explicitly with .cast(\"{}\")",
             self.dtype_name(),
             self.compute_dtype()
         ))
+    }
+
+    /// The error a floating-point operation raises for storage it cannot run on.
+    pub(super) fn float_only(&self, operation: &str) -> PyErr {
+        match self {
+            Self::Float16(_) => self.unsupported(operation),
+            Self::Int32(_) => PyTypeError::new_err(format!(
+                "{operation} requires a floating-point Tensor, got int32; convert it explicitly \
+                 with .cast(\"float32\")"
+            )),
+        }
     }
 }
 
@@ -398,7 +410,18 @@ impl TensorValue {
                 .extract::<bool>()
                 .map(|scalar| Self::Bool(value.full_like(scalar)))
                 .map_err(|_| PyTypeError::new_err(format!("bool {context} expects a bool scalar"))),
-            Self::Storage(value) => Err(value.unsupported(context)),
+            Self::Storage(StorageValue::Float16(value)) => {
+                let scalar = scalar.extract::<f64>().map_err(|_| {
+                    PyTypeError::new_err(format!("float16 {context} expects a real scalar"))
+                })?;
+                Ok(Self::Storage(StorageValue::Float16(
+                    storage::half(value)?.full_like(scalar),
+                )))
+            }
+            Self::Storage(StorageValue::Int32(value)) => {
+                let scalar = storage::int32_scalar(scalar, context)?;
+                Ok(Self::Storage(StorageValue::Int32(value.full_like(scalar))))
+            }
         }
     }
 
@@ -472,7 +495,14 @@ impl TensorValue {
                 .map_err(to_python_error),
             Self::Int(value) => value.reshape(dims).map(Self::Int).map_err(to_python_error),
             Self::Bool(value) => value.reshape(dims).map(Self::Bool).map_err(to_python_error),
-            Self::Storage(value) => Err(value.unsupported("reshape")),
+            Self::Storage(StorageValue::Float16(value)) => storage::half(value)?
+                .reshape(dims)
+                .map(|value| Self::Storage(StorageValue::Float16(value)))
+                .map_err(to_python_error),
+            Self::Storage(StorageValue::Int32(value)) => value
+                .reshape(dims)
+                .map(|value| Self::Storage(StorageValue::Int32(value)))
+                .map_err(to_python_error),
         }
     }
 

@@ -1,12 +1,13 @@
 use std::sync::{Arc, Mutex, Weak};
 
 use _tynx::{
-    external_copy_source, external_int_copy_source, wrap_external_int_tensor, wrap_external_tensor,
+    external_copy_source, external_int_copy_source, init_module, wrap_external_int_tensor,
+    wrap_external_tensor,
 };
 use pyo3::{
     exceptions::{PyTypeError, PyValueError},
     prelude::*,
-    types::PyDict,
+    types::{PyDict, PySlice},
 };
 use tynx_core::{
     AcquiredExternalTensorDescriptor, DType, DynInt, DynTensor, ExternalAccess, ExternalSubmission,
@@ -478,10 +479,12 @@ fn wraps_f16_and_i32_adoptions_without_relabelling_them() {
             labels.call_method0("tolist")?.extract::<Vec<i64>>()?,
             [-7, 16_777_217]
         );
-        expect_error::<PyTypeError, _>(
-            py,
-            labels.call_method1("__getitem__", (pyo3::types::PySlice::new(py, 1, 2, 1),)),
-            "does not support int32 Tensors",
+        assert_eq!(
+            labels
+                .call_method1("__getitem__", (PySlice::new(py, 1, 2, 1),))?
+                .call_method0("tolist")?
+                .extract::<Vec<i64>>()?,
+            [16_777_217]
         );
 
         // Explicit casts compute in the Python dtypes.
@@ -546,29 +549,31 @@ fn wraps_f16_and_i32_adoptions_without_relabelling_them() {
             [-7.0, 16_777_216.0]
         );
 
-        // Everything else is refused instead of running a mixed-dtype kernel.
-        expect_error::<PyTypeError, _>(
-            py,
-            normals.call_method1("__mul__", (2.0,)),
-            "convert it explicitly with .cast(\"float32\")",
+        // Same-dtype operations compute in the storage dtype, including the odd-length view.
+        let scaled = normals.call_method1("__mul__", (2.0,))?;
+        assert_eq!(scaled.getattr("dtype")?.extract::<String>()?, "float16");
+        assert_eq!(
+            scaled.call_method0("tolist")?.extract::<Vec<f64>>()?,
+            [1.0, -2.0, 0.5]
         );
+        let shifted = labels.call_method1("__add__", (1,))?;
+        assert_eq!(shifted.getattr("dtype")?.extract::<String>()?, "int32");
+        assert_eq!(
+            shifted.call_method0("tolist")?.extract::<Vec<i64>>()?,
+            [-6, 16_777_218]
+        );
+        // Mixing dtypes is refused before Burn, which panics on such a kernel.
         expect_error::<PyTypeError, _>(
             py,
             normals.call_method1("__add__", (doubled.clone(),)),
-            "float16",
-        );
-        expect_error::<PyTypeError, _>(py, normals.call_method0("sum"), "float16");
-        expect_error::<PyTypeError, _>(
-            py,
-            labels.call_method1("__add__", (1,)),
-            "convert it explicitly with .cast(\"int64\")",
+            "Tensor addition cannot mix float16 and float32 Tensors; convert explicitly with \
+             .cast(\"float32\")",
         );
         expect_error::<PyTypeError, _>(
             py,
-            labels.call_method1("__eq__", (labels.clone(),)),
-            "int32",
+            labels.call_method1("__eq__", (widened.clone(),)),
+            "cannot mix int32 and int64 Tensors; convert explicitly with .cast(\"int64\")",
         );
-        expect_error::<PyTypeError, _>(py, labels.call_method1("reshape", (2, 1)), "int32");
         expect_error::<PyValueError, _>(
             py,
             normals.call_method1("cast", ("int32",)),
@@ -611,6 +616,192 @@ fn wraps_f16_and_i32_adoptions_without_relabelling_them() {
     context.reclaim_unused_external_buffers().unwrap();
     assert!(normals_owner.upgrade().is_none());
     assert!(labels_owner.upgrade().is_none());
+}
+
+/// Import the same-dtype checks over the public `tynx` package from this checkout.
+///
+/// The package binds this binary's native module, so `tynx.Tensor` is the class the wrappers
+/// create rather than one from an installed extension.
+fn compute_checks(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
+    let sys = py.import("sys")?;
+    let modules = sys.getattr("modules")?;
+    if !modules.contains("tynx._tynx")? {
+        let native = PyModule::new(py, "tynx._tynx")?;
+        init_module(&native)?;
+        modules.set_item("tynx._tynx", native)?;
+        let path = sys.getattr("path")?;
+        for directory in ["tests", "python"] {
+            let directory = format!("{}/{directory}", env!("CARGO_MANIFEST_DIR"));
+            path.call_method1("insert", (0, directory))?;
+        }
+    }
+    let package = py
+        .import("tynx")?
+        .getattr("__file__")?
+        .extract::<String>()?;
+    assert!(package.starts_with(env!("CARGO_MANIFEST_DIR")), "{package}");
+    py.import("external_compute")
+}
+
+/// Unwrap a Python check, printing its traceback first.
+fn checked<T>(py: Python<'_>, result: PyResult<T>) -> T {
+    result.unwrap_or_else(|error| {
+        error.display(py);
+        panic!("Python checks failed: {error}");
+    })
+}
+
+/// Encode a value that float16 represents exactly.
+fn f16_bits(value: f32) -> u16 {
+    if value == 0.0 {
+        return 0;
+    }
+    let bits = value.to_bits();
+    let exponent = i64::from((bits >> 23) & 0xff) - 127 + 15;
+    assert!(
+        (1..31).contains(&exponent) && bits & 0x1fff == 0,
+        "{value} is not an exact float16"
+    );
+    let exponent = u32::try_from(exponent).unwrap();
+    u16::try_from(((bits >> 16) & 0x8000) | (exponent << 10) | ((bits >> 13) & 0x3ff)).unwrap()
+}
+
+fn adopt_f16_values(
+    context: &ExternalWgpuContext,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    values: &[f32],
+    shape: Vec<usize>,
+) -> DynTensor {
+    let bytes = values
+        .iter()
+        .flat_map(|value| f16_bits(*value).to_ne_bytes())
+        .collect::<Vec<_>>();
+    let (descriptor, _) = typed_descriptor(
+        context,
+        device,
+        queue,
+        &bytes,
+        DType::F16,
+        shape,
+        ExternalAccess::ReadOnly,
+    );
+    context.adopt_f16(descriptor).unwrap()
+}
+
+fn adopt_i32_values(
+    context: &ExternalWgpuContext,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    values: &[i32],
+    shape: Vec<usize>,
+) -> DynInt {
+    let bytes = values
+        .iter()
+        .flat_map(|value| value.to_ne_bytes())
+        .collect::<Vec<_>>();
+    let (descriptor, _) = typed_descriptor(
+        context,
+        device,
+        queue,
+        &bytes,
+        DType::I32,
+        shape,
+        ExternalAccess::ReadOnly,
+    );
+    context.adopt_i32(descriptor).unwrap()
+}
+
+fn run_same_dtype_checks(
+    py: Python<'_>,
+    context: &ExternalWgpuContext,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> PyResult<()> {
+    let checks = compute_checks(py)?;
+    let floats = |name: &str| checks.getattr(name)?.extract::<Vec<Vec<f32>>>();
+    let ints = |name: &str| checks.getattr(name)?.extract::<Vec<i32>>();
+    let half = checks.getattr("HALF")?.extract::<Vec<f32>>()?;
+    let half = adopt_f16_values(context, device, queue, &half, vec![half.len()]);
+    let half = wrap_external_tensor(py, half)?.into_bound(py);
+    let matrix = adopt_f16_values(
+        context,
+        device,
+        queue,
+        &floats("MATRIX")?.concat(),
+        vec![2, 3],
+    );
+    let matrix = wrap_external_tensor(py, matrix)?.into_bound(py);
+    let right = adopt_f16_values(
+        context,
+        device,
+        queue,
+        &floats("RIGHT")?.concat(),
+        vec![3, 2],
+    );
+    let right = wrap_external_tensor(py, right)?.into_bound(py);
+    let labels = ints("INTS")?;
+    let labels = adopt_i32_values(context, device, queue, &labels, vec![labels.len()]);
+    let labels = wrap_external_int_tensor(py, labels)?.into_bound(py);
+    let more = ints("MORE_INTS")?;
+    let more = adopt_i32_values(context, device, queue, &more, vec![more.len()]);
+    let more = wrap_external_int_tensor(py, more)?.into_bound(py);
+    let widened = half.call_method0("float")?;
+    let widened_matrix = matrix.call_method0("float")?;
+    let longs = labels.call_method0("long")?;
+
+    checks.call_method1("check_float16", (&half, &matrix, &right))?;
+    checks.call_method1("check_int32", (&labels, &more))?;
+    checks.call_method1(
+        "check_mixed_dtypes",
+        (&half, &matrix, &widened, &widened_matrix, &labels, &longs),
+    )?;
+    checks.call_method1("check_capture", (&half, &labels, &widened))?;
+    Ok(())
+}
+
+#[test]
+fn computes_f16_and_i32_with_operands_of_their_own_dtype() {
+    let _serial = PYTHON_TEST.lock().unwrap();
+    Python::initialize();
+    let Some((context, device, queue)) =
+        executing_context_or_skip("Python same-dtype compute test")
+    else {
+        return;
+    };
+    if !supports_f16_or_skip(&context, "Python same-dtype compute test") {
+        return;
+    }
+    Python::attach(|py| checked(py, run_same_dtype_checks(py, &context, &device, &queue)));
+}
+
+#[test]
+fn refuses_f16_compute_on_a_device_without_half_precision_kernels() {
+    let _serial = PYTHON_TEST.lock().unwrap();
+    Python::initialize();
+    let (context, _, _) = noop_context();
+    assert!(!context.supports_dtype(DType::F16));
+    // Adoption refuses float16 on this device, so place the storage directly. Every check below
+    // must refuse before a kernel runs.
+    let bytes = [0x3800_u16, 0xBC00]
+        .iter()
+        .flat_map(|bits| bits.to_ne_bytes())
+        .collect::<Vec<_>>();
+    let half = DynTensor::from_data(
+        TensorData::from_bytes_vec(bytes, [2], DType::F16),
+        1,
+        &context.device(),
+    )
+    .unwrap();
+    Python::attach(|py| {
+        checked(py, {
+            compute_checks(py).and_then(|checks| {
+                let half = wrap_external_tensor(py, half)?;
+                checks.call_method1("check_float16_refused", (half,))?;
+                Ok(())
+            })
+        });
+    });
 }
 
 #[test]

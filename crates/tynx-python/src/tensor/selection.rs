@@ -3,7 +3,10 @@
 use pyo3::{exceptions::PyTypeError, prelude::*};
 use tynx_core::{DynBool, DynInt, DynTensor};
 
-use super::data::TensorValue;
+use super::{
+    data::{StorageValue, TensorValue},
+    storage,
+};
 use crate::to_python_error;
 
 pub(super) fn condition(value: TensorValue) -> PyResult<DynBool> {
@@ -46,8 +49,20 @@ pub(super) fn select(
                 .map(TensorValue::Bool)
                 .map_err(to_python_error)
         }
-        (TensorValue::Storage(value), _) | (_, TensorValue::Storage(value)) => {
-            Err(value.unsupported("where"))
+        (
+            TensorValue::Storage(StorageValue::Float16(then)),
+            TensorValue::Storage(StorageValue::Float16(otherwise)),
+        ) => storage::float16_binary(then, otherwise, |then, otherwise| {
+            DynTensor::where_select(condition, then, otherwise)
+        }),
+        (
+            TensorValue::Storage(StorageValue::Int32(then)),
+            TensorValue::Storage(StorageValue::Int32(otherwise)),
+        ) => DynInt::where_select(condition, then, otherwise)
+            .map(|value| TensorValue::Storage(StorageValue::Int32(value)))
+            .map_err(to_python_error),
+        (TensorValue::Storage(_), _) | (_, TensorValue::Storage(_)) => {
+            Err(storage::mixed_dtypes("where", then_dtype, otherwise_dtype))
         }
         _ => Err(PyTypeError::new_err(format!(
             "where branches must have matching dtypes, got {then_dtype} and {otherwise_dtype}"

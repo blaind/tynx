@@ -7,7 +7,7 @@ use pyo3::{
 };
 use tynx_core::{DynBool, DynInt, DynTensor, MAX_RANK, Slice};
 
-use super::{PyTensor, data::TensorValue, shape};
+use super::{PyTensor, data::TensorValue, shape, storage};
 use crate::{
     capture::{record_combine, record_split},
     grad_mode::is_grad_enabled,
@@ -49,14 +49,13 @@ fn combine(values: &Bound<'_, PyAny>, dim: isize, stack: bool) -> PyResult<PyTen
     let tensors = tensor_refs(values, operation)?;
     let tensors = tensors.iter().map(|tensor| &**tensor).collect::<Vec<_>>();
     let first = tensors[0].source.value();
-    if tensors
+    if let Some(other) = tensors
         .iter()
         .skip(1)
-        .any(|tensor| tensor.source.value().dtype_name() != first.dtype_name())
+        .map(|tensor| tensor.source.value().dtype_name())
+        .find(|dtype| *dtype != first.dtype_name())
     {
-        return Err(PyTypeError::new_err(format!(
-            "{operation} requires all tensors to have the same dtype"
-        )));
+        return Err(storage::mixed_dtypes(operation, first.dtype_name(), other));
     }
     let axis = shape::axis_value(dim, first.rank(), stack, operation)?;
     combine_tensors(&tensors, axis, stack, operation)

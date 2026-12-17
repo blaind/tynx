@@ -7,7 +7,10 @@ use pyo3::{
 };
 use tynx_core::{DynBool, DynInt, DynTensor};
 
-use super::data::TensorValue;
+use super::{
+    data::{StorageValue, TensorValue},
+    storage,
+};
 use crate::to_python_error;
 
 #[derive(Debug, Clone, Copy)]
@@ -131,10 +134,24 @@ impl TensorValue {
                 .int_tensors(left, right)
                 .map_err(to_python_error)?,
             (Self::Bool(left), Self::Bool(right)) => comparison.bool_tensors(left, right)?,
-            (Self::Storage(value), _) | (_, Self::Storage(value)) => {
-                return Err(
-                    value.unsupported(&format!("Tensor comparison {}", comparison.symbol()))
-                );
+            (
+                Self::Storage(StorageValue::Float16(left)),
+                Self::Storage(StorageValue::Float16(right)),
+            ) => comparison
+                .float_tensors(storage::half(left)?, storage::half(right)?)
+                .map_err(to_python_error)?,
+            (
+                Self::Storage(StorageValue::Int32(left)),
+                Self::Storage(StorageValue::Int32(right)),
+            ) => comparison
+                .int_tensors(left, right)
+                .map_err(to_python_error)?,
+            (Self::Storage(_), _) | (_, Self::Storage(_)) => {
+                return Err(storage::mixed_dtypes(
+                    &format!("Tensor comparison {}", comparison.symbol()),
+                    left_dtype,
+                    right_dtype,
+                ));
             }
             _ => {
                 return Err(PyTypeError::new_err(format!(
@@ -177,10 +194,14 @@ impl TensorValue {
                     PyTypeError::new_err("bool Tensor comparison expects a bool scalar")
                 })?,
             )?,
-            Self::Storage(value) => {
-                return Err(
-                    value.unsupported(&format!("Tensor comparison {}", comparison.symbol()))
-                );
+            Self::Storage(StorageValue::Float16(left)) => comparison.float_scalar(
+                storage::half(left)?,
+                other.extract::<f64>().map_err(|_| {
+                    PyTypeError::new_err("float16 Tensor comparison expects a real scalar")
+                })?,
+            ),
+            Self::Storage(StorageValue::Int32(left)) => {
+                comparison.int_scalar(left, storage::int32_scalar(other, "Tensor comparison")?)
             }
         };
         Ok(Self::Bool(result))

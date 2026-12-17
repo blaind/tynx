@@ -295,7 +295,8 @@ class Device:
 class Tensor:
     """A typed tensor computing in float32, int64, or bool.
 
-    Adopted external storage reports float16 or int32 until cast explicitly.
+    Adopted external float16 or int32 storage computes only with operands of its own dtype and
+    Python scalars, never requires gradients, and is cast explicitly to mix with other dtypes.
     """
 
     def __init__(

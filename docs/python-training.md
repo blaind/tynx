@@ -39,8 +39,14 @@ fine-tuning, and a captured imported PPO update.
   selection, targets, and masks but do not carry gradients.
 - `float()`, `long()`, and `bool()` always return a new tensor, even when the dtype already
   matches. There is no `half()` or `int()`: tensors cannot be cast to `float16` or `int32`.
-  Adopted external storage can report either dtype, and `cast()` converts it to a computing
-  dtype.
+- Adopted external storage can report either dtype and computes only with operands of that same
+  dtype. `float16` supports arithmetic, comparisons, the float unary operations, reductions,
+  extrema, `where`, views, and matmul on devices with half-precision kernels. `int32` supports
+  `+`, `-`, `*`, negation, `abs`, comparisons, extrema, `where`, and views; its `sum` is `int64`.
+  Python scalars take the storage dtype, but a float scalar with `int32` raises `TypeError` where
+  PyTorch would promote, as does any mix of dtypes, such as `float16` with `float32`: convert
+  explicitly with `cast()` or `float()`/`long()`. Neither dtype carries gradients, and
+  `tynx.compile` runs calls with such arguments eagerly (or raises under `fullgraph=True`).
 - Tensor ranks above six, full PyTorch advanced-indexing semantics, sparse tensors, distributed
   training, and mixed precision are not implemented. Basic slicing and one-dimensional first-axis
   advanced indexing are supported.
@@ -57,7 +63,7 @@ fine-tuning, and a captured imported PPO update.
   implemented, so idioms such as `model.apply(init_fn)` have no direct equivalent. Initialize
   through `nn.init` on individual parameters instead.
 - Modules and tensors are bound to the backend they were constructed on. `Module.to`, `Tensor.to`
-  across backends, and the `cpu`, `cuda`, `float`, and `half` shorthands do not exist. Tensor
+  across backends, the `cpu` and `cuda` shorthands, and `Module.float()`/`half()` do not exist. Tensor
   factories and some modules take `device=`, but layer constructors such as `Linear` and `Conv2d`
   do not yet, so set `BURN_DEVICE` before importing Tynx to place a whole model.
 - Losses accept `reduction` only. `cross_entropy` has no `weight`, `ignore_index`, or

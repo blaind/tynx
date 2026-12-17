@@ -234,6 +234,8 @@ class CompiledFunction(_Generic[R]):
                     return f"unhashable static argument {name!r} of type {type(value).__qualname__}"
                 static_key.append((name, type(value), value))
             elif isinstance(value, Tensor):
+                if value.dtype in ("float16", "int32"):
+                    return f"{value.dtype} Tensor argument {name!r}"
                 tensors.append(value)
             else:
                 return f"non-Tensor argument {name!r}; declare it with static_argnames"

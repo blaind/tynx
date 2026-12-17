@@ -13,9 +13,12 @@ use crate::tensor::PyTensor;
 /// object and to Python operations derived from it.
 ///
 /// A `float32` tensor becomes an ordinary Python tensor. A `float16` tensor keeps its storage and
-/// reports `dtype == "float16"`: Python can read its metadata and values, detach it, and convert
-/// it explicitly with `cast("float32")`, while every other operation raises `TypeError`. Any other
-/// dtype raises `TypeError` instead of being relabelled.
+/// reports `dtype == "float16"`: arithmetic, comparisons, float unary operations, reductions,
+/// views, and matmul compute in `float16` with other `float16` tensors and Python scalars, on a
+/// device with half-precision kernels. It never requires gradients or enters a captured graph;
+/// mixing it with another dtype, and operations outside that set, raise `TypeError` until it is
+/// converted explicitly with `cast("float32")`. Any other dtype raises `TypeError` instead of
+/// being relabelled.
 ///
 /// The tensor is consumed so one Rust value can be handed to Python only once. External device
 /// validation and buffer adoption must already have happened in the backend-neutral Tynx API;
@@ -28,10 +31,13 @@ pub fn wrap_external_tensor(py: Python<'_>, tensor: DynTensor) -> PyResult<Py<Py
 ///
 /// Like [`wrap_external_tensor`], this is a retention-preserving ownership handoff. An `int64`
 /// tensor becomes an ordinary Python tensor. An `int32` tensor keeps its storage and reports
-/// `dtype == "int32"`: Python can read it exactly and convert it explicitly with
-/// `cast("int64")`, while every other operation raises `TypeError`. An explicit
-/// `cast("float32")` rounds values beyond 2**24, such as 16777217. Any other dtype raises
-/// `TypeError`. Integer tensors never require gradients.
+/// `dtype == "int32"`: `+`, `-`, `*`, negation, `abs`, comparisons, `minimum`/`maximum`,
+/// `where`, `min`/`max`/`argmin`/`argmax`, and views compute exactly in `int32` with other
+/// `int32` tensors and Python integers in its range, and `sum` returns `int64`. A float scalar,
+/// another dtype, or a floating-point operation raises `TypeError` until it is converted
+/// explicitly with `cast("int64")` or `cast("float32")`; the latter rounds values beyond 2**24,
+/// such as 16777217. Any other dtype raises `TypeError`. Integer tensors never require
+/// gradients.
 pub fn wrap_external_int_tensor(py: Python<'_>, tensor: DynInt) -> PyResult<Py<PyAny>> {
     Ok(Py::new(py, PyTensor::from_external_int(tensor)?)?.into_any())
 }
