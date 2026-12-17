@@ -15,7 +15,7 @@ use burn::{
 use burn_fusion::{Fusion, FusionTensor, NoOp, get_client, stream::StreamId};
 use burn_ir::{BackendIr, InitOperationIr, OperationIr};
 use cubecl::{
-    ir::{ElemType, FloatKind},
+    ir::{ElemType, FloatKind, IntKind},
     server::Handle,
     wgpu::{
         AutoCompiler, RuntimeOptions, WgpuDevice, WgpuDeviceKind, WgpuResource, WgpuServer,
@@ -99,8 +99,8 @@ enum Adoption {
     Writable,
 }
 
-macro_rules! copy_rank_f32 {
-    ($context:expr, $source:expr, $destination:expr) => {{
+macro_rules! copy_rank {
+    ($context:expr, $source:expr, $destination:expr, $resolve:ident, $element:expr) => {{
         let source = $source
             .try_into_primitive::<FusedWgpu>()
             .map_err(|error| external_error(format!("invalid external copy source: {error:?}")))?;
@@ -110,45 +110,40 @@ macro_rules! copy_rank_f32 {
                 external_error(format!("invalid external copy destination: {error:?}"))
             })?;
         let source_client = source.client.clone();
-        let source = source_client.resolve_tensor_float::<CubeBackend>(source);
+        let source = source_client.$resolve::<CubeBackend>(source);
         let destination_client = destination.client.clone();
-        let destination = destination_client.resolve_tensor_float::<CubeBackend>(destination);
+        let destination = destination_client.$resolve::<CubeBackend>(destination);
         if !$context.registrations.is_writable(&destination.handle) {
             return Err(external_error(
                 "external copy destination must be a tensor adopted for writing by this context",
             ));
         }
         let client = source.client.clone();
-        cubecl::std::tensor::copy_into(
-            &client,
-            source.binding(),
-            destination.binding(),
-            ElemType::Float(FloatKind::F32),
-        );
+        cubecl::std::tensor::copy_into(&client, source.binding(), destination.binding(), $element);
         Ok(())
     }};
 }
 
-macro_rules! copy_dyn_f32 {
-    ($context:expr, $source:expr, $destination:expr) => {{
+macro_rules! copy_dyn {
+    ($context:expr, $kind:ident, $source:expr, $destination:expr, $resolve:ident, $element:expr) => {{
         match ($source, $destination) {
-            (DynTensor::R1(source), DynTensor::R1(destination)) => {
-                copy_rank_f32!($context, source, destination)
+            ($kind::R1(source), $kind::R1(destination)) => {
+                copy_rank!($context, source, destination, $resolve, $element)
             }
-            (DynTensor::R2(source), DynTensor::R2(destination)) => {
-                copy_rank_f32!($context, source, destination)
+            ($kind::R2(source), $kind::R2(destination)) => {
+                copy_rank!($context, source, destination, $resolve, $element)
             }
-            (DynTensor::R3(source), DynTensor::R3(destination)) => {
-                copy_rank_f32!($context, source, destination)
+            ($kind::R3(source), $kind::R3(destination)) => {
+                copy_rank!($context, source, destination, $resolve, $element)
             }
-            (DynTensor::R4(source), DynTensor::R4(destination)) => {
-                copy_rank_f32!($context, source, destination)
+            ($kind::R4(source), $kind::R4(destination)) => {
+                copy_rank!($context, source, destination, $resolve, $element)
             }
-            (DynTensor::R5(source), DynTensor::R5(destination)) => {
-                copy_rank_f32!($context, source, destination)
+            ($kind::R5(source), $kind::R5(destination)) => {
+                copy_rank!($context, source, destination, $resolve, $element)
             }
-            (DynTensor::R6(source), DynTensor::R6(destination)) => {
-                copy_rank_f32!($context, source, destination)
+            ($kind::R6(source), $kind::R6(destination)) => {
+                copy_rank!($context, source, destination, $resolve, $element)
             }
             _ => Err(external_error(
                 "external copy requires source and destination to have the same rank",
@@ -417,6 +412,38 @@ impl ExternalWgpuContext {
         into_dyn_inference::<FusedWgpu>(into_fusion(tensor, PrimitiveKind::Float, &shape), &shape)
     }
 
+    /// Adopt a writable engine-owned `F16` buffer, keeping half-precision storage.
+    ///
+    /// The descriptor must have been validated for read-write access, and the device must
+    /// support `F16` storage (see [`Self::supports_dtype`]). Populate it with
+    /// [`Self::copy_f16_into`].
+    pub fn adopt_f16_write(
+        &self,
+        descriptor: AcquiredExternalTensorDescriptor,
+    ) -> Result<DynTensor> {
+        let (tensor, shape) = self.register(
+            descriptor,
+            DType::F16,
+            Adoption::Writable,
+            "adopt_f16_write",
+        )?;
+        into_dyn_inference::<FusedWgpu>(into_fusion(tensor, PrimitiveKind::Float, &shape), &shape)
+    }
+
+    /// Adopt a writable engine-owned `I32` buffer as an integer tensor.
+    ///
+    /// The descriptor must have been validated for read-write access. Populate it with
+    /// [`Self::copy_i32_into`].
+    pub fn adopt_i32_write(&self, descriptor: AcquiredExternalTensorDescriptor) -> Result<DynInt> {
+        let (tensor, shape) = self.register(
+            descriptor,
+            DType::I32,
+            Adoption::Writable,
+            "adopt_i32_write",
+        )?;
+        into_dyn_int::<FusedWgpu>(into_fusion(tensor, PrimitiveKind::Int, &shape), &shape)
+    }
+
     /// Copy one dense inference tensor into a writable adopted tensor on the shared GPU queue.
     ///
     /// Both tensors must be f32, have the same shape, and belong to this context's inference
@@ -425,33 +452,72 @@ impl ExternalWgpuContext {
     /// host memory. A training result should be detached and converted with
     /// [`DynTensor::inner`] before calling this method.
     pub fn copy_f32_into(&self, source: DynTensor, destination: DynTensor) -> Result<()> {
-        self.ensure_active()?;
-        if source.dims() != destination.dims() {
-            return Err(external_error(format!(
-                "external copy requires matching shapes, got {:?} and {:?}",
-                source.dims(),
-                destination.dims()
-            )));
-        }
-        if source.dtype() != crate::DType::F32 || destination.dtype() != crate::DType::F32 {
-            return Err(external_error(format!(
-                "external copy requires f32 tensors, got {} and {}",
-                source.dtype().name(),
-                destination.dtype().name()
-            )));
-        }
-        if source.device().inner() != self.device.clone().inner()
-            || destination.device().inner() != self.device.clone().inner()
-        {
-            return Err(external_error(format!(
-                "external copy tensors must use context device {:?}, got {:?} and {:?}",
-                self.device,
-                source.device(),
-                destination.device()
-            )));
-        }
+        self.ensure_copy(
+            DType::F32,
+            (source.dims(), source.dtype(), source.device()),
+            (
+                destination.dims(),
+                destination.dtype(),
+                destination.device(),
+            ),
+        )?;
+        copy_dyn!(
+            self,
+            DynTensor,
+            source,
+            destination,
+            resolve_tensor_float,
+            ElemType::Float(FloatKind::F32)
+        )
+    }
 
-        copy_dyn_f32!(self, source, destination)
+    /// Copy one `F16` inference tensor into a writable adopted `F16` tensor.
+    ///
+    /// The same rules as [`Self::copy_f32_into`] apply, with `F16` on both sides: a float32
+    /// result must be converted explicitly, for example with `source.cast(DType::F16)`.
+    pub fn copy_f16_into(&self, source: DynTensor, destination: DynTensor) -> Result<()> {
+        self.ensure_copy(
+            DType::F16,
+            (source.dims(), source.dtype(), source.device()),
+            (
+                destination.dims(),
+                destination.dtype(),
+                destination.device(),
+            ),
+        )?;
+        copy_dyn!(
+            self,
+            DynTensor,
+            source,
+            destination,
+            resolve_tensor_float,
+            ElemType::Float(FloatKind::F16)
+        )
+    }
+
+    /// Copy one `I32` inference tensor into a writable adopted `I32` tensor.
+    ///
+    /// The same rules as [`Self::copy_f32_into`] apply, with `I32` on both sides: an `I64`
+    /// result must be converted explicitly with [`DynInt::cast`], and an autodiff-associated one
+    /// with [`DynInt::inner`].
+    pub fn copy_i32_into(&self, source: DynInt, destination: DynInt) -> Result<()> {
+        self.ensure_copy(
+            DType::I32,
+            (source.dims(), source.dtype(), source.device()),
+            (
+                destination.dims(),
+                destination.dtype(),
+                destination.device(),
+            ),
+        )?;
+        copy_dyn!(
+            self,
+            DynInt,
+            source,
+            destination,
+            resolve_tensor_int,
+            ElemType::Int(IntKind::I32)
+        )
     }
 
     /// Adopt an acquired `F32` descriptor as a read-only tensor on the autodiff backend.
@@ -470,6 +536,44 @@ impl ExternalWgpuContext {
             "adopt_f32_training",
         )?;
         into_dyn_training::<FusedWgpu>(into_fusion(tensor, PrimitiveKind::Float, &shape), &shape)
+    }
+
+    /// Adopt an acquired `F16` descriptor as a read-only `F16` tensor on the autodiff backend.
+    ///
+    /// Like [`Self::adopt_f32_training`], the input requires no gradient of its own. Operations
+    /// that combine it with `F16` parameters run and differentiate in half precision; combining
+    /// it with `F32` parameters needs an explicit [`DynTensor::cast`].
+    #[cfg(feature = "training")]
+    pub fn adopt_f16_training(
+        &self,
+        descriptor: AcquiredExternalTensorDescriptor,
+    ) -> Result<DynTensor> {
+        let (tensor, shape) = self.register(
+            descriptor,
+            DType::F16,
+            Adoption::ReadOnly,
+            "adopt_f16_training",
+        )?;
+        into_dyn_training::<FusedWgpu>(into_fusion(tensor, PrimitiveKind::Float, &shape), &shape)
+    }
+
+    /// Adopt an acquired `I32` descriptor as a read-only integer tensor on the autodiff device.
+    ///
+    /// Integer tensors never carry gradients. The result can meet autodiff float tensors, for
+    /// example as labels or gather indices, without leaving the training device.
+    #[cfg(feature = "training")]
+    pub fn adopt_i32_training(
+        &self,
+        descriptor: AcquiredExternalTensorDescriptor,
+    ) -> Result<DynInt> {
+        let (tensor, shape) = self.register(
+            descriptor,
+            DType::I32,
+            Adoption::ReadOnly,
+            "adopt_i32_training",
+        )?;
+        into_dyn_int::<FusedWgpu>(into_fusion(tensor, PrimitiveKind::Int, &shape), &shape)
+            .map(DynInt::to_autodiff)
     }
 
     /// Check a descriptor against one adoption entry point and register its buffer view.
@@ -496,6 +600,17 @@ impl ExternalWgpuContext {
             return Err(external_error(format!(
                 "{operation} requires a descriptor validated for ReadWrite access, got {:?}",
                 descriptor.access()
+            )));
+        }
+        if adoption == Adoption::Writable
+            && !descriptor.length_bytes().is_multiple_of(BINDING_WORD_BYTES)
+        {
+            // Kernels bound to the word-rounded view write up to its end, not the logical one.
+            return Err(external_error(format!(
+                "{operation} requires a view of whole 32-bit words, got {} bytes; kernels would \
+                 write the padding after an odd number of {} elements",
+                descriptor.length_bytes(),
+                dtype.name()
             )));
         }
         if !self.supports_dtype(dtype) {
@@ -540,6 +655,40 @@ impl ExternalWgpuContext {
             )));
         }
         Ok(binding)
+    }
+
+    /// Check the metadata of an external copy; write authority is checked on the handles.
+    fn ensure_copy(
+        &self,
+        dtype: DType,
+        source: (Vec<usize>, DType, Device),
+        destination: (Vec<usize>, DType, Device),
+    ) -> Result<()> {
+        self.ensure_active()?;
+        let (source_dims, source_dtype, source_device) = source;
+        let (destination_dims, destination_dtype, destination_device) = destination;
+        if source_dims != destination_dims {
+            return Err(external_error(format!(
+                "external copy requires matching shapes, got {source_dims:?} and \
+                 {destination_dims:?}"
+            )));
+        }
+        if source_dtype != dtype || destination_dtype != dtype {
+            return Err(external_error(format!(
+                "external copy requires {} tensors, got {} and {}; cast the source explicitly",
+                dtype.name(),
+                source_dtype.name(),
+                destination_dtype.name()
+            )));
+        }
+        let device = self.device.clone().inner();
+        if source_device.clone().inner() != device || destination_device.clone().inner() != device {
+            return Err(external_error(format!(
+                "external copy tensors must use context device {:?}, got {:?} and {:?}",
+                self.device, source_device, destination_device
+            )));
+        }
+        Ok(())
     }
 
     fn ensure_context(&self, descriptor: &AcquiredExternalTensorDescriptor) -> Result<()> {
@@ -1637,6 +1786,16 @@ mod tests {
             .iter::<f32>()
             .collect::<Vec<_>>();
         assert_eq!(read_normals, normals);
+        // Reductions cover the logical elements only, never the sentinel padding half.
+        assert_eq!(
+            adopted_normals
+                .clone()
+                .sum_dims(&[0])
+                .into_data()
+                .iter::<f32>()
+                .collect::<Vec<_>>(),
+            [0.25]
+        );
         // A half-precision kernel over the adopted storage, then an explicit cast.
         let doubled = adopted_normals.clone().mul_scalar(2.0);
         assert_eq!(doubled.dtype(), DType::F16);
@@ -1878,6 +2037,129 @@ mod tests {
     }
 
     #[test]
+    fn copies_same_dtype_replies_into_writable_f16_and_i32_storage() {
+        let Some(gpu) = Executing::new() else {
+            eprintln!("skipping external WGPU typed reply test: no executing adapter");
+            return;
+        };
+        if !gpu.context.supports_dtype(DType::F16) {
+            eprintln!("skipping external WGPU typed reply test: no F16 support");
+            return;
+        }
+        let device = gpu.context.device();
+        let normals = [0.5, -1.0, 0.25, -0.125, 2.0, -0.0, 1.0, -0.5];
+
+        // A CubeCL copy writes up to the end of the bound words, so a writable view must not end
+        // halfway through one.
+        let (owner, odd_owner, odd_releases) = recycling_owner();
+        let error = gpu
+            .context
+            .adopt_f16_write(typed_descriptor(
+                &gpu.context,
+                gpu.buffer(&[], 16),
+                TypedView::read_write(DType::F16, 14, vec![7]),
+                owner,
+            ))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("adopt_f16_write requires a view of whole 32-bit words, got 14 bytes"),
+            "{error}"
+        );
+        assert!(odd_owner.upgrade().is_none());
+        assert_eq!(odd_releases.load(Ordering::SeqCst), 1);
+
+        let (owner, f16_owner, f16_releases) = recycling_owner();
+        let f16_buffer = gpu.buffer(&[], 20);
+        let f16_destination = gpu
+            .context
+            .adopt_f16_write(typed_descriptor(
+                &gpu.context,
+                f16_buffer.clone(),
+                TypedView::read_write(DType::F16, 16, vec![8]),
+                owner,
+            ))
+            .unwrap();
+        let f32_source =
+            DynTensor::from_data(crate::TensorData::new(normals.to_vec(), [8]), 1, &device)
+                .unwrap();
+        for (result, expected) in [
+            (
+                gpu.context
+                    .copy_f16_into(f32_source.clone(), f16_destination.clone()),
+                "external copy requires f16 tensors, got f32 and f16; cast the source explicitly",
+            ),
+            (
+                gpu.context
+                    .copy_f32_into(f32_source.clone(), f16_destination.clone()),
+                "external copy requires f32 tensors, got f32 and f16",
+            ),
+        ] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        gpu.context
+            .copy_f16_into(f32_source.cast(DType::F16), f16_destination.clone())
+            .unwrap();
+        // The copy is queued on Tynx's stream; the engine reads after Tynx flushes it.
+        crate::synchronize(&device).unwrap();
+        let mut expected = f16_bytes(&normals);
+        expected.extend([0xA5; 4]);
+        assert_eq!(gpu.read(&f16_buffer), expected);
+
+        let (owner, i32_owner, i32_releases) = recycling_owner();
+        let i32_buffer = gpu.buffer(&[], 12);
+        let i32_destination = gpu
+            .context
+            .adopt_i32_write(typed_descriptor(
+                &gpu.context,
+                i32_buffer.clone(),
+                TypedView::read_write(DType::I32, 12, vec![3]),
+                owner,
+            ))
+            .unwrap();
+        let labels = [-7_i64, 16_777_217, i64::from(i32::MIN)];
+        let i64_source =
+            DynInt::from_data(crate::TensorData::new(labels.to_vec(), [3]), 1, &device).unwrap();
+        let error = gpu
+            .context
+            .copy_i32_into(i64_source.clone(), i32_destination.clone())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("external copy requires i32 tensors, got i64 and i32"),
+            "{error}"
+        );
+        gpu.context
+            .copy_i32_into(i64_source.cast(DType::I32), i32_destination.clone())
+            .unwrap();
+        crate::synchronize(&device).unwrap();
+        assert_eq!(
+            gpu.read(&i32_buffer),
+            i32_bytes(&[-7, 16_777_217, i32::MIN])
+        );
+
+        let shape_error = gpu
+            .context
+            .copy_i32_into(
+                DynInt::from_data(crate::TensorData::new(vec![1_i32, 2], [2]), 1, &device).unwrap(),
+                i32_destination.clone(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(shape_error.contains("matching shapes"), "{shape_error}");
+
+        drop(f16_destination);
+        drop(i32_destination);
+        gpu.context.reclaim_unused_external_buffers().unwrap();
+        assert!(f16_owner.upgrade().is_none());
+        assert!(i32_owner.upgrade().is_none());
+        assert_eq!(f16_releases.load(Ordering::SeqCst), 1);
+        assert_eq!(i32_releases.load(Ordering::SeqCst), 1);
+        assert_eq!(gpu.context.registrations.len(), 0);
+    }
+
+    #[test]
     fn copies_never_write_into_storage_adopted_read_only() {
         let Some(gpu) = Executing::new() else {
             eprintln!("skipping external WGPU copy authority test: no executing adapter");
@@ -1919,6 +2201,146 @@ mod tests {
         assert_eq!(gpu.read(&buffer), f32_bytes(&engine));
 
         drop(read_only);
+        gpu.context.reclaim_unused_external_buffers().unwrap();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "training")]
+    #[test]
+    fn adopts_i32_labels_on_the_training_device_without_gradients() {
+        let Some(gpu) = Executing::new() else {
+            eprintln!("skipping external WGPU integer training test: no executing adapter");
+            return;
+        };
+        let (owner, weak, releases) = recycling_owner();
+        let labels = gpu
+            .context
+            .adopt_i32_training(typed_descriptor(
+                &gpu.context,
+                gpu.buffer(&i32_bytes(&[3, 0, 2]), 12),
+                TypedView::read_only(DType::I32, 12, vec![3]),
+                owner,
+            ))
+            .unwrap();
+        assert_eq!(labels.dtype(), DType::I32);
+        assert_eq!(labels.device(), gpu.context.training_device());
+
+        let logits = DynTensor::from_data(
+            crate::TensorData::new(
+                vec![
+                    0.0_f32, 1.0, 2.0, 3.0, 10.0, 11.0, 12.0, 13.0, 20.0, 21.0, 22.0, 23.0,
+                ],
+                [3, 4],
+            ),
+            2,
+            &gpu.context.training_device(),
+        )
+        .unwrap()
+        .require_grad();
+        let picked = logits
+            .clone()
+            .gather(1, labels.clone().reshape(vec![3, 1]).unwrap())
+            .unwrap();
+        assert_eq!(
+            picked.clone().into_data().iter::<f32>().collect::<Vec<_>>(),
+            [3.0, 10.0, 22.0]
+        );
+        let gradients = picked
+            .sum_dims(&[0, 1])
+            .reshape(vec![1])
+            .unwrap()
+            .backward();
+        assert_eq!(
+            logits
+                .grad(&gradients)
+                .unwrap()
+                .into_data()
+                .iter::<f32>()
+                .collect::<Vec<_>>(),
+            [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        );
+
+        drop(gradients);
+        drop(logits);
+        drop(labels);
+        gpu.context.reclaim_unused_external_buffers().unwrap();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "training")]
+    #[test]
+    fn differentiates_through_f16_training_inputs() {
+        let Some(gpu) = Executing::new() else {
+            eprintln!("skipping external WGPU F16 training test: no executing adapter");
+            return;
+        };
+        if !gpu.context.supports_dtype(DType::F16) {
+            eprintln!("skipping external WGPU F16 training test: no F16 support");
+            return;
+        }
+        let device = gpu.context.training_device();
+        let values = [0.5_f32, -1.0, 0.25, -0.125, 2.0];
+        let (owner, weak, releases) = recycling_owner();
+        let input = gpu
+            .context
+            .adopt_f16_training(typed_descriptor(
+                &gpu.context,
+                gpu.buffer(&f16_bytes(&values), 12),
+                TypedView::read_only(DType::F16, 10, vec![5]),
+                owner,
+            ))
+            .unwrap();
+        assert_eq!(input.dtype(), DType::F16);
+        assert!(!input.is_require_grad());
+
+        // Half-precision parameters differentiate in half precision.
+        let half = DynTensor::from_data(crate::TensorData::new(vec![3.0_f32; 5], [5]), 1, &device)
+            .unwrap()
+            .cast(DType::F16)
+            .require_grad();
+        let gradients = input
+            .clone()
+            .mul_broadcast(half.clone())
+            .unwrap()
+            .sum_dims(&[0])
+            .backward();
+        let gradient = half.grad(&gradients).unwrap();
+        assert_eq!(gradient.dtype(), DType::F16);
+        assert_eq!(
+            gradient
+                .cast(DType::F32)
+                .into_data()
+                .iter::<f32>()
+                .collect::<Vec<_>>(),
+            values
+        );
+
+        // Single-precision parameters meet the input through an explicit cast.
+        let single =
+            DynTensor::from_data(crate::TensorData::new(vec![3.0_f32; 5], [5]), 1, &device)
+                .unwrap()
+                .require_grad();
+        let gradients = input
+            .clone()
+            .cast(DType::F32)
+            .mul_broadcast(single.clone())
+            .unwrap()
+            .sum_dims(&[0])
+            .backward();
+        assert_eq!(
+            single
+                .grad(&gradients)
+                .unwrap()
+                .into_data()
+                .iter::<f32>()
+                .collect::<Vec<_>>(),
+            values
+        );
+
+        drop(gradients);
+        drop((half, single, input));
         gpu.context.reclaim_unused_external_buffers().unwrap();
         assert!(weak.upgrade().is_none());
         assert_eq!(releases.load(Ordering::SeqCst), 1);
