@@ -1,0 +1,178 @@
+From 5fb24d94d9bfb72106616e9f70d7810e5855f824 Mon Sep 17 00:00:00 2001
+From: Mika Vatanen <blaind@blaind.net>
+Date: Fri, 18 Dec 2026 00:13:36 +0200
+Subject: [PATCH 6/6] fix(server): never offer external storage for in-place
+ writes
+
+A tensor library writes an operation's output over an input whose
+handle reports `can_mut`, which counted handles only. A registration's
+handle held alone passed, so an element-wise op on an adopted buffer
+wrote its result into the owner's memory.
+
+`can_mut` is now false for any handle whose location is the external
+pool, and so for every clone and offset view of it. Explicit writes and
+launches aimed at the handle are unchanged, and so is the counting that
+releases the storage once the last handle is dropped.
+---
+ crates/cubecl-runtime/src/client.rs           |  5 +-
+ .../src/memory_management/handle.rs           | 13 ++++-
+ crates/cubecl-runtime/src/server/base.rs      |  3 +-
+ .../memory_pool/external_pool.rs              | 16 ++++++
+ crates/cubecl-wgpu/tests/external_buffer.rs   | 55 +++++++++++++++++++
+ 5 files changed, 88 insertions(+), 4 deletions(-)
+
+diff --git a/crates/cubecl-runtime/src/client.rs b/crates/cubecl-runtime/src/client.rs
+index e069a0bc..469cdfef 100644
+--- a/crates/cubecl-runtime/src/client.rs
++++ b/crates/cubecl-runtime/src/client.rs
+@@ -494,7 +494,10 @@ impl Client {
+     ///
+     /// The resource must live on this client's device. The handle is used like any other;
+     /// the runtime holds the resource until the handle and every binding derived from it are
+-    /// dropped and a [memory cleanup](Self::memory_cleanup) hands it back to its owner.
++    /// dropped and a [memory cleanup](Self::memory_cleanup) hands it back to its owner. But no
++    /// handle of it, not even one held alone, is [mutable in place](Handle::can_mut), so an
++    /// operation never puts its output over the owner's data, while a [write](Self::write) or a
++    /// launch aimed at the handle writes the owner's memory.
+     ///
+     /// # Errors
+     ///
+diff --git a/crates/cubecl-runtime/src/memory_management/handle.rs b/crates/cubecl-runtime/src/memory_management/handle.rs
+index dc900c41..d95190d5 100644
+--- a/crates/cubecl-runtime/src/memory_management/handle.rs
++++ b/crates/cubecl-runtime/src/memory_management/handle.rs
+@@ -133,6 +133,13 @@ impl ManagedMemoryDescriptor {
+         self.location().init != 0
+     }
+ 
++    /// Whether this is storage [registered](crate::client::Client::register_external) from outside
++    /// the runtime.
++    #[doc(hidden)]
++    pub fn is_external(&self) -> bool {
++        self.location().pool == super::EXTERNAL_POOL_POS
++    }
++
+     #[doc(hidden)]
+     pub fn slice(&self) -> usize {
+         self.location().slice as usize
+@@ -215,9 +222,11 @@ impl ManagedMemoryHandle {
+         &self.descriptor
+     }
+ 
+-    /// Return whether the current handle can be modified in-place.
++    /// Return whether the current handle can be modified in-place: never for storage
++    /// [registered](crate::client::Client::register_external) from outside, whose contents are
++    /// its owner's.
+     pub fn can_mut(&self) -> bool {
+-        Arc::strong_count(&self.handle_count) <= 2
++        Arc::strong_count(&self.handle_count) <= 2 && !self.descriptor.is_external()
+     }
+ 
+     /// Whether a [binding](Self::binding) is out: something holds the
+diff --git a/crates/cubecl-runtime/src/server/base.rs b/crates/cubecl-runtime/src/server/base.rs
+index 6dc049f1..82ca1a71 100644
+--- a/crates/cubecl-runtime/src/server/base.rs
++++ b/crates/cubecl-runtime/src/server/base.rs
+@@ -860,7 +860,8 @@ pub trait ServerStorage: Server {
+     /// The handle is used like any other: bound to kernels, read, written and sliced. Only
+     /// the storage stays its owner's: the server holds the resource until the handle and
+     /// every binding derived from it are dropped and a [memory cleanup](Server::memory_cleanup)
+-    /// hands it back, and never reuses it for another allocation. Unsupported by default.
++    /// hands it back, never reuses it for another allocation, and no handle of it is
++    /// [mutable in place](Handle::can_mut). Unsupported by default.
+     fn register_external(
+         &mut self,
+         resource: <Self::Storage as ComputeStorage>::Resource,
+diff --git a/crates/cubecl-server/src/memory_management/memory_pool/external_pool.rs b/crates/cubecl-server/src/memory_management/memory_pool/external_pool.rs
+index 47f546f6..c36efca6 100644
+--- a/crates/cubecl-server/src/memory_management/memory_pool/external_pool.rs
++++ b/crates/cubecl-server/src/memory_management/memory_pool/external_pool.rs
+@@ -251,6 +251,22 @@ mod tests {
+         assert!(pool.try_reserve(64, &mut failures).is_none());
+     }
+ 
++    /// The owner's data is not an output to reuse: a registration's handle never offers itself
++    /// for an in-place write, alone or not, while it still lets its storage go once dropped.
++    #[test]
++    fn registered_storage_is_never_mutable_in_place() {
++        let mut pool = ExternalPool::new(EXTERNAL_POOL_POS);
++        let mut log = ReleaseLog::default();
++        let mut failures = ErrorGraph::default();
++        let handle = pool.register(storage(64));
++
++        assert!(!handle.can_mut(), "held by its pool and one user");
++        drop(handle);
++
++        pool.cleanup(&mut log, 0, Cleanup::Explicit, &mut failures);
++        assert_eq!(log.released.len(), 1, "released once nothing holds it");
++    }
++
+     #[test]
+     fn explicit_cleanup_releases_free_storage_and_keeps_live_locations() {
+         let mut pool = ExternalPool::new(EXTERNAL_POOL_POS);
+diff --git a/crates/cubecl-wgpu/tests/external_buffer.rs b/crates/cubecl-wgpu/tests/external_buffer.rs
+index 46be23ed..1efaaed3 100644
+--- a/crates/cubecl-wgpu/tests/external_buffer.rs
++++ b/crates/cubecl-wgpu/tests/external_buffer.rs
+@@ -266,6 +266,61 @@ fn a_released_buffer_goes_back_with_its_retention() {
+     assert_eq!(owner_read(setup, &buffer), vec![0.0; LEN]);
+ }
+ 
++/// The owner's data is not the runtime's to overwrite: no handle of a registration, even one held
++/// alone, is mutable in place, which is what lets an operation write its output over an input. A
++/// write aimed at the registration still lands, and dropping its last handle still releases it.
++#[test]
++fn a_registered_buffer_is_never_mutable_in_place() {
++    let (setup, device) = runtime();
++    let client = <WgpuRuntime>::client(&device);
++    let buffer = buffer(setup, VIEW, USAGE);
++    if refused_without_address(&client, &buffer) {
++        return;
++    }
++    let lease = Arc::new(Lease);
++    let retained = Arc::downgrade(&lease);
++
++    let handle = client
++        .register_external::<Server>(WgpuResource::from_external_buffer_with_retention(
++            buffer.clone(),
++            0,
++            VIEW,
++            lease,
++        ))
++        .expect("a valid view registers");
++    assert!(!handle.can_mut(), "the registration's only handle");
++    let clone = handle.clone();
++    drop(handle);
++    assert!(!clone.can_mut(), "a clone left on its own");
++    let upper = clone.offset_start(VIEW / 2);
++    assert!(!upper.can_mut(), "a view into it");
++
++    let scratch = client.empty(VIEW as usize);
++    block_on(client.sync()).expect("the reservation lands");
++    assert!(scratch.can_mut(), "the runtime's own allocation still is");
++
++    let written: Vec<f32> = (0..LEN / 2).map(|i| 100.0 + i as f32).collect();
++    client.write(
++        &upper,
++        Bytes::from_bytes_vec(f32::as_bytes(&written).to_vec()),
++    );
++    block_on(client.sync()).expect("the write lands");
++    let mut expected = vec![0.0; LEN];
++    expected[LEN / 2..].copy_from_slice(&written);
++    assert_eq!(
++        owner_read(setup, &buffer),
++        expected,
++        "the write landed in place"
++    );
++
++    drop(upper);
++    client.memory_cleanup().unwrap();
++    assert!(
++        retained.upgrade().is_none(),
++        "the cleanup handed it back once its last handle was dropped"
++    );
++}
++
+ #[test]
+ fn an_invalid_view_is_refused() {
+     let (setup, device) = runtime();

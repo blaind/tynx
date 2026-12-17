@@ -13,6 +13,7 @@ burn = { version = "0.22.1", default-features = false, features = ["extension", 
 burn-fusion = { version = "0.22.1", optional = true, default-features = false, features = ["std"] }
 burn-ir = { version = "0.22.1", optional = true, default-features = false }
 cubecl = { version = "0.11.4", optional = true, default-features = false }
+cubecl-runtime = { version = "0.11.4", optional = true, default-features = false }
 log = "0.4"
 # onnx-ir 0.22.0 is burn-onnx 96660512a3fa72cf21c4a77226659b37e95d9f64; tests/conformance.json
 # pins its corpus to the same revision.
@@ -26,7 +27,7 @@ wgpu = { version = "=30.0.1", optional = true, default-features = false }
 
 [features]
 default = ["flex"]
-external-wgpu = ["dep:burn-fusion", "dep:burn-ir", "dep:cubecl"]
+external-wgpu = ["dep:burn-fusion", "dep:burn-ir", "dep:cubecl", "dep:cubecl-runtime"]
 flex = ["burn/flex"]
 training = ["burn/autodiff"]
 vulkan = ["burn/vulkan", "burn/autotune", "burn/fusion", "flex", "cubecl?/wgpu-spirv", "dep:wgpu", "dep:pollster"]

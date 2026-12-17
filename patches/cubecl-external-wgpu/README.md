@@ -1,14 +1,15 @@
 # CubeCL external WGPU patch series
 
-These five patches are the reviewable source record for the CubeCL changes Tynx's
+These six patches are the reviewable source record for the CubeCL changes Tynx's
 `external-wgpu` adapter needs: registering a buffer another wgpu user allocated
-as a CubeCL handle, and leaving the error and device-lost callbacks of a device
-CubeCL did not create to its owner. Applied in lexical order to CubeCL `v0.11.4`
-(`d092bd99`), they produce the tree of the `feat/external-wgpu-buffers-0.11`
-branch of [blaind/cubecl](https://github.com/blaind/cubecl) at `4e4edd77`:
+as a CubeCL handle that operations never write their output over, and leaving
+the error and device-lost callbacks of a device CubeCL did not create to its
+owner. Applied in lexical order to CubeCL `v0.11.4` (`d092bd99`), they produce
+the tree of the `feat/external-wgpu-buffers-0.11` branch of
+[blaind/cubecl](https://github.com/blaind/cubecl) at `5fb24d94`:
 
 ```text
-2edbb631fe6095d3aa37b0d8dcd74c7d08f08355
+14eb9e3559770f9cac9863accfc69f7a56b906f4
 ```
 
 Tynx builds do not apply these files. The workspace `[patch.crates-io]` table
@@ -53,11 +54,10 @@ F16 and I32 work:
   `adopt_i32*` adopt those without casting.
 - `adopt_f32_write` (like the F16 and I32 forms) requires a descriptor
   validated for `ReadWrite` access.
-- Every adoption, read-only or writable, is held against Burn's in-place
-  reuse, so operations return new tensors. Only `copy_*_into` writes engine
-  storage, and only into a tensor this context adopted for writing. The
-  context holds that guard: keep a clone of it alive until every tensor and
-  tape derived from its adoptions is dropped.
+- No adoption, read-only or writable, is ever reused for an operation's
+  output: CubeCL reports no external handle as mutable in place, so
+  operations return new tensors. Only `copy_*_into` writes engine storage,
+  and only into a tensor this context adopted for writing.
 - `offset_alignment()` is the larger of the storage offset alignment and
   CubeCL's registration alignment, which also honours the uniform one: 64
   rather than 32 on an RTX 5090, 256 under WebGPU's default limits.

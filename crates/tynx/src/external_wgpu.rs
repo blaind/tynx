@@ -22,6 +22,7 @@ use cubecl::{
         WgpuSetup,
     },
 };
+use cubecl_runtime::memory_management::{ManagedMemoryId, WeakMemoryBinding};
 
 use crate::{
     AcquiredExternalTensorDescriptor, DType, Device, DeviceContextCapability, DynInt, DynTensor,
@@ -71,34 +72,42 @@ struct ExternalWgpuBuffer {
     _owner: Arc<dyn Any + Send + Sync>,
 }
 
-/// One extra CubeCL handle for every registration that tensors may still reach.
+/// The registrations of this context that tensors may still reach, and how each was adopted.
 ///
-/// Burn reuses an input allocation for a kernel's output once nothing else holds its handle.
-/// For an adopted buffer that would write kernel results into engine storage, so the context
-/// holds one more handle until every tensor derived from the registration is gone. The record
-/// also tells external copies which registrations were adopted for writing.
+/// Records hold no handle, so they keep nothing alive; CubeCL itself never lets an operation
+/// reuse an external registration for its output. They tell external copies which registrations
+/// were adopted for writing.
 #[derive(Clone, Default)]
 struct Registrations {
-    handles: Arc<Mutex<Vec<(Handle, Adoption)>>>,
+    records: Arc<Mutex<Vec<Registration>>>,
+}
+
+struct Registration {
+    id: ManagedMemoryId,
+    memory: WeakMemoryBinding,
+    adoption: Adoption,
 }
 
 impl Registrations {
     fn record(&self, handle: &Handle, adoption: Adoption) {
-        self.lock().push((handle.clone(), adoption));
+        self.lock().push(Registration {
+            id: handle.memory.descriptor().id,
+            memory: handle.memory.clone().binding().downgrade(),
+            adoption,
+        });
     }
 
-    /// Drop the records whose registration no tensor holds any longer.
-    ///
-    /// A registration reports itself mutable once only the memory pool and this record hold it.
+    /// Drop the records of registrations nothing but CubeCL's memory pool holds any longer.
     fn release_unused(&self) {
-        self.lock().retain(|(handle, _)| !handle.can_mut());
+        self.lock()
+            .retain(|registration| registration.memory.upgrade().is_some());
     }
 
     /// Return whether `handle` addresses memory of a live writable registration.
     fn is_writable(&self, handle: &Handle) -> bool {
         let id = handle.memory.descriptor().id;
-        self.lock().iter().any(|(registered, adoption)| {
-            *adoption == Adoption::Writable && registered.memory.descriptor().id == id
+        self.lock().iter().any(|registration| {
+            registration.adoption == Adoption::Writable && registration.id == id
         })
     }
 
@@ -106,8 +115,8 @@ impl Registrations {
         self.lock().len()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(Handle, Adoption)>> {
-        self.handles.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Registration>> {
+        self.records.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -210,13 +219,9 @@ impl Debug for ExternalWgpuBuffer {
 ///   before registering anything.
 /// - **Writes.** Kernels never write into an adopted buffer, whether it was adopted read-only or
 ///   for writing, including when Burn would otherwise reuse a consumed input for an output:
-///   operations return new tensors. Only `copy_*_into` writes engine storage, and only into a
-///   tensor adopted for writing by this context from a descriptor validated for `ReadWrite`
-///   access.
-/// - **Context lifetime.** That guard is held by this context, not by the tensors. Keep a clone of
-///   the context alive until every tensor and autodiff tape derived from its adoptions has been
-///   dropped; once the last clone is gone, a later operation may reuse an adopted buffer for its
-///   output.
+///   CubeCL never offers external storage for in-place writes, so operations return new tensors.
+///   Only `copy_*_into` writes engine storage, and only into a tensor adopted for writing by this
+///   context from a descriptor validated for `ReadWrite` access.
 /// - **Offsets and bindings.** Every view starts at a multiple of [`Self::offset_alignment`] and
 ///   binds its logical length rounded up to whole 32-bit words. The rounded binding must lie
 ///   inside the buffer and fit [`Self::max_binding_bytes`]; adoption refuses it otherwise.
@@ -327,8 +332,7 @@ impl ExternalWgpuContext {
     /// New leases, adoptions, and context-routed copies fail after retirement. Already adopted
     /// tensors cannot be cancelled or retroactively guarded, so they become drop-only: callers
     /// must not execute them or run their pending autodiff tapes. Drop every derived tensor and
-    /// tape first, then call [`Self::reclaim_unused_external_buffers`] or drop the old context;
-    /// the context holds the guard against in-place reuse until then.
+    /// tape first, then call [`Self::reclaim_unused_external_buffers`] to hand the buffers back.
     pub fn retire(&self) {
         self.capability.retire();
     }
@@ -418,9 +422,9 @@ impl ExternalWgpuContext {
 
     /// Release external allocations whose Tynx handles and queued bindings are no longer live.
     ///
-    /// CubeCL deliberately keeps external registrations out of its reusable allocation pools, and
-    /// this context holds every registration until a reclaim finds no tensor reaching it, so this
-    /// is the call that returns adopted buffers to their owners. Calling it at an engine
+    /// CubeCL deliberately keeps external registrations out of its reusable allocation pools and
+    /// releases one only at a memory cleanup once no handle reaches it, so this is the call that
+    /// returns adopted buffers to their owners. Calling it at an engine
     /// transaction boundary lets the external owner recycle completed slots. Each owner is
     /// released exactly once. This is the only context operation intentionally allowed after
     /// retirement. Live tensors and autodiff tapes remain retained. So does a tensor dropped on
@@ -454,10 +458,10 @@ impl ExternalWgpuContext {
         self.synchronize_async().await
     }
 
-    /// Drop the pins of registrations no tensor reaches, then hand their buffers back.
+    /// Forget the registrations no tensor reaches, then hand their buffers back.
     ///
     /// The caller has synchronized, which also processed the drops of fused tensors, so a
-    /// registration that no tensor reaches now holds only its pin.
+    /// registration that no tensor reaches is now held only by CubeCL's memory pool.
     fn release_unused_registrations(&self) -> Result<()> {
         self.registrations.release_unused();
         runtime_client(&self.runtime_device)
