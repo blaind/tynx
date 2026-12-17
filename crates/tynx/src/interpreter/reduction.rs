@@ -7,9 +7,9 @@ use onnx_ir::{
     ModelProto, Node,
     ir::{Argument, OnnxGraph},
     node::reduce::{
-        ReduceConfig, ReduceL1Node, ReduceL2Node, ReduceLogSumExpNode, ReduceLogSumNode,
-        ReduceMaxNode, ReduceMeanNode, ReduceMinNode, ReduceProdNode, ReduceSumNode,
-        ReduceSumSquareNode,
+        ReduceAxes, ReduceConfig, ReduceL1Node, ReduceL2Node, ReduceLogSumExpNode,
+        ReduceLogSumNode, ReduceMaxNode, ReduceMeanNode, ReduceMinNode, ReduceProdNode,
+        ReduceSumNode, ReduceSumSquareNode,
     },
 };
 use protobuf::Message;
@@ -160,7 +160,11 @@ fn reduce(
 ) -> Result<Vec<Value>> {
     let input = resolve::first(env, node_name, inputs, device)?;
     let input_dims = shape::value_dims(&input);
-    let axes = if config.dims.is_empty()
+    let static_dims = match &config.axes {
+        ReduceAxes::Static(dims) => dims.as_slice(),
+        ReduceAxes::Runtime(_) => &[],
+    };
+    let axes = if static_dims.is_empty()
         && inputs
             .get(1)
             .is_some_and(|argument| !argument.is_optional())
@@ -175,7 +179,7 @@ fn reduce(
             normalize_axes(&raw_axes, input_dims.len())?
         }
     } else {
-        axes(config, input_dims.len())?
+        axes(static_dims, input_dims.len())?
     };
 
     let reduced_dims = input_dims
@@ -253,11 +257,11 @@ fn reduce(
     Ok(vec![shape::reshape_value(reduced, output_dims, device)?])
 }
 
-fn axes(config: &ReduceConfig, rank: usize) -> Result<Vec<usize>> {
-    let axes = if config.dims.is_empty() {
+fn axes(dims: &[usize], rank: usize) -> Result<Vec<usize>> {
+    let axes = if dims.is_empty() {
         (0..rank).collect::<Vec<_>>()
     } else {
-        config.dims.clone()
+        dims.to_vec()
     };
     let mut seen = vec![false; rank];
     for &axis in &axes {
@@ -287,13 +291,7 @@ fn normalize_axes(raw_axes: &[i64], rank: usize) -> Result<Vec<usize>> {
                 .map_err(|_| TynxError::Shape(format!("invalid reduction axis {axis}")))
         })
         .collect::<Result<Vec<_>>>()?;
-    axes(
-        &ReduceConfig {
-            dims,
-            keepdims: false,
-        },
-        rank as usize,
-    )
+    axes(&dims, rank as usize)
 }
 
 #[cfg(test)]
@@ -301,7 +299,7 @@ mod tests {
     use burn::tensor::TensorData;
     use onnx_ir::{
         DType,
-        node::reduce::{ReduceConfig, ReduceSumNodeBuilder},
+        node::reduce::{ReduceAxes, ReduceConfig, ReduceSumNodeBuilder},
     };
 
     use super::*;
@@ -312,8 +310,9 @@ mod tests {
             .input_tensor("x", 3, DType::F32)
             .output_tensor("y", 1, DType::F32)
             .config(ReduceConfig {
-                dims: vec![0, 2],
+                axes: ReduceAxes::Static(vec![0, 2]),
                 keepdims: false,
+                noop_with_empty_axes: false,
             })
             .build();
         let device = Device::default();

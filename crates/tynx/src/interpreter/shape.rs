@@ -80,7 +80,7 @@ pub(super) fn constant_of_shape(
         .value
         .clone()
         .unwrap_or_else(|| TensorData::new(vec![0.0_f32], [1]));
-    let dtype = fill_data.dtype;
+    let dtype = fill_data.dtype();
     let fill = Value::from_tensor_data(fill_data, 0, device)?.into_scalar()?;
 
     if let Some(ArgType::Shape(size)) = node.outputs.first().map(|output| &output.ty) {
@@ -269,7 +269,8 @@ pub(super) fn reshape_value(value: Value, dims: Vec<usize>, device: &Device) -> 
                 )));
             }
         };
-        let data = TensorData::from_bytes(data.bytes, dims.clone(), data.dtype);
+        let (bytes, _, dtype) = data.into_parts();
+        let data = TensorData::from_bytes(bytes, dims.clone(), dtype);
         return Value::from_tensor_data(data, dims.len(), device);
     }
 

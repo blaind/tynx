@@ -1,8 +1,11 @@
 //! WebAssembly bindings for Tynx.
 
 #[cfg(all(feature = "webgpu", target_family = "wasm"))]
-use burn::tensor::DeviceKind;
+use std::sync::OnceLock;
+
 use burn::tensor::{Device, TensorData};
+#[cfg(all(feature = "webgpu", target_family = "wasm"))]
+use burn::tensor::{DeviceKind, wgpu::WgpuInitError};
 use js_sys::Error;
 use tynx_core::{DynTensor, Env, Session, Value};
 use wasm_bindgen::prelude::*;
@@ -37,7 +40,7 @@ impl WasmSession {
     pub async fn with_webgpu(model: &[u8]) -> Result<WasmSession, JsValue> {
         Ok(Self {
             inner: Session::from_bytes(model).map_err(js_error)?,
-            device: Device::wgpu_async(DeviceKind::DefaultDevice).await,
+            device: webgpu_device().await?,
         })
     }
 
@@ -84,8 +87,26 @@ impl WasmSession {
             return Err(js_error("model output is not a floating-point tensor"));
         };
         let data = tensor_data(output).await?;
-        data.convert::<f32>().to_vec::<f32>().map_err(js_error)
+        data.convert::<f32>().try_to_vec::<f32>().map_err(js_error)
     }
+}
+
+/// The browser WebGPU device, registered by the first WebGPU session and shared by later ones.
+#[cfg(all(feature = "webgpu", target_family = "wasm"))]
+static WEBGPU_DEVICE: OnceLock<Device> = OnceLock::new();
+
+#[cfg(all(feature = "webgpu", target_family = "wasm"))]
+async fn webgpu_device() -> Result<Device, JsValue> {
+    if let Some(device) = WEBGPU_DEVICE.get() {
+        return Ok(device.clone());
+    }
+    let device = match Device::wgpu_options().init_async().await {
+        Ok(device) => device,
+        // A session created concurrently registered the default runtime first.
+        Err(WgpuInitError::Registration { .. }) => Device::wgpu(DeviceKind::DefaultDevice),
+        Err(error) => return Err(js_error(error)),
+    };
+    Ok(WEBGPU_DEVICE.get_or_init(|| device).clone())
 }
 
 fn checked_shape(shape: &[u32], elements: usize) -> Result<Vec<usize>, JsValue> {

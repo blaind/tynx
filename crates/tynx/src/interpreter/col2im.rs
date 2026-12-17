@@ -1,7 +1,7 @@
 //! Col2Im execution through indexed scatter-add.
 
 use burn::tensor::{DType, Device, IndexingUpdateOp, Slice, TensorData};
-use onnx_ir::node::col2im::{Col2ImConfig, Col2ImNode};
+use onnx_ir::node::col2im::{Col2ImConfig, Col2ImNode, Col2ImShape};
 
 use super::{Env, resolve};
 use crate::{DynInt, DynTensor, Result, TynxError, Value};
@@ -51,7 +51,7 @@ pub(super) fn col2im(node: &Col2ImNode, env: &Env, device: &Device) -> Result<Ve
         let mut slices = vec![Slice::full(), Slice::full()];
         for axis in 0..geometry.spatial_rank {
             let start = geometry.pads_begin[axis];
-            let end = start + node.config.image_shape[axis];
+            let end = start + geometry.image_shape[axis];
             slices.push(Slice::new(start as isize, Some(end as isize), 1));
         }
         output.slice(&slices)
@@ -63,6 +63,8 @@ pub(super) fn col2im(node: &Col2ImNode, env: &Env, device: &Device) -> Result<Ve
 
 struct Geometry<'a> {
     config: &'a Col2ImConfig,
+    image_shape: &'a [usize],
+    block_shape: &'a [usize],
     spatial_rank: usize,
     pads_begin: Vec<usize>,
     pads_end: Vec<usize>,
@@ -75,13 +77,15 @@ struct Geometry<'a> {
 
 impl<'a> Geometry<'a> {
     fn new(config: &'a Col2ImConfig) -> Result<Self> {
-        let spatial_rank = config.image_shape.len();
+        let image_shape = static_shape(&config.image_shape, "image_shape")?;
+        let block_shape = static_shape(&config.block_shape, "block_shape")?;
+        let spatial_rank = image_shape.len();
         if !(1..=2).contains(&spatial_rank) {
             return Err(TynxError::UnsupportedOp(format!(
                 "Col2Im with {spatial_rank} spatial dimensions"
             )));
         }
-        if config.block_shape.len() != spatial_rank
+        if block_shape.len() != spatial_rank
             || config.dilations.len() != spatial_rank
             || config.strides.len() != spatial_rank
             || config.pads.len() != spatial_rank * 2
@@ -90,8 +94,8 @@ impl<'a> Geometry<'a> {
                 "Col2Im image, block, dilation, stride, and pad ranks are inconsistent".to_string(),
             ));
         }
-        if config.image_shape.contains(&0)
-            || config.block_shape.contains(&0)
+        if image_shape.contains(&0)
+            || block_shape.contains(&0)
             || config.dilations.contains(&0)
             || config.strides.contains(&0)
         {
@@ -105,12 +109,12 @@ impl<'a> Geometry<'a> {
         let mut padded_dims = Vec::with_capacity(spatial_rank);
         let mut output_counts = Vec::with_capacity(spatial_rank);
         for axis in 0..spatial_rank {
-            let padded = config.image_shape[axis]
+            let padded = image_shape[axis]
                 .checked_add(pads_begin[axis])
                 .and_then(|value| value.checked_add(pads_end[axis]))
                 .ok_or_else(|| TynxError::Shape("Col2Im padded size overflows".to_string()))?;
             let effective = config.dilations[axis]
-                .checked_mul(config.block_shape[axis] - 1)
+                .checked_mul(block_shape[axis] - 1)
                 .and_then(|value| value.checked_add(1))
                 .ok_or_else(|| TynxError::Shape("Col2Im effective block overflows".to_string()))?;
             if effective > padded {
@@ -124,10 +128,12 @@ impl<'a> Geometry<'a> {
 
         Ok(Self {
             config,
+            image_shape,
+            block_shape,
             spatial_rank,
             pads_begin,
             pads_end,
-            block_product: checked_product(&config.block_shape, "block")?,
+            block_product: checked_product(block_shape, "block")?,
             total_windows: checked_product(&output_counts, "window")?,
             padded_size: checked_product(&padded_dims, "padded output")?,
             padded_dims,
@@ -145,7 +151,7 @@ impl<'a> Geometry<'a> {
     fn indices(&self) -> Result<Vec<i64>> {
         let mut indices = Vec::with_capacity(self.block_product * self.total_windows);
         for block in 0..self.block_product {
-            let block_coords = unravel(block, &self.config.block_shape);
+            let block_coords = unravel(block, self.block_shape);
             for window in 0..self.total_windows {
                 let window_coords = unravel(window, &self.output_counts);
                 let mut index = 0usize;
@@ -178,6 +184,12 @@ impl<'a> Geometry<'a> {
     }
 }
 
+fn static_shape<'a>(shape: &'a Col2ImShape, name: &str) -> Result<&'a [usize]> {
+    shape
+        .as_static()
+        .ok_or_else(|| TynxError::UnsupportedOp(format!("Col2Im with runtime {name}")))
+}
+
 fn checked_product(values: &[usize], name: &str) -> Result<usize> {
     values.iter().try_fold(1usize, |product, &value| {
         product
@@ -207,8 +219,8 @@ mod tests {
             .input_tensor("input", 3, DType::F32)
             .output_tensor("output", 3, DType::F32)
             .config(Col2ImConfig::new(
-                vec![4],
-                vec![2],
+                Col2ImShape::Static(vec![4]),
+                Col2ImShape::Static(vec![2]),
                 vec![1],
                 vec![0, 0],
                 vec![1],
@@ -245,8 +257,8 @@ mod tests {
             .input_tensor("input", 3, DType::F32)
             .output_tensor("output", 3, DType::F32)
             .config(Col2ImConfig::new(
-                vec![3],
-                vec![1],
+                Col2ImShape::Static(vec![3]),
+                Col2ImShape::Static(vec![1]),
                 vec![1],
                 vec![1, 1],
                 vec![1],

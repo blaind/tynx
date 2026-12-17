@@ -71,7 +71,7 @@ pub(crate) fn materialize(
     if matches!(argument.ty, ArgType::Shape(_)) {
         return Ok(Value::Shape(data.iter::<i64>().collect()));
     }
-    let rank = data.shape.len();
+    let rank = data.rank();
     Value::from_tensor_data(data, rank, device)
 }
 

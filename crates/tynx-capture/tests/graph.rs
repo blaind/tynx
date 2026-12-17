@@ -24,7 +24,7 @@ fn tensor4(data: &[f32], shape: [usize; 4], device: &Device) -> DynTensor {
 }
 
 fn values(tensor: DynTensor) -> Vec<f32> {
-    tensor.into_data().to_vec::<f32>().unwrap()
+    tensor.into_data().try_to_vec::<f32>().unwrap()
 }
 
 #[test]

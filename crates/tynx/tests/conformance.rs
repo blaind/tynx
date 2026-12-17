@@ -653,7 +653,7 @@ fn float_values(value: &Value, expected_dtype: DType) -> Result<Vec<f64>, String
     match value {
         Value::Tensor(tensor) => {
             let data = tensor.clone().into_data();
-            require_dtype(data.dtype, expected_dtype)?;
+            require_dtype(data.dtype(), expected_dtype)?;
             Ok(data.iter::<f64>().collect())
         }
         Value::Scalar(tynx::Scalar::F64(value)) => Ok(vec![*value]),
@@ -665,7 +665,7 @@ fn signed_values(value: &Value, expected_dtype: DType) -> Result<Vec<i64>, Strin
     match value {
         Value::Int(tensor) => {
             let data = tensor.clone().into_data();
-            require_dtype(data.dtype, expected_dtype)?;
+            require_dtype(data.dtype(), expected_dtype)?;
             Ok(data.iter::<i64>().collect())
         }
         Value::Scalar(tynx::Scalar::I64(value)) => Ok(vec![*value]),
@@ -678,7 +678,7 @@ fn unsigned_values(value: &Value, expected_dtype: DType) -> Result<Vec<u64>, Str
     match value {
         Value::Int(tensor) => {
             let data = tensor.clone().into_data();
-            require_dtype(data.dtype, expected_dtype)?;
+            require_dtype(data.dtype(), expected_dtype)?;
             Ok(data.iter::<u64>().collect())
         }
         Value::Scalar(tynx::Scalar::U64(value)) => Ok(vec![*value]),
@@ -690,7 +690,7 @@ fn bool_values(value: &Value, expected_dtype: DType) -> Result<Vec<bool>, String
     match value {
         Value::Bool(tensor) => {
             let data = tensor.clone().into_data();
-            require_dtype(data.dtype, expected_dtype)?;
+            require_dtype(data.dtype(), expected_dtype)?;
             Ok(data.iter::<bool>().collect())
         }
         Value::Scalar(tynx::Scalar::Bool(value)) => Ok(vec![*value]),

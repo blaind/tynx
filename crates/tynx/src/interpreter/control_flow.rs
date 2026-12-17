@@ -2,11 +2,11 @@
 
 use burn::tensor::{Device, Slice};
 use onnx_ir::{
-    ir::{Argument, OnnxGraph},
+    ir::{ArgType, Argument, OnnxGraph},
     node::{if_node::IfNode, loop_node::LoopNode, scan_node::ScanNode},
 };
 
-use super::{Env, resolve, shape};
+use super::{Env, cast::cast_value, resolve, shape};
 use crate::{DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value, session::run_graph};
 
 pub(super) fn if_node(node: &IfNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
@@ -93,8 +93,8 @@ pub(super) fn loop_node(node: &LoopNode, env: &Env, device: &Device) -> Result<V
     }
 
     let mut values = carried;
-    for scan in scans {
-        values.push(stack(scan, 0, device)?);
+    for (scan, element) in scans.into_iter().zip(&body.outputs[1 + carried_count..]) {
+        values.push(stack(scan, 0, element, device)?);
     }
     Ok(values)
 }
@@ -170,7 +170,8 @@ pub(super) fn scan(node: &ScanNode, env: &Env, device: &Device) -> Result<Vec<Va
     }
     batched_outputs
         .into_iter()
-        .map(|values| stack(values, 0, device))
+        .zip(&body.outputs)
+        .map(|(values, element)| stack(values, 0, element, device))
         .collect()
 }
 
@@ -240,7 +241,8 @@ fn scan_core(
     }
 
     let mut values = state;
-    for (index, mut scan_values) in outputs.into_iter().enumerate() {
+    let scan_elements = &body.outputs[state_count..];
+    for (index, (mut scan_values, element)) in outputs.into_iter().zip(scan_elements).enumerate() {
         if config.scan_output_directions.get(index) == Some(&1) {
             scan_values.reverse();
         }
@@ -252,7 +254,7 @@ fn scan_core(
             config.scan_output_axes.get(index).copied().unwrap_or(0),
             output_rank,
         )?;
-        values.push(stack(scan_values, axis, device)?);
+        values.push(stack(scan_values, axis, element, device)?);
     }
     Ok(values)
 }
@@ -363,12 +365,14 @@ fn scan_element(value: &Value, axis: usize, index: usize, device: &Device) -> Re
     shape::reshape_value(sliced, dims, device)
 }
 
-fn stack(values: Vec<Value>, axis: usize, device: &Device) -> Result<Value> {
+/// Stack per-iteration values; `element` is the body output that produced them.
+fn stack(values: Vec<Value>, axis: usize, element: &Argument, device: &Device) -> Result<Value> {
     if values.is_empty() {
         return Err(TynxError::Shape(
             "cannot materialize an empty control-flow scan output".to_string(),
         ));
     }
+    let scalars = matches!(values.first(), Some(Value::Scalar(_)));
     let expanded = values
         .into_iter()
         .map(|value| {
@@ -383,7 +387,14 @@ fn stack(values: Vec<Value>, axis: usize, device: &Device) -> Result<Value> {
             shape::reshape_value(value, dims, device)
         })
         .collect::<Result<Vec<_>>>()?;
-    concat(expanded, axis)
+    let stacked = concat(expanded, axis)?;
+    match &element.ty {
+        // Scalars do not keep their element type, so restore the declared one.
+        ty if scalars && !matches!(ty, ArgType::Shape(_)) => {
+            cast_value(stacked, ty.elem_type(), device)
+        }
+        _ => Ok(stacked),
+    }
 }
 
 fn concat(values: Vec<Value>, axis: usize) -> Result<Value> {
@@ -426,7 +437,8 @@ fn normalize_axis(axis: i64, rank: usize) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use burn::tensor::TensorData;
+    use burn::tensor::{DType, TensorData};
+    use onnx_ir::ir::TensorType;
 
     use super::*;
 
@@ -452,12 +464,42 @@ mod tests {
             })
             .collect();
 
-        let output = stack(values, 0, &device).unwrap().into_tensor().unwrap();
+        let element = Argument::new(
+            "scan_out",
+            ArgType::Tensor(TensorType::new(DType::F32, 1, None)),
+        );
+
+        let output = stack(values, 0, &element, &device)
+            .unwrap()
+            .into_tensor()
+            .unwrap();
 
         assert_eq!(output.dims(), [2, 1]);
         assert_eq!(
             output.into_data().iter::<f32>().collect::<Vec<_>>(),
             [1.0, 2.0]
+        );
+    }
+
+    #[test]
+    fn stacks_scalars_with_the_declared_element_type() {
+        let device = Device::default();
+        let values = vec![
+            Value::Scalar(Scalar::F64(1.0)),
+            Value::Scalar(Scalar::F64(3.0)),
+        ];
+        let element = Argument::new("scan_out", ArgType::ScalarNative(DType::F32));
+
+        let output = stack(values, 0, &element, &device)
+            .unwrap()
+            .into_tensor()
+            .unwrap();
+
+        assert_eq!(output.dims(), [2]);
+        assert_eq!(output.dtype(), DType::F32);
+        assert_eq!(
+            output.into_data().iter::<f32>().collect::<Vec<_>>(),
+            [1.0, 3.0]
         );
     }
 }

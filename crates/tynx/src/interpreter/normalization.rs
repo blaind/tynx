@@ -313,7 +313,11 @@ pub(super) fn lp_normalization(
             return Err(TynxError::UnsupportedOp(format!("LpNormalization p={p}")));
         }
     };
-    Ok(vec![Value::Tensor(input.div_broadcast(norm)?)])
+    // ONNX defines a slice with a zero norm to normalize to zeros instead of 0 / 0.
+    let zero_norm = norm.clone().equal_scalar(0.0);
+    let zero = DynTensor::full(&[1], 0.0, device, input.dtype())?;
+    let output = DynTensor::where_select(zero_norm, zero, input.div_broadcast(norm)?)?;
+    Ok(vec![Value::Tensor(output)])
 }
 
 pub(super) fn mean_variance_normalization(
@@ -469,6 +473,31 @@ mod tests {
         output.assert_approx_eq::<f32>(
             &TensorData::new(vec![3.0_f32 / 7.0, 4.0 / 7.0, 0.5, -0.5], [2, 2]),
             Tolerance::default(),
+        );
+    }
+
+    #[test]
+    fn lp_normalization_maps_zero_norm_slices_to_zero() {
+        let node = LpNormalizationNodeBuilder::new("lp_normalization")
+            .input_tensor("x", 2, DType::F32)
+            .output_tensor("y", 2, DType::F32)
+            .config(LpNormalizationConfig { axis: 0, p: 2 })
+            .build();
+        let device = Device::default();
+        let mut env = Env::new();
+        insert(&mut env, "x", vec![0.0, 3.0, 0.0, 4.0], [2, 2], &device);
+
+        let output = lp_normalization(&node, &env, &device)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .into_tensor()
+            .unwrap()
+            .into_data();
+
+        output.assert_eq(
+            &TensorData::new(vec![0.0_f32, 0.6, 0.0, 0.8], [2, 2]),
+            false,
         );
     }
 

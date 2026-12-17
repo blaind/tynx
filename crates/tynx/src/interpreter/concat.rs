@@ -35,7 +35,7 @@ pub(super) fn concat(node: &ConcatNode, env: &Env, device: &Device) -> Result<Ve
         .ok_or_else(|| TynxError::Shape("Concat has no output".to_string()))?;
     let values = values
         .into_iter()
-        .map(|value| scalar_to_tensor(value, target, device))
+        .map(|value| host_to_tensor(value, target, device))
         .collect::<Result<Vec<_>>>()?;
     validate_shapes(&values, node.config.axis)?;
 
@@ -66,15 +66,18 @@ pub(super) fn concat(node: &ConcatNode, env: &Env, device: &Device) -> Result<Ve
     Ok(vec![output])
 }
 
-fn scalar_to_tensor(value: Value, target: DType, device: &Device) -> Result<Value> {
-    let Value::Scalar(scalar) = value else {
-        return Ok(value);
-    };
-    let data = match scalar {
-        Scalar::F64(value) => TensorData::new(vec![value], [1]),
-        Scalar::I64(value) => TensorData::new(vec![value], [1]),
-        Scalar::U64(value) => TensorData::new(vec![value], [1]),
-        Scalar::Bool(value) => TensorData::new(vec![value], [1]),
+fn host_to_tensor(value: Value, target: DType, device: &Device) -> Result<Value> {
+    let data = match value {
+        Value::Scalar(Scalar::F64(value)) => TensorData::new(vec![value], [1]),
+        Value::Scalar(Scalar::I64(value)) => TensorData::new(vec![value], [1]),
+        Value::Scalar(Scalar::U64(value)) => TensorData::new(vec![value], [1]),
+        Value::Scalar(Scalar::Bool(value)) => TensorData::new(vec![value], [1]),
+        // A Shape concatenated with a runtime-length tensor produces an i64 tensor.
+        Value::Shape(values) => {
+            let len = values.len();
+            TensorData::new(values, [len])
+        }
+        value => return Ok(value),
     };
     cast::cast_value(Value::from_tensor_data(data, 1, device)?, target, device)
 }

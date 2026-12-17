@@ -1374,11 +1374,20 @@ impl PyTensor {
         for graph in &self.backward_graphs {
             graph.consumed.set(true);
         }
-        let gradients = catch_unwind(AssertUnwindSafe(|| root.backward())).map_err(|_| {
-            PyValueError::new_err(
-                "backward() could not traverse the autodiff graph; it may already have been freed",
-            )
-        })?;
+        let gradients = if root.is_tracked() {
+            catch_unwind(AssertUnwindSafe(|| root.backward())).map_err(|_| {
+                PyValueError::new_err(
+                    "backward() could not traverse the autodiff graph; it may already have been freed",
+                )
+            })?
+        } else {
+            // Burn rejects an untracked root, e.g. an empty reduction whose tracked input it
+            // dropped. No target reaches such a root, so backward from a fresh seed yields none.
+            DynTensor::full(&[1], 0.0, &root.device(), root.dtype())
+                .map_err(to_python_error)?
+                .require_grad()
+                .backward()
+        };
         for target in &self.targets {
             target
                 .accumulate(&gradients, self.zero_missing_gradients)

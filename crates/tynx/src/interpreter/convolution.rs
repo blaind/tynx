@@ -9,7 +9,7 @@ use burn::tensor::{
         conv_transpose3d as burn_conv_transpose3d, conv1d as burn_conv1d, conv2d as burn_conv2d,
         conv3d as burn_conv3d,
     },
-    ops::{ConvOptions, ConvTransposeOptions, PadMode, PaddedConvOptions},
+    ops::{ConvOptions, ConvTransposeOptions, PadMode},
 };
 use onnx_ir::{
     ModelProto, Node, TensorProto, ValueInfoProto,
@@ -21,6 +21,7 @@ use onnx_ir::{
         conv1d::{Conv1dConfig, Conv1dNode},
         conv2d::Conv2dNode,
         conv3d::{Conv3dConfig, Conv3dNode},
+        padding::AutoPad,
     },
 };
 use protobuf::Message;
@@ -222,10 +223,9 @@ pub fn conv1d_values(
         &config.auto_pad,
         false,
     );
-    let options = PaddedConvOptions::asymmetric(
+    let options = ConvOptions::new_with_padding(
         [config.stride],
-        [left],
-        [right],
+        [(left, right)],
         [config.dilation],
         config.groups,
     );
@@ -253,10 +253,9 @@ pub(super) fn conv2d(node: &Conv2dNode, env: &Env, device: &Device) -> Result<Ve
         &node.config.auto_pad,
         false,
     );
-    let options = PaddedConvOptions::asymmetric(
+    let options = ConvOptions::new_with_padding(
         node.config.stride,
-        [top, left],
-        [bottom, right],
+        [(top, bottom), (left, right)],
         node.config.dilation,
         node.config.groups,
     );
@@ -318,6 +317,7 @@ pub fn conv_transpose1d_values(
     bias: Option<DynTensor>,
     config: &ConvTranspose1dConfig,
 ) -> Result<Vec<Value>> {
+    reject_derived_transpose_padding(&config.auto_pad, config.output_shape.is_some())?;
     let input = rank3(input)?;
     let dtype = input.dtype();
     let weight = rank3(weight.cast(dtype))?;
@@ -352,6 +352,7 @@ pub fn conv_transpose2d_values(
     bias: Option<DynTensor>,
     config: &ConvTranspose2dConfig,
 ) -> Result<Vec<Value>> {
+    reject_derived_transpose_padding(&config.auto_pad, config.output_shape.is_some())?;
     let input = rank4(input)?;
     let dtype = input.dtype();
     let weight = rank4(weight.cast(dtype))?;
@@ -386,6 +387,7 @@ pub fn conv_transpose3d_values(
     bias: Option<DynTensor>,
     config: &ConvTranspose3dConfig,
 ) -> Result<Vec<Value>> {
+    reject_derived_transpose_padding(&config.auto_pad, config.output_shape.is_some())?;
     let input = rank5(input)?;
     let dtype = input.dtype();
     let weight = rank5(weight.cast(dtype))?;
@@ -400,6 +402,16 @@ pub fn conv_transpose3d_values(
     Ok(vec![Value::Tensor(DynTensor::R5(burn_conv_transpose3d(
         input, weight, bias, options,
     )))])
+}
+
+// Only explicit `pads` are executed; padding derived from `auto_pad` or `output_shape` is not.
+fn reject_derived_transpose_padding(auto_pad: &AutoPad, has_output_shape: bool) -> Result<()> {
+    if *auto_pad != AutoPad::NotSet || has_output_shape {
+        return Err(TynxError::UnsupportedOp(
+            "ConvTranspose with auto_pad or output_shape".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_bias(
@@ -493,7 +505,16 @@ mod tests {
             .input_tensor("x", 3, DType::F32)
             .input_tensor("weight", 3, DType::F32)
             .output_tensor("y", 3, DType::F32)
-            .config(ConvTranspose1dConfig::new(2, 1, 1, 1, 0, 0))
+            .config(ConvTranspose1dConfig::new(
+                2,
+                1,
+                1,
+                1,
+                0,
+                0,
+                AutoPad::NotSet,
+                None,
+            ))
             .build();
         let device = Device::default();
         let mut env = Env::new();
@@ -533,6 +554,8 @@ mod tests {
                 [0, 0],
                 [0, 0],
                 1,
+                AutoPad::NotSet,
+                None,
             ))
             .build();
         let device = Device::default();
@@ -574,6 +597,8 @@ mod tests {
                 [0, 0, 0],
                 [0, 0, 0],
                 1,
+                AutoPad::NotSet,
+                None,
             ))
             .build();
         let device = Device::default();

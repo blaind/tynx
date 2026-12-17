@@ -18,8 +18,8 @@ pub const INPUT_FEATURES: usize = 784;
 pub const HIDDEN_FEATURES: usize = 512;
 pub const OUTPUT_FEATURES: usize = 10;
 pub const LEARNING_RATE: f64 = 1.0e-3;
-pub const BURN_REVISION: &str = "78f10aec1ca6c6ffb1edd17a0fa131ae59ad5403";
-pub const BURN_ONNX_REVISION: &str = "af2dfb43af43bf363dc2d7d858d933d86e2a65a8";
+pub const BURN_REVISION: &str = "907ab111a02c2dea47bc41633754f095c6b2220e";
+pub const BURN_ONNX_REVISION: &str = "96660512a3fa72cf21c4a77226659b37e95d9f64";
 
 const CORRECTNESS_STEPS: usize = 5;
 const WARMUP_MIN: usize = 20;
