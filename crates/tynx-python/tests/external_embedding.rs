@@ -49,6 +49,36 @@ fn noop_context() -> (ExternalWgpuContext, wgpu::Device, wgpu::Queue) {
     (context, device, queue)
 }
 
+/// Report that an executing test cannot run here and must return early.
+///
+/// The harness counts an early return as a pass, so `TYNX_REQUIRE_ACCELERATED=1`, which
+/// `cargo xtask external-wgpu test` sets, turns every such skip into a failure.
+fn skip(test: &str, reason: &str) {
+    assert!(
+        std::env::var_os("TYNX_REQUIRE_ACCELERATED").is_none_or(|value| value != "1"),
+        "{test} cannot run: {reason}; TYNX_REQUIRE_ACCELERATED=1 requires it to"
+    );
+    eprintln!("SKIPPED {test}: {reason}");
+}
+
+fn executing_context_or_skip(
+    test: &str,
+) -> Option<(ExternalWgpuContext, wgpu::Device, wgpu::Queue)> {
+    let context = executing_context();
+    if context.is_none() {
+        skip(test, "no executing WGPU adapter");
+    }
+    context
+}
+
+fn supports_f16_or_skip(context: &ExternalWgpuContext, test: &str) -> bool {
+    let supported = context.supports_dtype(DType::F16);
+    if !supported {
+        skip(test, "the device has no SHADER_F16");
+    }
+    supported
+}
+
 fn executing_context() -> Option<(ExternalWgpuContext, wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
@@ -151,8 +181,9 @@ fn wraps_an_adopted_inference_tensor_without_changing_its_storage() {
 fn executes_python_inference_over_an_adopted_tensor() {
     let _serial = PYTHON_TEST.lock().unwrap();
     Python::initialize();
-    let Some((context, device, queue)) = executing_context() else {
-        eprintln!("skipping Python external inference test: no executing WGPU adapter");
+    let Some((context, device, queue)) =
+        executing_context_or_skip("Python external inference test")
+    else {
         return;
     };
     let (descriptor, owner) = descriptor(&context, &device, &queue);
@@ -251,8 +282,8 @@ fn pending_python_tensor_is_drop_only_after_context_retirement() {
 fn backward_retains_an_external_input_after_its_python_wrapper_drops() {
     let _serial = PYTHON_TEST.lock().unwrap();
     Python::initialize();
-    let Some((context, device, queue)) = executing_context() else {
-        eprintln!("skipping Python external autodiff test: no executing WGPU adapter");
+    let Some((context, device, queue)) = executing_context_or_skip("Python external autodiff test")
+    else {
         return;
     };
     let (descriptor, owner) = descriptor(&context, &device, &queue);
@@ -414,12 +445,11 @@ fn expect_error<E: pyo3::PyTypeInfo, T: std::fmt::Debug>(
 fn wraps_f16_and_i32_adoptions_without_relabelling_them() {
     let _serial = PYTHON_TEST.lock().unwrap();
     Python::initialize();
-    let Some((context, device, queue)) = executing_context() else {
-        eprintln!("skipping Python typed external test: no executing WGPU adapter");
+    let Some((context, device, queue)) = executing_context_or_skip("Python typed external test")
+    else {
         return;
     };
-    if !context.supports_dtype(DType::F16) {
-        eprintln!("skipping Python typed external test: no F16 support");
+    if !supports_f16_or_skip(&context, "Python typed external test") {
         return;
     }
     // Three values: an odd count that ends halfway through a 32-bit word.
@@ -558,8 +588,7 @@ fn wraps_f16_and_i32_adoptions_without_relabelling_them() {
 fn refuses_dtypes_python_tensors_cannot_hold() {
     let _serial = PYTHON_TEST.lock().unwrap();
     Python::initialize();
-    let Some((context, _, _)) = executing_context() else {
-        eprintln!("skipping Python external dtype test: no executing WGPU adapter");
+    let Some((context, _, _)) = executing_context_or_skip("Python external dtype test") else {
         return;
     };
     let unsigned =
@@ -577,12 +606,12 @@ fn refuses_dtypes_python_tensors_cannot_hold() {
 fn copies_python_results_into_writable_f16_and_i32_adoptions() {
     let _serial = PYTHON_TEST.lock().unwrap();
     Python::initialize();
-    let Some((context, device, queue)) = executing_context() else {
-        eprintln!("skipping Python typed external reply test: no executing WGPU adapter");
+    let Some((context, device, queue)) =
+        executing_context_or_skip("Python typed external reply test")
+    else {
         return;
     };
-    if !context.supports_dtype(DType::F16) {
-        eprintln!("skipping Python typed external reply test: no F16 support");
+    if !supports_f16_or_skip(&context, "Python typed external reply test") {
         return;
     }
     let (normals, _) = f16_input(&context, &device, &queue, 4);

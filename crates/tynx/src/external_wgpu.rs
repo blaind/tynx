@@ -992,6 +992,18 @@ mod tests {
         }
     }
 
+    /// Report that an executing test cannot run here and must return early.
+    ///
+    /// The harness counts an early return as a pass, so `TYNX_REQUIRE_ACCELERATED=1`, which
+    /// `cargo xtask external-wgpu test` sets, turns every such skip into a failure.
+    fn skip(test: &str, reason: &str) {
+        assert!(
+            std::env::var_os("TYNX_REQUIRE_ACCELERATED").is_none_or(|value| value != "1"),
+            "{test} cannot run: {reason}; TYNX_REQUIRE_ACCELERATED=1 requires it to"
+        );
+        eprintln!("SKIPPED {test}: {reason}");
+    }
+
     fn executing_setup() -> Option<WgpuSetup> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
@@ -1136,8 +1148,13 @@ mod tests {
         assert!(context.capability().same_context(&context.capability()));
     }
 
-    fn executing_context_and_buffer() -> Option<(ExternalWgpuContext, wgpu::Buffer, wgpu::Queue)> {
-        let setup = executing_setup()?;
+    fn executing_context_and_buffer(
+        test: &str,
+    ) -> Option<(ExternalWgpuContext, wgpu::Buffer, wgpu::Queue)> {
+        let Some(setup) = executing_setup() else {
+            skip(test, "no executing WGPU adapter");
+            return None;
+        };
         let queue = setup.queue.clone();
         let buffer = setup.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Tynx external execution test"),
@@ -1179,8 +1196,9 @@ mod tests {
 
     #[test]
     fn executes_a_reduction_over_the_original_buffer_contents() {
-        let Some((context, buffer, queue)) = executing_context_and_buffer() else {
-            eprintln!("skipping external WGPU execution test: no executing adapter");
+        let Some((context, buffer, queue)) =
+            executing_context_and_buffer("external WGPU execution test")
+        else {
             return;
         };
         queue.write_buffer(&buffer, 0, &f32_bytes(&[1.0, 2.0, 3.0, 4.0]));
@@ -1204,8 +1222,9 @@ mod tests {
 
     #[test]
     fn copies_inference_results_into_writable_external_storage_without_host_staging() {
-        let Some((context, buffer, _queue)) = executing_context_and_buffer() else {
-            eprintln!("skipping external WGPU copy test: no executing adapter");
+        let Some((context, buffer, _queue)) =
+            executing_context_and_buffer("external WGPU copy test")
+        else {
             return;
         };
         let destination = context
@@ -1246,8 +1265,9 @@ mod tests {
     #[cfg(feature = "training")]
     #[test]
     fn retains_the_engine_slot_through_external_forward_and_backward() {
-        let Some((context, buffer, queue)) = executing_context_and_buffer() else {
-            eprintln!("skipping external WGPU autodiff test: no executing adapter");
+        let Some((context, buffer, queue)) =
+            executing_context_and_buffer("external WGPU autodiff test")
+        else {
             return;
         };
         queue.write_buffer(&buffer, 0, &f32_bytes(&[1.0, 2.0, 3.0, 4.0]));
@@ -1407,6 +1427,7 @@ mod tests {
         assert!(error.to_string().contains("generation is retired"));
     }
 
+    #[derive(Clone)]
     struct TypedView {
         dtype: DType,
         offset: u64,
@@ -1477,6 +1498,20 @@ mod tests {
         (owner, weak, releases)
     }
 
+    /// `bytes` followed by sentinel bytes up to `size`.
+    fn with_sentinel(bytes: &[u8], size: u64) -> Vec<u8> {
+        let mut contents = bytes.to_vec();
+        contents.resize(usize::try_from(size).unwrap(), SENTINEL);
+        contents
+    }
+
+    /// An engine buffer and the bytes it must still hold after every test operation.
+    struct EngineInput {
+        buffer: wgpu::Buffer,
+        contents: Vec<u8>,
+        view: TypedView,
+    }
+
     fn f16_bytes(values: &[f32]) -> Vec<u8> {
         values
             .iter()
@@ -1497,9 +1532,16 @@ mod tests {
         queue: wgpu::Queue,
     }
 
+    /// Fills every engine byte outside a test's view, including the padding half of an odd
+    /// `F16` view.
+    const SENTINEL: u8 = 0xA5;
+
     impl Executing {
-        fn new() -> Option<Self> {
-            let setup = executing_setup()?;
+        fn new(test: &str) -> Option<Self> {
+            let Some(setup) = executing_setup() else {
+                skip(test, "no executing WGPU adapter");
+                return None;
+            };
             let info = setup.adapter.get_info();
             eprintln!(
                 "external WGPU test adapter: {} ({:?}, {:?})",
@@ -1516,21 +1558,59 @@ mod tests {
             })
         }
 
+        /// Return whether the device adopts `F16` storage, reporting a skip if it does not.
+        fn supports_f16(&self, test: &str) -> bool {
+            let supported = self.context.supports_dtype(DType::F16);
+            if !supported {
+                skip(test, "the device has no SHADER_F16");
+            }
+            supported
+        }
+
         /// A producer-owned buffer holding `bytes`, followed by `size - bytes.len()` sentinel
         /// bytes.
         fn buffer(&self, bytes: &[u8], size: u64) -> wgpu::Buffer {
+            self.storage(&with_sentinel(bytes, size))
+        }
+
+        /// A producer-owned buffer holding exactly `contents`.
+        fn storage(&self, contents: &[u8]) -> wgpu::Buffer {
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Tynx typed external input"),
-                size,
+                size: u64::try_from(contents.len()).unwrap(),
                 usage: wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_SRC
                     | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let mut contents = bytes.to_vec();
-            contents.resize(usize::try_from(size).unwrap(), 0xA5);
-            self.queue.write_buffer(&buffer, 0, &contents);
+            self.queue.write_buffer(&buffer, 0, contents);
             buffer
+        }
+
+        /// An engine buffer holding `bytes` at the context's offset alignment, which is never
+        /// zero, with sentinel bytes before and after the view.
+        fn input(
+            &self,
+            dtype: DType,
+            access: ExternalAccess,
+            bytes: &[u8],
+            elements: usize,
+        ) -> EngineInput {
+            let offset = self.context.offset_alignment();
+            let start = usize::try_from(offset).unwrap();
+            let mut contents = vec![SENTINEL; start + bytes.len().next_multiple_of(4) + 32];
+            contents[start..start + bytes.len()].copy_from_slice(bytes);
+            EngineInput {
+                buffer: self.storage(&contents),
+                contents,
+                view: TypedView {
+                    dtype,
+                    offset,
+                    length: u64::try_from(bytes.len()).unwrap(),
+                    shape: vec![elements],
+                    access,
+                },
+            }
         }
 
         /// Read the whole engine buffer through WGPU, independently of Tynx.
@@ -1755,47 +1835,588 @@ mod tests {
         assert!(owner.upgrade().is_none());
     }
 
+    /// One operation that consumes its input, read back to the host for comparison.
+    type Case<T> = (&'static str, fn(T) -> crate::TensorData);
+
+    /// Run each case on a fresh adoption of `input` and on an ordinary tensor holding the same
+    /// values. Every case consumes the last handle to the adoption, so Burn would write its output
+    /// into the engine buffer if the registration let it. Results must agree, the whole engine
+    /// buffer must be unchanged, and reclaiming must release the adoption's owner exactly once.
+    fn assert_engine_storage_untouched<T>(
+        gpu: &Executing,
+        label: &str,
+        input: &EngineInput,
+        adopt: impl Fn(AcquiredExternalTensorDescriptor) -> Result<T>,
+        ordinary: impl Fn() -> T,
+        cases: &[Case<T>],
+    ) {
+        for (name, case) in cases {
+            let (owner, weak, releases) = recycling_owner();
+            let adopted = adopt(typed_descriptor(
+                &gpu.context,
+                input.buffer.clone(),
+                input.view.clone(),
+                owner,
+            ))
+            .unwrap();
+            // Host data read straight from an adoption retains it until dropped, so compare
+            // temporaries.
+            assert_eq!(case(adopted), case(ordinary()), "{label}, {name}: result");
+            crate::synchronize(&gpu.context.device()).unwrap();
+            assert_eq!(
+                gpu.read(&input.buffer),
+                input.contents,
+                "{label}, {name}: the engine buffer changed"
+            );
+            gpu.context.reclaim_unused_external_buffers().unwrap();
+            assert!(weak.upgrade().is_none(), "{label}, {name}: owner retained");
+            assert_eq!(releases.load(Ordering::SeqCst), 1, "{label}, {name}");
+            assert_eq!(gpu.context.registrations.len(), 0, "{label}, {name}");
+        }
+    }
+
+    /// An ordinary tensor with `like`'s device and dtype.
+    fn float_operand(like: &DynTensor, values: &[f32]) -> DynTensor {
+        DynTensor::from_data(
+            crate::TensorData::new(values.to_vec(), [values.len()]),
+            1,
+            &like.device(),
+        )
+        .unwrap()
+        .cast(like.dtype())
+    }
+
+    /// An ordinary tensor shaped like the rank-1 `like`, holding 0.5, 1.0, 1.5, ...
+    fn float_ramp(like: &DynTensor) -> DynTensor {
+        let values = (1..=like.dims()[0])
+            .map(|index| index as f32 * 0.5)
+            .collect::<Vec<_>>();
+        float_operand(like, &values)
+    }
+
+    fn int_operand(like: &DynInt, values: &[i32]) -> DynInt {
+        DynInt::from_data(
+            crate::TensorData::new(values.to_vec(), [values.len()]),
+            1,
+            &like.device(),
+        )
+        .unwrap()
+        .cast(like.dtype())
+    }
+
+    /// An ordinary tensor shaped like the rank-1 `like`, holding 1, 2, 3, ...
+    fn int_ramp(like: &DynInt) -> DynInt {
+        let values = (1..=like.dims()[0])
+            .map(|index| i32::try_from(index).unwrap())
+            .collect::<Vec<_>>();
+        int_operand(like, &values)
+    }
+
+    fn slices(start: usize, end: usize) -> [crate::Slice; 1] {
+        [crate::Slice::new(start as isize, Some(end as isize), 1)]
+    }
+
+    /// Operations on a rank-1 float tensor of at least seven elements, covering every family in
+    /// which Burn or its fusion planner may reuse an input allocation for the output.
+    fn float_cases() -> Vec<Case<DynTensor>> {
+        vec![
+            ("relu", |x| x.relu().into_data()),
+            ("negated", |x| x.negated().into_data()),
+            ("abs", |x| x.abs().into_data()),
+            ("clip", |x| x.clip(Some(-1.0), Some(2.0)).into_data()),
+            ("mul_scalar", |x| x.mul_scalar(3.0).into_data()),
+            ("add_scalar", |x| x.add_scalar(1.5).into_data()),
+            ("add a tensor", |x| {
+                let other = float_ramp(&x);
+                x.add_broadcast(other).unwrap().into_data()
+            }),
+            ("subtract from a tensor", |x| {
+                float_ramp(&x).sub_broadcast(x).unwrap().into_data()
+            }),
+            ("multiply by a broadcast tensor", |x| {
+                let other = float_operand(&x, &[2.0]);
+                x.mul_broadcast(other).unwrap().into_data()
+            }),
+            ("maximum with a tensor", |x| {
+                let other = float_ramp(&x);
+                x.max_broadcast(other).unwrap().into_data()
+            }),
+            ("greater_scalar", |x| {
+                x.greater_scalar(0.0).to_int(DType::I32).into_data()
+            }),
+            ("equal to a tensor", |x| {
+                let other = float_ramp(&x);
+                x.equal_broadcast(other)
+                    .unwrap()
+                    .to_int(DType::I32)
+                    .into_data()
+            }),
+            ("where, as the otherwise operand", |x| {
+                let condition = float_ramp(&x).greater_scalar(2.0);
+                let then = float_ramp(&x);
+                DynTensor::where_select(condition, then, x)
+                    .unwrap()
+                    .into_data()
+            }),
+            ("where, as the then operand", |x| {
+                let condition = float_ramp(&x).greater_scalar(2.0);
+                let otherwise = float_ramp(&x);
+                DynTensor::where_select(condition, x, otherwise)
+                    .unwrap()
+                    .into_data()
+            }),
+            ("slice_assign", |x| {
+                let values = float_operand(&x, &[9.0, 9.0]);
+                x.slice_assign(&slices(1, 3), values).unwrap().into_data()
+            }),
+            ("scatter", |x| {
+                let device = x.device();
+                let indices =
+                    DynInt::from_data(crate::TensorData::new(vec![0_i32, 2], [2]), 1, &device)
+                        .unwrap();
+                let values = float_operand(&x, &[9.0, 9.0]);
+                x.scatter(0, indices, values, burn::tensor::IndexingUpdateOp::Add)
+                    .unwrap()
+                    .into_data()
+            }),
+            ("sum", |x| x.sum_dims(&[0]).into_data()),
+            ("mean", |x| x.mean_dims(&[0]).into_data()),
+            ("max", |x| x.reduce_max_dims(&[0]).into_data()),
+            ("argmax", |x| x.arg_extreme(0, true, false).into_data()),
+            ("relu of a reshaped view", |x| {
+                let elements = x.dims()[0];
+                x.reshape(vec![1, elements]).unwrap().relu().into_data()
+            }),
+            ("add_scalar on an aligned slice", |x| {
+                x.slice(&slices(0, 4)).add_scalar(1.0).into_data()
+            }),
+            ("add_scalar on an offset slice", |x| {
+                x.slice(&slices(1, 6)).add_scalar(1.0).into_data()
+            }),
+            ("cast to f32, then add_scalar", |x| {
+                x.cast(DType::F32).add_scalar(0.5).into_data()
+            }),
+            ("to i32", |x| x.to_int(DType::I32).into_data()),
+            ("fused chain", |x| {
+                x.mul_scalar(2.0)
+                    .add_scalar(1.0)
+                    .relu()
+                    .sub_scalar(0.5)
+                    .into_data()
+            }),
+            ("fused chain into a sum", |x| {
+                x.mul_scalar(2.0).add_scalar(1.0).sum_dims(&[0]).into_data()
+            }),
+        ]
+    }
+
+    /// Backward passes over an adopted training input, which autodiff keeps for the gradient.
+    #[cfg(feature = "training")]
+    fn float_backward_cases() -> Vec<Case<DynTensor>> {
+        vec![
+            ("backward of a product", |x| {
+                let parameter = float_ramp(&x).require_grad();
+                let gradients = x
+                    .mul_broadcast(parameter.clone())
+                    .unwrap()
+                    .sum_dims(&[0])
+                    .backward();
+                parameter.grad(&gradients).unwrap().into_data()
+            }),
+            ("backward through relu", |x| {
+                let parameter = float_ramp(&x).require_grad();
+                let gradients = x
+                    .mul_scalar(2.0)
+                    .mul_broadcast(parameter.clone())
+                    .unwrap()
+                    .relu()
+                    .sum_dims(&[0])
+                    .backward();
+                parameter.grad(&gradients).unwrap().into_data()
+            }),
+        ]
+    }
+
+    /// The integer counterpart of [`float_cases`].
+    fn int_cases() -> Vec<Case<DynInt>> {
+        vec![
+            ("add_scalar", |x| x.add_scalar(1).into_data()),
+            ("mul_scalar", |x| x.mul_scalar(3).into_data()),
+            ("abs", |x| x.abs().into_data()),
+            ("bitwise_not", |x| x.bitwise_not().into_data()),
+            ("add a tensor", |x| {
+                let other = int_ramp(&x);
+                x.add_broadcast(other).unwrap().into_data()
+            }),
+            ("subtract from a tensor", |x| {
+                int_ramp(&x).sub_broadcast(x).unwrap().into_data()
+            }),
+            ("maximum with a tensor", |x| {
+                let other = int_ramp(&x);
+                x.max_broadcast(other).unwrap().into_data()
+            }),
+            ("equal_scalar", |x| {
+                x.equal_scalar(3).to_int(DType::I32).into_data()
+            }),
+            ("greater than a tensor", |x| {
+                let other = int_ramp(&x);
+                x.greater_broadcast(other)
+                    .unwrap()
+                    .to_int(DType::I32)
+                    .into_data()
+            }),
+            ("where, as the otherwise operand", |x| {
+                let condition = int_ramp(&x).greater_scalar(2);
+                let then = int_ramp(&x);
+                DynInt::where_select(condition, then, x)
+                    .unwrap()
+                    .into_data()
+            }),
+            ("where, as the then operand", |x| {
+                let condition = int_ramp(&x).greater_scalar(2);
+                let otherwise = int_ramp(&x);
+                DynInt::where_select(condition, x, otherwise)
+                    .unwrap()
+                    .into_data()
+            }),
+            ("slice_assign", |x| {
+                let values = int_operand(&x, &[9, 9]);
+                x.slice_assign(&slices(1, 3), values).unwrap().into_data()
+            }),
+            ("scatter", |x| {
+                let indices = int_operand(&x, &[0, 2]);
+                let values = int_operand(&x, &[9, 9]);
+                x.scatter(0, indices, values, burn::tensor::IndexingUpdateOp::Add)
+                    .unwrap()
+                    .into_data()
+            }),
+            ("sum", |x| x.sum_dims(&[0]).into_data()),
+            ("max", |x| x.reduce_max_dims(&[0]).into_data()),
+            ("argmax", |x| x.arg_extreme(0, true, false).into_data()),
+            ("add_scalar on a reshaped view", |x| {
+                let elements = x.dims()[0];
+                x.reshape(vec![1, elements])
+                    .unwrap()
+                    .add_scalar(1)
+                    .into_data()
+            }),
+            ("add_scalar on an aligned slice", |x| {
+                x.slice(&slices(0, 4)).add_scalar(1).into_data()
+            }),
+            ("add_scalar on an offset slice", |x| {
+                x.slice(&slices(1, 6)).add_scalar(1).into_data()
+            }),
+            ("cast to i64", |x| x.cast(DType::I64).into_data()),
+            ("to f32", |x| x.to_float(DType::F32).into_data()),
+            ("fused chain", |x| {
+                x.add_scalar(1).mul_scalar(2).abs().into_data()
+            }),
+        ]
+    }
+
+    /// Small dyadic values, exact in f16, with both signs.
+    const FLOAT_INPUT: [f32; 8] = [1.0, -2.0, 3.0, -4.0, 0.5, -0.25, 6.0, -8.0];
+
+    /// Values that a round trip through f32 would change.
+    const INT_INPUT: [i32; 8] = [-7, 16_777_217, 0, 3, -2, 100, 5, -9];
+
+    fn ordinary_float(values: &[f32], dtype: DType, device: &Device) -> DynTensor {
+        let data = match dtype {
+            DType::F16 => crate::TensorData::new(
+                values
+                    .iter()
+                    .map(|value| half::f16::from_f32(*value))
+                    .collect(),
+                [values.len()],
+            ),
+            _ => crate::TensorData::new(values.to_vec(), [values.len()]),
+        };
+        DynTensor::from_data(data, 1, device).unwrap()
+    }
+
+    fn ordinary_int(device: &Device) -> DynInt {
+        DynInt::from_data(
+            crate::TensorData::new(INT_INPUT.to_vec(), [INT_INPUT.len()]),
+            1,
+            device,
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn read_only_adoption_never_writes_into_engine_storage() {
-        let Some((context, buffer, queue)) = executing_context_and_buffer() else {
-            eprintln!("skipping external WGPU read-only test: no executing adapter");
+    fn f32_adoptions_are_never_written_by_operations() {
+        let Some(gpu) = Executing::new("external WGPU f32 no-write test") else {
             return;
         };
-        queue.write_buffer(&buffer, 0, &f32_bytes(&[1.0, -2.0, 3.0, -4.0]));
-        let (input, buffer, owner, _) = descriptor(&context, buffer);
-        let adopted = context.adopt_f32(input).unwrap();
+        let bytes = f32_bytes(&FLOAT_INPUT);
+        let elements = FLOAT_INPUT.len();
+        let device = gpu.context.device();
+        let mut cases = float_cases();
+        if gpu.context.supports_dtype(DType::F16) {
+            cases.push(("cast to f16", |x| x.cast(DType::F16).into_data()));
+        }
 
-        // Each operation consumes the only handle to its input, which Burn would otherwise
-        // reuse as the output allocation.
-        let values = adopted
-            .relu()
-            .mul_scalar(3.0)
-            .into_data()
-            .iter::<f32>()
-            .collect::<Vec<_>>();
-        assert_eq!(values, [3.0, 0.0, 9.0, 0.0]);
-        context.reclaim_unused_external_buffers().unwrap();
-        assert!(owner.upgrade().is_none());
-        assert_eq!(context.registrations.len(), 0);
+        let read_only = gpu.input(DType::F32, ExternalAccess::ReadOnly, &bytes, elements);
+        assert_engine_storage_untouched(
+            &gpu,
+            "f32 read-only",
+            &read_only,
+            |descriptor| gpu.context.adopt_f32(descriptor),
+            || ordinary_float(&FLOAT_INPUT, DType::F32, &device),
+            &cases,
+        );
+        // A writable adoption is written by external copies only.
+        let writable = gpu.input(DType::F32, ExternalAccess::ReadWrite, &bytes, elements);
+        assert_engine_storage_untouched(
+            &gpu,
+            "f32 writable",
+            &writable,
+            |descriptor| gpu.context.adopt_f32_write(descriptor),
+            || ordinary_float(&FLOAT_INPUT, DType::F32, &device),
+            &cases,
+        );
+        #[cfg(feature = "training")]
+        {
+            let device = gpu.context.training_device();
+            cases.extend(float_backward_cases());
+            assert_engine_storage_untouched(
+                &gpu,
+                "f32 training",
+                &read_only,
+                |descriptor| gpu.context.adopt_f32_training(descriptor),
+                || ordinary_float(&FLOAT_INPUT, DType::F32, &device),
+                &cases,
+            );
+        }
+    }
 
-        let (reread, _, _, _) = descriptor(&context, buffer);
-        let engine = context
-            .adopt_f32(reread)
-            .unwrap()
-            .into_data()
-            .iter::<f32>()
-            .collect::<Vec<_>>();
-        assert_eq!(engine, [1.0, -2.0, 3.0, -4.0]);
+    #[test]
+    fn f16_adoptions_are_never_written_by_operations() {
+        let test = "external WGPU f16 no-write test";
+        let Some(gpu) = Executing::new(test) else {
+            return;
+        };
+        if !gpu.supports_f16(test) {
+            return;
+        }
+        let device = gpu.context.device();
+        let mut cases = float_cases();
+        cases.push(("cast to f16", |x| x.cast(DType::F16).into_data()));
+
+        // Seven halves end halfway through a word, so the binding includes a sentinel half.
+        let odd = &FLOAT_INPUT[..7];
+        let read_only = gpu.input(DType::F16, ExternalAccess::ReadOnly, &f16_bytes(odd), 7);
+        assert_engine_storage_untouched(
+            &gpu,
+            "f16 read-only",
+            &read_only,
+            |descriptor| gpu.context.adopt_f16(descriptor),
+            || ordinary_float(odd, DType::F16, &device),
+            &cases,
+        );
+        // Writable F16 views must be whole words.
+        let writable = gpu.input(
+            DType::F16,
+            ExternalAccess::ReadWrite,
+            &f16_bytes(&FLOAT_INPUT),
+            FLOAT_INPUT.len(),
+        );
+        assert_engine_storage_untouched(
+            &gpu,
+            "f16 writable",
+            &writable,
+            |descriptor| gpu.context.adopt_f16_write(descriptor),
+            || ordinary_float(&FLOAT_INPUT, DType::F16, &device),
+            &cases,
+        );
+        #[cfg(feature = "training")]
+        {
+            let device = gpu.context.training_device();
+            cases.extend(float_backward_cases());
+            assert_engine_storage_untouched(
+                &gpu,
+                "f16 training",
+                &read_only,
+                |descriptor| gpu.context.adopt_f16_training(descriptor),
+                || ordinary_float(odd, DType::F16, &device),
+                &cases,
+            );
+        }
+    }
+
+    #[test]
+    fn i32_adoptions_are_never_written_by_operations() {
+        let Some(gpu) = Executing::new("external WGPU i32 no-write test") else {
+            return;
+        };
+        let bytes = i32_bytes(&INT_INPUT);
+        let elements = INT_INPUT.len();
+        let device = gpu.context.device();
+        let cases = int_cases();
+
+        let read_only = gpu.input(DType::I32, ExternalAccess::ReadOnly, &bytes, elements);
+        assert_engine_storage_untouched(
+            &gpu,
+            "i32 read-only",
+            &read_only,
+            |descriptor| gpu.context.adopt_i32(descriptor),
+            || ordinary_int(&device),
+            &cases,
+        );
+        let writable = gpu.input(DType::I32, ExternalAccess::ReadWrite, &bytes, elements);
+        assert_engine_storage_untouched(
+            &gpu,
+            "i32 writable",
+            &writable,
+            |descriptor| gpu.context.adopt_i32_write(descriptor),
+            || ordinary_int(&device),
+            &cases,
+        );
+        #[cfg(feature = "training")]
+        {
+            let device = gpu.context.training_device();
+            assert_engine_storage_untouched(
+                &gpu,
+                "i32 training",
+                &read_only,
+                |descriptor| gpu.context.adopt_i32_training(descriptor),
+                || ordinary_int(&device),
+                &cases,
+            );
+        }
+    }
+
+    #[test]
+    fn odd_f16_views_never_read_or_write_their_padding_half() {
+        let test = "external WGPU f16 padding test";
+        let Some(gpu) = Executing::new(test) else {
+            return;
+        };
+        if !gpu.supports_f16(test) {
+            return;
+        }
+        // Folding this padding half into a result would move a max, a sum or a mean far
+        // outside its expected value.
+        let padding = half::f16::from_f32(1000.0).to_ne_bytes();
+        type Check = (&'static str, fn(DynTensor) -> DynTensor);
+        let checks: [Check; 8] = [
+            ("read", |x| x),
+            ("cast to f32", |x| x.cast(DType::F32)),
+            ("sum", |x| x.sum_dims(&[0])),
+            ("mean", |x| x.mean_dims(&[0])),
+            ("max", |x| x.reduce_max_dims(&[0])),
+            ("min", |x| x.reduce_min_dims(&[0])),
+            ("fused chain into a sum", |x| {
+                x.abs().mul_scalar(2.0).sum_dims(&[0])
+            }),
+            ("cast to f32, then sum", |x| {
+                x.cast(DType::F32).sum_dims(&[0])
+            }),
+        ];
+        for elements in [1_usize, 3, 5, 7, 9] {
+            let values = (0..elements)
+                .map(|index| -1.0 - 0.5 * index as f32)
+                .collect::<Vec<_>>();
+            let sum = values.iter().sum::<f32>();
+            let mut bytes = f16_bytes(&values);
+            bytes.extend(padding);
+            let contents = with_sentinel(&bytes, 32);
+            let buffer = gpu.storage(&contents);
+            let expected = [
+                values.clone(),
+                values.clone(),
+                vec![sum],
+                vec![sum / elements as f32],
+                vec![-1.0],
+                vec![values[elements - 1]],
+                vec![-2.0 * sum],
+                vec![sum],
+            ];
+            for ((name, check), expected) in checks.iter().zip(expected) {
+                let (owner, weak, releases) = recycling_owner();
+                let adopted = gpu
+                    .context
+                    .adopt_f16(typed_descriptor(
+                        &gpu.context,
+                        buffer.clone(),
+                        TypedView::read_only(DType::F16, 2 * elements as u64, vec![elements]),
+                        owner,
+                    ))
+                    .unwrap();
+                let result = check(adopted).into_data().iter::<f32>().collect::<Vec<_>>();
+                // A mean may round through a reciprocal; the padding would shift it by over 100.
+                assert_eq!(result.len(), expected.len(), "{elements} halves, {name}");
+                for (value, expected) in result.iter().zip(&expected) {
+                    assert!(
+                        (value - expected).abs() <= 0.01,
+                        "{elements} halves, {name}: {result:?}, expected {expected:?}"
+                    );
+                }
+                if *name != "mean" {
+                    assert_eq!(result, expected, "{elements} halves, {name}");
+                }
+                crate::synchronize(&gpu.context.device()).unwrap();
+                assert_eq!(gpu.read(&buffer), contents, "{elements} halves, {name}");
+                gpu.context.reclaim_unused_external_buffers().unwrap();
+                assert!(weak.upgrade().is_none());
+                assert_eq!(releases.load(Ordering::SeqCst), 1);
+            }
+        }
+        assert_eq!(gpu.context.registrations.len(), 0);
+    }
+
+    #[test]
+    fn reclaims_asynchronously_exactly_once() {
+        let Some(gpu) = Executing::new("external WGPU asynchronous reclaim test") else {
+            return;
+        };
+        let (owner, weak, releases) = recycling_owner();
+        let input = gpu.input(
+            DType::I32,
+            ExternalAccess::ReadOnly,
+            &i32_bytes(&INT_INPUT),
+            INT_INPUT.len(),
+        );
+        let adopted = gpu
+            .context
+            .adopt_i32(typed_descriptor(
+                &gpu.context,
+                input.buffer.clone(),
+                input.view.clone(),
+                owner,
+            ))
+            .unwrap();
+        let view = adopted.clone().reshape(vec![2, 4]).unwrap();
+        assert_eq!(
+            adopted
+                .add_scalar(1)
+                .into_data()
+                .iter::<i64>()
+                .collect::<Vec<_>>(),
+            INT_INPUT.map(|value| i64::from(value) + 1)
+        );
+
+        // The reshaped view still reaches the registration.
+        pollster::block_on(gpu.context.reclaim_unused_external_buffers_async()).unwrap();
+        assert!(weak.upgrade().is_some());
+        assert_eq!(releases.load(Ordering::SeqCst), 0);
+
+        drop(view);
+        pollster::block_on(gpu.context.reclaim_unused_external_buffers_async()).unwrap();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+        assert_eq!(gpu.context.registrations.len(), 0);
+        pollster::block_on(gpu.context.reclaim_unused_external_buffers_async()).unwrap();
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+        assert_eq!(gpu.read(&input.buffer), input.contents);
     }
 
     #[test]
     fn adopts_f16_normals_and_motion_vectors_without_casting() {
-        let Some(gpu) = Executing::new() else {
-            eprintln!("skipping external WGPU f16 test: no executing adapter");
+        let Some(gpu) = Executing::new("external WGPU f16 test") else {
             return;
         };
-        if !gpu.context.supports_dtype(DType::F16) {
-            eprintln!("skipping external WGPU f16 test: device has no SHADER_F16");
+        if !gpu.supports_f16("external WGPU f16 test") {
             return;
         }
         // Signed unit normals, odd length, packed two to a word with one padding half.
@@ -1877,8 +2498,9 @@ mod tests {
             [11.75, -4.75, 0.125, -511.5, 0.0, 0.0]
         );
 
-        assert_eq!(gpu.read(&normal_buffer)[..14], normal_bytes);
-        assert_eq!(gpu.read(&motion_buffer)[..24], motion_bytes);
+        // The whole buffer, including the padding half after the seven normals.
+        assert_eq!(gpu.read(&normal_buffer), with_sentinel(&normal_bytes, 16));
+        assert_eq!(gpu.read(&motion_buffer), with_sentinel(&motion_bytes, 256));
         drop(adopted_motion);
         gpu.context.reclaim_unused_external_buffers().unwrap();
         assert!(normal_weak.upgrade().is_none());
@@ -1890,12 +2512,10 @@ mod tests {
 
     #[test]
     fn adopts_odd_f16_lengths_and_both_rank_boundaries() {
-        let Some(gpu) = Executing::new() else {
-            eprintln!("skipping external WGPU f16 shape test: no executing adapter");
+        let Some(gpu) = Executing::new("external WGPU f16 shape test") else {
             return;
         };
-        if !gpu.context.supports_dtype(DType::F16) {
-            eprintln!("skipping external WGPU f16 shape test: device has no SHADER_F16");
+        if !gpu.supports_f16("external WGPU f16 shape test") {
             return;
         }
         let one = gpu.buffer(&f16_bytes(&[-0.375]), 4);
@@ -1903,7 +2523,7 @@ mod tests {
             .context
             .adopt_f16(typed_descriptor(
                 &gpu.context,
-                one,
+                one.clone(),
                 TypedView::read_only(DType::F16, 2, vec![1]),
                 recycling_owner().0,
             ))
@@ -1917,6 +2537,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [0.625]
         );
+        assert_eq!(gpu.read(&one), with_sentinel(&f16_bytes(&[-0.375]), 4));
 
         let values = [1.0, -2.0, 3.0, -4.0, 5.0];
         let offset = gpu.context.offset_alignment();
@@ -1954,15 +2575,14 @@ mod tests {
             reshaped.into_data().iter::<f32>().collect::<Vec<_>>(),
             values
         );
-        assert_eq!(gpu.read(&buffer)[..bytes.len()], bytes);
+        assert_eq!(gpu.read(&buffer), with_sentinel(&bytes, offset + 12));
         gpu.context.reclaim_unused_external_buffers().unwrap();
         assert_eq!(gpu.context.registrations.len(), 0);
     }
 
     #[test]
     fn adopts_i32_values_that_float_conversion_would_change() {
-        let Some(gpu) = Executing::new() else {
-            eprintln!("skipping external WGPU i32 test: no executing adapter");
+        let Some(gpu) = Executing::new("external WGPU i32 test") else {
             return;
         };
         let values = [-7, 16_777_217, 0, i32::MAX, i32::MIN + 1];
@@ -2033,7 +2653,7 @@ mod tests {
     #[test]
     fn validates_offsets_at_the_alignment_cubecl_registers_with() {
         let Some(setup) = executing_setup() else {
-            eprintln!("skipping external WGPU alignment test: no executing adapter");
+            skip("external WGPU alignment test", "no executing WGPU adapter");
             return;
         };
         let device = setup.device.clone();
@@ -2098,12 +2718,10 @@ mod tests {
 
     #[test]
     fn copies_same_dtype_replies_into_writable_f16_and_i32_storage() {
-        let Some(gpu) = Executing::new() else {
-            eprintln!("skipping external WGPU typed reply test: no executing adapter");
+        let Some(gpu) = Executing::new("external WGPU typed reply test") else {
             return;
         };
-        if !gpu.context.supports_dtype(DType::F16) {
-            eprintln!("skipping external WGPU typed reply test: no F16 support");
+        if !gpu.supports_f16("external WGPU typed reply test") {
             return;
         }
         let device = gpu.context.device();
@@ -2221,8 +2839,7 @@ mod tests {
 
     #[test]
     fn copies_never_write_into_storage_adopted_read_only() {
-        let Some(gpu) = Executing::new() else {
-            eprintln!("skipping external WGPU copy authority test: no executing adapter");
+        let Some(gpu) = Executing::new("external WGPU copy authority test") else {
             return;
         };
         let device = gpu.context.device();
@@ -2269,8 +2886,7 @@ mod tests {
     #[cfg(feature = "training")]
     #[test]
     fn adopts_i32_labels_on_the_training_device_without_gradients() {
-        let Some(gpu) = Executing::new() else {
-            eprintln!("skipping external WGPU integer training test: no executing adapter");
+        let Some(gpu) = Executing::new("external WGPU integer training test") else {
             return;
         };
         let (owner, weak, releases) = recycling_owner();
@@ -2332,12 +2948,10 @@ mod tests {
     #[cfg(feature = "training")]
     #[test]
     fn differentiates_through_f16_training_inputs() {
-        let Some(gpu) = Executing::new() else {
-            eprintln!("skipping external WGPU F16 training test: no executing adapter");
+        let Some(gpu) = Executing::new("external WGPU F16 training test") else {
             return;
         };
-        if !gpu.context.supports_dtype(DType::F16) {
-            eprintln!("skipping external WGPU F16 training test: no F16 support");
+        if !gpu.supports_f16("external WGPU F16 training test") {
             return;
         }
         let device = gpu.context.training_device();

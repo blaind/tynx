@@ -39,6 +39,9 @@ const CUBECL_CRATES: &[&str] = &[
 /// Released crates outside the CubeCL workspace that keep their crates.io source.
 const CUBECL_EXTERNAL_CRATES: &[&str] = &["cubecl-hip-sys"];
 
+/// Makes executing external-WGPU tests fail rather than skip without a GPU or `SHADER_F16`.
+const REQUIRE_ACCELERATED: &str = "TYNX_REQUIRE_ACCELERATED";
+
 const WGPU_CRATES: &[(&str, &str)] = &[
     ("naga", "30.0.1"),
     ("wgpu", "30.0.1"),
@@ -89,37 +92,41 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
         }
         "test" => {
             verify_topology(&root)?;
-            cargo(
-                &root,
-                &[
-                    "test",
-                    "-p",
-                    "tynx",
-                    "--locked",
-                    "--no-default-features",
-                    "--features",
-                    "external-wgpu,flex,training,wgpu",
-                    "external_wgpu",
-                    "--",
-                    "--test-threads=1",
-                ],
-            )?;
-            cargo(
-                &root,
-                &[
-                    "test",
-                    "-p",
-                    "tynx-python",
-                    "--locked",
-                    "--no-default-features",
-                    "--features",
-                    "embedding-tests",
-                    "--test",
-                    "external_embedding",
-                    "--",
-                    "--test-threads=1",
-                ],
-            )
+            // The executing tests skip without a GPU or SHADER_F16, which the harness reports as a
+            // pass. Fail instead, unless the caller chose otherwise.
+            let strict = env::var_os(REQUIRE_ACCELERATED).is_none();
+            let test = |args: &[&str]| {
+                let mut command = cargo_command(&root, args);
+                if strict {
+                    command.env(REQUIRE_ACCELERATED, "1");
+                }
+                run_cargo(command)
+            };
+            test(&[
+                "test",
+                "-p",
+                "tynx",
+                "--locked",
+                "--no-default-features",
+                "--features",
+                "external-wgpu,flex,training,wgpu",
+                "external_wgpu",
+                "--",
+                "--test-threads=1",
+            ])?;
+            test(&[
+                "test",
+                "-p",
+                "tynx-python",
+                "--locked",
+                "--no-default-features",
+                "--features",
+                "embedding-tests",
+                "--test",
+                "external_embedding",
+                "--",
+                "--test-threads=1",
+            ])
         }
         _ => Err(usage()),
     }
@@ -238,10 +245,18 @@ fn package_identities(packages: &[&Package]) -> String {
 }
 
 fn cargo(root: &Path, args: &[&str]) -> Result<(), String> {
+    run_cargo(cargo_command(root, args))
+}
+
+fn cargo_command(root: &Path, args: &[&str]) -> Command {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = Command::new(cargo)
-        .current_dir(root)
-        .args(args)
+    let mut command = Command::new(cargo);
+    command.current_dir(root).args(args);
+    command
+}
+
+fn run_cargo(mut command: Command) -> Result<(), String> {
+    let status = command
         .status()
         .map_err(|error| format!("failed to run cargo: {error}"))?;
     if status.success() {
@@ -259,7 +274,10 @@ fn workspace_root() -> PathBuf {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask external-wgpu <topology | check | test>".to_string()
+    "usage: cargo xtask external-wgpu <topology | check | test>\n\n`test` sets \
+     TYNX_REQUIRE_ACCELERATED=1, so a test that needs a GPU or SHADER_F16 fails instead of \
+     skipping; set TYNX_REQUIRE_ACCELERATED=0 to allow skips."
+        .to_string()
 }
 
 #[cfg(test)]
