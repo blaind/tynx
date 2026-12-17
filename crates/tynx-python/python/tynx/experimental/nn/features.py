@@ -14,28 +14,28 @@ class FourierFeatures(Module):
 
     This is the deterministic NeRF-style positional encoding: band ``k`` appends
     ``sin(2**k * pi * x)`` and then ``cos(2**k * pi * x)``, after the input when
-    ``include_input`` is true. ``frequencies`` counts the bands, at most 20.
+    ``include_input`` is true. ``num_frequencies`` counts the bands, at most 20.
     """
 
     def __init__(
         self,
         in_features: int,
         *,
-        frequencies: int,
+        num_frequencies: int,
         include_input: bool = True,
     ) -> None:
         super().__init__()
         self.in_features = _positive_integer(in_features, "in_features")
-        self.frequencies = _positive_integer(frequencies, "frequencies")
-        if self.frequencies > _MAX_FREQUENCIES:
+        self.num_frequencies = _positive_integer(num_frequencies, "num_frequencies")
+        if self.num_frequencies > _MAX_FREQUENCIES:
             raise ValueError(
-                f"frequencies must be at most {_MAX_FREQUENCIES}, got {frequencies}: "
+                f"num_frequencies must be at most {_MAX_FREQUENCIES}, got {num_frequencies}: "
                 "float32 cannot resolve the phase of higher bands"
             )
         if type(include_input) is not bool:
             raise TypeError(f"include_input must be a bool, got {type(include_input).__qualname__}")
         self.include_input = include_input
-        self.out_features = self.in_features * (2 * self.frequencies + int(self.include_input))
+        self.out_features = self.in_features * (2 * self.num_frequencies + int(self.include_input))
 
     def forward(self, input: Tensor) -> Tensor:
         if input.dtype != "float32":
@@ -46,14 +46,14 @@ class FourierFeatures(Module):
                 f"{self.in_features}, got shape {input.shape}"
             )
         encoded = [input] if self.include_input else []
-        for exponent in range(self.frequencies):
+        for exponent in range(self.num_frequencies):
             scaled = input * (math.pi * float(2**exponent))
             encoded.extend((scaled.sin(), scaled.cos()))
         return cat(encoded, dim=-1)
 
     def extra_repr(self) -> str:
         return (
-            f"in_features={self.in_features}, frequencies={self.frequencies}, "
+            f"in_features={self.in_features}, num_frequencies={self.num_frequencies}, "
             f"include_input={self.include_input}, out_features={self.out_features}"
         )
 

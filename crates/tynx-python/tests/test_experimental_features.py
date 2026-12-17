@@ -7,7 +7,7 @@ import tynx
 
 
 def test_fourier_features_have_declared_shape_and_values() -> None:
-    layer = tynx.experimental.nn.FourierFeatures(2, frequencies=2, include_input=True)
+    layer = tynx.experimental.nn.FourierFeatures(2, num_frequencies=2, include_input=True)
     input = tynx.Tensor([[0.0, 0.5]])
 
     result = layer(input)
@@ -32,7 +32,7 @@ def test_fourier_features_have_declared_shape_and_values() -> None:
 
 
 def test_fourier_features_capture_and_backpropagate() -> None:
-    layer = tynx.experimental.nn.FourierFeatures(3, frequencies=4, include_input=True)
+    layer = tynx.experimental.nn.FourierFeatures(3, num_frequencies=4, include_input=True)
     compiled = tynx.compile(layer.forward, fullgraph=True)
     input = tynx.Tensor([[0.1, 0.2, 0.3]], requires_grad=True)
 
@@ -59,13 +59,13 @@ def test_fourier_features_capture_and_backpropagate() -> None:
 @pytest.mark.parametrize(
     ("factory", "message"),
     [
-        (lambda: tynx.experimental.nn.FourierFeatures(0, frequencies=1), "in_features"),
-        (lambda: tynx.experimental.nn.FourierFeatures(2, frequencies=0), "frequencies"),
-        (lambda: tynx.experimental.nn.FourierFeatures(2, frequencies=21), "at most 20"),
+        (lambda: tynx.experimental.nn.FourierFeatures(0, num_frequencies=1), "in_features"),
+        (lambda: tynx.experimental.nn.FourierFeatures(2, num_frequencies=0), "num_frequencies"),
+        (lambda: tynx.experimental.nn.FourierFeatures(2, num_frequencies=21), "at most 20"),
         (
             lambda: tynx.experimental.nn.FourierFeatures(
                 2,
-                frequencies=1,
+                num_frequencies=1,
                 include_input=1,  # type: ignore[arg-type]
             ),
             "include_input",
@@ -80,7 +80,7 @@ def test_fourier_features_reject_invalid_configuration(
 
 
 def test_fourier_features_highest_band_stays_finite() -> None:
-    layer = tynx.experimental.nn.FourierFeatures(1, frequencies=20, include_input=False)
+    layer = tynx.experimental.nn.FourierFeatures(1, num_frequencies=20, include_input=False)
 
     values = layer(tynx.Tensor([[1.0]])).flatten().tolist()
 
@@ -89,7 +89,7 @@ def test_fourier_features_highest_band_stays_finite() -> None:
 
 
 def test_fourier_features_reject_wrong_shape_and_dtype() -> None:
-    layer = tynx.experimental.nn.FourierFeatures(3, frequencies=1)
+    layer = tynx.experimental.nn.FourierFeatures(3, num_frequencies=1)
     with pytest.raises(ValueError, match="final dimension 3"):
         layer(tynx.Tensor([[1.0, 2.0]]))
     with pytest.raises(TypeError, match="float32"):
