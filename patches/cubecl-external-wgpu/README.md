@@ -34,10 +34,41 @@ which an engine-allocated buffer does not carry, so builds that also enable
 `vulkan` reject adoption on Vulkan adapters that run SPIR-V. An engine that
 owns the device keeps its own error and device-lost callbacks; it should forward
 a device loss through `cubecl::wgpu::report_device_lost` so CubeCL's sync points
-fail instead of waiting on a dead device. The xtask verifies
-that every CubeCL crate resolves to that commit at 0.11.4 and that the
-WGPU family has one released version identity. It does not apply or hash this
-patch series.
+fail instead of waiting on a dead device. On wasm the engine's WebGPU device
+must enable `timestamp-query`: without it CubeCL times kernels on the host,
+which panics in a browser, so Tynx refuses the device at context creation.
+
+The xtask verifies that every CubeCL crate resolves to that commit at 0.11.4
+and that the WGPU family has one released version identity. It does not apply
+or hash this patch series. `cargo xtask external-wgpu test` sets
+`TYNX_REQUIRE_ACCELERATED=1`, so a test that needs a GPU or `SHADER_F16` fails
+instead of passing as a skip; set `TYNX_REQUIRE_ACCELERATED=0` to allow skips.
+
+## Adoption contract
+
+`ExternalWgpuContext`'s rustdoc is the reference. These rules changed with the
+F16 and I32 work:
+
+- `adopt_f32*` refuse descriptors of another dtype; `adopt_f16*` and
+  `adopt_i32*` adopt those without casting.
+- `adopt_f32_write` (like the F16 and I32 forms) requires a descriptor
+  validated for `ReadWrite` access.
+- Every adoption, read-only or writable, is held against Burn's in-place
+  reuse, so operations return new tensors. Only `copy_*_into` writes engine
+  storage, and only into a tensor this context adopted for writing. The
+  context holds that guard: keep a clone of it alive until every tensor and
+  tape derived from its adoptions is dropped.
+- `offset_alignment()` is the larger of the storage offset alignment and
+  CubeCL's registration alignment, which also honours the uniform one: 64
+  rather than 32 on an RTX 5090, 256 under WebGPU's default limits.
+- Adoption refuses a view whose binding, its length rounded up to whole
+  32-bit words, passes the buffer's end or exceeds the device's storage
+  binding limit.
+- `tynx-python`'s `wrap_external_tensor` raises `TypeError` for dtypes other
+  than F32 and F16 instead of labelling them `float32`.
+- On wasm, release adopted buffers with
+  `reclaim_unused_external_buffers_async`; the blocking form needs a device
+  wait that a browser cannot do.
 
 Once a CubeCL release contains the external buffer API, drop the workspace
 Cargo patch and retire this directory.

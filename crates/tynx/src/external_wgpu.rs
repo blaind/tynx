@@ -167,14 +167,35 @@ impl Debug for ExternalWgpuBuffer {
 /// producer submission token submitted to this context. Adoption registers a view of the original
 /// WGPU buffer with CubeCL; it does not allocate a staging buffer or copy tensor data.
 ///
-/// Read-only adoptions keep their element type: `F32` and `F16` storage become float tensors
-/// with that dtype and `I32` storage becomes an integer tensor. Kernels never write into a
-/// read-only adopted buffer, including when Burn would otherwise reuse a dropped input for an
-/// output. Converting to another dtype is an explicit cast that produces a new tensor.
+/// Adoptions keep their element type: `F32` and `F16` storage become float tensors with that
+/// dtype and `I32` storage becomes an integer tensor. Converting to another dtype is an explicit
+/// cast that produces a new tensor.
 ///
 /// Adoption needs WGSL kernels. SPIR-V kernels address buffers by device address, which an
 /// engine-allocated buffer does not carry, so a build that also enables Tynx's `vulkan` feature
 /// rejects adoption on Vulkan adapters that run SPIR-V.
+///
+/// # Contract
+///
+/// - **Dtypes.** `F32` and `I32` storage are always accepted and `F16` storage where
+///   [`Self::supports_dtype`] allows it. Each entry point refuses a descriptor of another dtype
+///   before registering anything.
+/// - **Writes.** Kernels never write into an adopted buffer, whether it was adopted read-only or
+///   for writing, including when Burn would otherwise reuse a consumed input for an output:
+///   operations return new tensors. Only `copy_*_into` writes engine storage, and only into a
+///   tensor adopted for writing by this context from a descriptor validated for `ReadWrite`
+///   access.
+/// - **Context lifetime.** That guard is held by this context, not by the tensors. Keep a clone of
+///   the context alive until every tensor and autodiff tape derived from its adoptions has been
+///   dropped; once the last clone is gone, a later operation may reuse an adopted buffer for its
+///   output.
+/// - **Offsets and bindings.** Every view starts at a multiple of [`Self::offset_alignment`] and
+///   binds its logical length rounded up to whole 32-bit words. The rounded binding must lie
+///   inside the buffer and fit [`Self::max_binding_bytes`]; adoption refuses it otherwise.
+/// - **Release.** Adopted buffers return to their owners at
+///   [`Self::reclaim_unused_external_buffers`], or its asynchronous form on wasm, once no tensor
+///   reaches them.
+/// - **WebGPU.** On wasm the engine device needs `timestamp-query`; see [`Self::from_wgpu_setup`].
 #[derive(Debug, Clone)]
 pub struct ExternalWgpuContext {
     capability: DeviceContextCapability,
@@ -277,7 +298,8 @@ impl ExternalWgpuContext {
     /// New leases, adoptions, and context-routed copies fail after retirement. Already adopted
     /// tensors cannot be cancelled or retroactively guarded, so they become drop-only: callers
     /// must not execute them or run their pending autodiff tapes. Drop every derived tensor and
-    /// tape, then call [`Self::reclaim_unused_external_buffers`] or drop the old context.
+    /// tape first, then call [`Self::reclaim_unused_external_buffers`] or drop the old context;
+    /// the context holds the guard against in-place reuse until then.
     pub fn retire(&self) {
         self.capability.retire();
     }
@@ -303,8 +325,14 @@ impl ExternalWgpuContext {
     /// Return the byte-offset alignment that every adopted view must satisfy.
     ///
     /// This is the larger of the device's minimum storage-buffer offset alignment and the
-    /// alignment CubeCL registers buffers at, and at least one 32-bit word. Leases created by
-    /// [`Self::lease_buffer`] carry it, so descriptor validation rejects other offsets.
+    /// alignment CubeCL registers buffers at, and at least one 32-bit word. CubeCL registers at
+    /// the larger of the device's uniform and storage offset alignments, so the result can exceed
+    /// `min_storage_buffer_offset_alignment`: 64 rather than 32 on an RTX 5090 under Vulkan, and
+    /// 256 under WebGPU's default limits. Leases created by [`Self::lease_buffer`] carry it, so
+    /// descriptor validation rejects other offsets.
+    ///
+    /// Earlier versions returned the storage offset alignment alone, which let offsets through
+    /// validation that CubeCL then refused at registration.
     pub fn offset_alignment(&self) -> u64 {
         self.binding_alignment
     }
@@ -425,7 +453,9 @@ impl ExternalWgpuContext {
     /// Adopt an acquired `F32` descriptor as a read-only inference tensor without copying.
     ///
     /// The descriptor may have been validated for either access; the adopted tensor never
-    /// writes into the buffer.
+    /// writes into the buffer. A descriptor of another dtype is refused, as is a view whose
+    /// word-rounded binding passes the end of the buffer or exceeds [`Self::max_binding_bytes`];
+    /// every refusal happens before registration and releases the lease.
     pub fn adopt_f32(&self, descriptor: AcquiredExternalTensorDescriptor) -> Result<DynTensor> {
         let (tensor, shape) =
             self.register(descriptor, DType::F32, Adoption::ReadOnly, "adopt_f32")?;
@@ -453,12 +483,15 @@ impl ExternalWgpuContext {
         into_dyn_int::<FusedWgpu>(into_fusion(tensor, PrimitiveKind::Int, &shape), &shape)
     }
 
-    /// Adopt a writable engine-owned f32 buffer.
+    /// Adopt a writable engine-owned `F32` buffer as the destination of external copies.
     ///
-    /// The descriptor must have been validated for read-write access. The returned tensor may be
-    /// populated with eager in-place operations such as `Tensor.copy_`. Publication and
-    /// downstream visibility remain the owner's responsibility; Tynx only retains the allocation
-    /// through queued work.
+    /// The descriptor must have been validated for `ReadWrite` access; a read-only descriptor is
+    /// refused before registration. Populate the tensor with [`Self::copy_f32_into`], the only
+    /// operation that writes into the buffer. Like a read-only adoption, the registration is
+    /// guarded against in-place reuse, so other operations on the tensor, including ones Burn
+    /// would otherwise run in place, return new tensors and leave the buffer unchanged.
+    /// Publication and downstream visibility remain the owner's responsibility; Tynx only
+    /// retains the allocation through queued work.
     pub fn adopt_f32_write(
         &self,
         descriptor: AcquiredExternalTensorDescriptor,
@@ -507,10 +540,12 @@ impl ExternalWgpuContext {
     /// Copy one dense inference tensor into a writable adopted tensor on the shared GPU queue.
     ///
     /// Both tensors must be f32, have the same shape, and belong to this context's inference
-    /// backend, and the destination must have been adopted for writing by this context. This
-    /// queues a device-to-device CubeCL copy; it never maps either allocation or stages through
-    /// host memory. A training result should be detached and converted with
-    /// [`DynTensor::inner`] before calling this method.
+    /// backend. The destination must address a live registration this context adopted for
+    /// writing, such as the tensor [`Self::adopt_f32_write`] returned or a reshape of it; a
+    /// read-only adoption or an ordinary tensor is refused. This queues a device-to-device
+    /// CubeCL copy; it never maps either allocation or stages through host memory. A training
+    /// result should be detached and converted with [`DynTensor::inner`] before calling this
+    /// method.
     pub fn copy_f32_into(&self, source: DynTensor, destination: DynTensor) -> Result<()> {
         self.ensure_copy(
             DType::F32,
@@ -689,6 +724,9 @@ impl ExternalWgpuContext {
     }
 
     /// Return the bytes a descriptor binds: its logical length rounded up to whole words.
+    ///
+    /// CubeCL's WGPU storage repeats these bounds checks at registration; running them first
+    /// gives clearer errors, so keep the two in step.
     fn binding_bytes(&self, descriptor: &AcquiredExternalTensorDescriptor) -> Result<u64> {
         let length = descriptor.length_bytes();
         let offset = descriptor.offset_bytes();

@@ -29,7 +29,8 @@ pub fn wrap_external_tensor(py: Python<'_>, tensor: DynTensor) -> PyResult<Py<Py
 /// Like [`wrap_external_tensor`], this is a retention-preserving ownership handoff. An `int64`
 /// tensor becomes an ordinary Python tensor. An `int32` tensor keeps its storage and reports
 /// `dtype == "int32"`: Python can read it exactly and convert it explicitly with
-/// `cast("int64")`, while every other operation raises `TypeError`. Any other dtype raises
+/// `cast("int64")`, while every other operation raises `TypeError`. An explicit
+/// `cast("float32")` rounds values beyond 2**24, such as 16777217. Any other dtype raises
 /// `TypeError`. Integer tensors never require gradients.
 pub fn wrap_external_int_tensor(py: Python<'_>, tensor: DynInt) -> PyResult<Py<PyAny>> {
     Ok(Py::new(py, PyTensor::from_external_int(tensor)?)?.into_any())
