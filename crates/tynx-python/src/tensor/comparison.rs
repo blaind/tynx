@@ -131,6 +131,11 @@ impl TensorValue {
                 .int_tensors(left, right)
                 .map_err(to_python_error)?,
             (Self::Bool(left), Self::Bool(right)) => comparison.bool_tensors(left, right)?,
+            (Self::Storage(value), _) | (_, Self::Storage(value)) => {
+                return Err(
+                    value.unsupported(&format!("Tensor comparison {}", comparison.symbol()))
+                );
+            }
             _ => {
                 return Err(PyTypeError::new_err(format!(
                     "Tensor comparison {} requires matching dtypes, got {left_dtype} and {right_dtype}",
@@ -172,6 +177,11 @@ impl TensorValue {
                     PyTypeError::new_err("bool Tensor comparison expects a bool scalar")
                 })?,
             )?,
+            Self::Storage(value) => {
+                return Err(
+                    value.unsupported(&format!("Tensor comparison {}", comparison.symbol()))
+                );
+            }
         };
         Ok(Self::Bool(result))
     }

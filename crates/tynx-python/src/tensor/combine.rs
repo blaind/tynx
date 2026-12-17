@@ -71,6 +71,7 @@ fn combine_tensors(
     let first = tensors[0].source.value();
     let tracking = is_grad_enabled();
     let result = match first {
+        TensorValue::Storage(value) => return Err(value.unsupported(operation)),
         TensorValue::Float(_) => {
             let inputs = tensors
                 .iter()
@@ -403,6 +404,7 @@ pub(super) fn split_outputs(
     let sizes = split_sizes(split_size_or_sections, value.dims()[axis])?;
     let tracking = is_grad_enabled();
     let outputs: Vec<PyTensor> = match value {
+        TensorValue::Storage(value) => return Err(value.unsupported("split")),
         TensorValue::Float(_) => input
             .operation_float_value(tracking, "split")?
             .split(&sizes, axis)
@@ -448,6 +450,7 @@ pub(super) fn chunk_outputs(
     let axis = shape::axis_value(dim, value.rank(), false, "chunk")?;
     let tracking = is_grad_enabled();
     let outputs: Vec<PyTensor> = match value {
+        TensorValue::Storage(value) => return Err(value.unsupported("chunk")),
         TensorValue::Float(_) => input
             .operation_float_value(tracking, "chunk")?
             .chunk(chunks, axis)

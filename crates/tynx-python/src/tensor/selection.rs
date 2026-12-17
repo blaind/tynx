@@ -46,6 +46,9 @@ pub(super) fn select(
                 .map(TensorValue::Bool)
                 .map_err(to_python_error)
         }
+        (TensorValue::Storage(value), _) | (_, TensorValue::Storage(value)) => {
+            Err(value.unsupported("where"))
+        }
         _ => Err(PyTypeError::new_err(format!(
             "where branches must have matching dtypes, got {then_dtype} and {otherwise_dtype}"
         ))),

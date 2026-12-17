@@ -67,6 +67,9 @@ pub(super) fn pair(
         }
         .map(TensorValue::Bool)
         .map_err(to_python_error),
+        (TensorValue::Storage(value), _) | (_, TensorValue::Storage(value)) => {
+            Err(value.unsupported(extremum.name()))
+        }
         _ => Err(PyTypeError::new_err(format!(
             "{} requires matching Tensor dtypes, got {left_dtype} and {right_dtype}",
             extremum.name()
@@ -100,6 +103,7 @@ pub(super) fn reduce(
         .reshape(output_shape)
         .map(TensorValue::Bool)
         .map_err(to_python_error),
+        TensorValue::Storage(value) => Err(value.unsupported(extremum.name())),
     }
 }
 
@@ -116,6 +120,9 @@ pub(super) fn arg(
             return Err(PyTypeError::new_err(
                 "argmax and argmin do not support bool Tensors",
             ));
+        }
+        TensorValue::Storage(value) => {
+            return Err(value.unsupported(if maximum { "argmax" } else { "argmin" }));
         }
     };
     indices

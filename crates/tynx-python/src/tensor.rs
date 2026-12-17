@@ -346,6 +346,16 @@ impl PyTensor {
         })
     }
 
+    /// Wrap a float tensor from a Rust embedding without relabelling its dtype.
+    pub(crate) fn from_external_float(inner: DynTensor) -> PyResult<Self> {
+        TensorValue::external_float(inner).map(Self::from_value)
+    }
+
+    /// Wrap an integer tensor from a Rust embedding without relabelling its dtype.
+    pub(crate) fn from_external_int(inner: DynInt) -> PyResult<Self> {
+        TensorValue::external_int(inner).map(Self::from_value)
+    }
+
     pub(crate) fn from_int_inner(inner: DynInt) -> Self {
         Self::from_value(TensorValue::Int(inner))
     }
@@ -883,9 +893,22 @@ impl PyTensor {
         self.source.value().detach().float(operation)
     }
 
+    pub(crate) fn detached_external_float(&self, operation: &str) -> PyResult<DynTensor> {
+        self.require_owner_thread()?;
+        self.source
+            .value()
+            .detach()
+            .external_float_source(operation)
+    }
+
+    pub(crate) fn detached_external_int(&self, operation: &str) -> PyResult<DynInt> {
+        self.require_owner_thread()?;
+        self.source.value().detach().external_int_source(operation)
+    }
+
     pub(crate) fn detached_runtime_value(&self) -> PyResult<Value> {
         self.require_owner_thread()?;
-        Ok(self.source.value().detach().into_runtime())
+        self.source.value().detach().into_runtime("this operation")
     }
 
     pub(crate) fn operation_runtime_value(
@@ -896,7 +919,7 @@ impl PyTensor {
         self.require_owner_thread()?;
         match self.source.value() {
             TensorValue::Float(_) => self.operation_input(tracking, operation).map(Value::Tensor),
-            value => Ok(value.detach().into_runtime()),
+            value => value.detach().into_runtime(operation),
         }
     }
 
@@ -1490,6 +1513,7 @@ impl PyTensor {
             TensorValue::Float(value) => value.equal_scalar(0.0).logical_not().nonzero(),
             TensorValue::Int(value) => value.equal_scalar(0).logical_not().nonzero(),
             TensorValue::Bool(value) => value.nonzero(),
+            TensorValue::Storage(value) => return Err(value.unsupported("nonzero")),
         };
         let dimensions = coordinates.dims();
         let rank = dimensions[0];
@@ -1618,6 +1642,7 @@ impl PyTensor {
     fn repeat(&self, repeats: &Bound<'_, PyTuple>) -> PyResult<Self> {
         let repeats = shape::repeat(repeats, self.ndim())?;
         match self.source.value() {
+            TensorValue::Storage(value) => Err(value.unsupported("repeat")),
             TensorValue::Float(_) => self
                 .unary_captured(UnaryOp::Repeat(repeats.clone()), move |input| {
                     Ok(input.to_rank(repeats.len())?.repeat(&repeats))
@@ -1875,6 +1900,7 @@ impl PyTensor {
             TensorValue::Bool(_) => {
                 Err(PyTypeError::new_err("abs() does not support bool Tensors"))
             }
+            TensorValue::Storage(value) => Err(value.unsupported("abs")),
         }
     }
 
@@ -1989,6 +2015,7 @@ impl PyTensor {
         };
         let tracking = is_grad_enabled();
         let mut output = match value {
+            TensorValue::Storage(value) => return Err(value.unsupported("Tensor.__getitem__")),
             TensorValue::Float(_) => {
                 let output = self
                     .operation_input(tracking, "Tensor.__getitem__")?
@@ -2080,6 +2107,7 @@ impl PyTensor {
     ) -> PyResult<Self> {
         let tracking = is_grad_enabled();
         let mut output = match self.source.value() {
+            TensorValue::Storage(value) => return Err(value.unsupported(operation)),
             TensorValue::Float(_) => {
                 let output = self
                     .operation_input(tracking, operation)?
@@ -2143,6 +2171,7 @@ impl PyTensor {
             TensorValue::Bool(_) => Err(PyTypeError::new_err(
                 "sort, argsort, and topk do not support bool Tensors",
             )),
+            TensorValue::Storage(value) => Err(value.unsupported("Tensor ordering")),
         }
     }
 
@@ -2182,6 +2211,7 @@ impl PyTensor {
                             .map_err(to_python_error)?,
                     ),
                     TensorValue::Float(_) => unreachable!("float expansion handled above"),
+                    TensorValue::Storage(value) => return Err(value.unsupported("expand")),
                 };
                 let mut result = Self::from_value(expanded).with_inherited_int_bounds(self);
                 result.trace = record_unary(self, UnaryOp::Expand(output))?;

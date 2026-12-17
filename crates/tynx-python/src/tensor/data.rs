@@ -13,9 +13,51 @@ use crate::to_python_error;
 
 #[derive(Debug, Clone)]
 pub(super) enum TensorValue {
+    /// A float32 tensor.
     Float(DynTensor),
+    /// An int64 tensor.
     Int(DynInt),
     Bool(DynBool),
+    /// External storage in a dtype the Python surface stores but does not compute with.
+    Storage(StorageValue),
+}
+
+/// Adopted external storage that keeps its float16 or int32 element type.
+///
+/// Python tensors compute in float32, int64 and bool. Storage in another dtype reports that
+/// dtype, reads back exactly and moves between devices, but every other operation requires an
+/// explicit `cast()` first, so storage is never relabelled or converted implicitly.
+#[derive(Debug, Clone)]
+pub(super) enum StorageValue {
+    /// float16 storage.
+    Float16(DynTensor),
+    /// int32 storage.
+    Int32(DynInt),
+}
+
+impl StorageValue {
+    fn dtype_name(&self) -> &'static str {
+        match self {
+            Self::Float16(_) => "float16",
+            Self::Int32(_) => "int32",
+        }
+    }
+
+    fn compute_dtype(&self) -> &'static str {
+        match self {
+            Self::Float16(_) => "float32",
+            Self::Int32(_) => "int64",
+        }
+    }
+
+    /// The error every computing operation raises for storage-only dtypes.
+    pub(super) fn unsupported(&self, operation: &str) -> PyErr {
+        PyTypeError::new_err(format!(
+            "{operation} does not support {} Tensors; convert it explicitly with .cast(\"{}\")",
+            self.dtype_name(),
+            self.compute_dtype()
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,11 +79,58 @@ impl IntBounds {
 }
 
 impl TensorValue {
-    pub(super) fn into_runtime(self) -> Value {
+    /// Classify a float tensor handed over by a Rust embedding, keeping its dtype.
+    pub(super) fn external_float(value: DynTensor) -> PyResult<Self> {
+        match value.dtype() {
+            DType::F32 => Ok(Self::Float(value)),
+            DType::F16 => Ok(Self::Storage(StorageValue::Float16(value))),
+            other => Err(PyTypeError::new_err(format!(
+                "Python tensors cannot hold {} float storage; expected float32 or float16",
+                other.name()
+            ))),
+        }
+    }
+
+    /// Classify an integer tensor handed over by a Rust embedding, keeping its dtype.
+    pub(super) fn external_int(value: DynInt) -> PyResult<Self> {
+        match value.dtype() {
+            DType::I64 => Ok(Self::Int(value)),
+            DType::I32 => Ok(Self::Storage(StorageValue::Int32(value))),
+            other => Err(PyTypeError::new_err(format!(
+                "Python tensors cannot hold {} integer storage; expected int64 or int32",
+                other.name()
+            ))),
+        }
+    }
+
+    /// Return the float tensor, in its stored dtype, for a same-dtype external copy.
+    pub(super) fn external_float_source(self, operation: &str) -> PyResult<DynTensor> {
         match self {
-            Self::Float(value) => Value::Tensor(value),
-            Self::Int(value) => Value::Int(value),
-            Self::Bool(value) => Value::Bool(value),
+            Self::Float(value) | Self::Storage(StorageValue::Float16(value)) => Ok(value),
+            other => Err(PyTypeError::new_err(format!(
+                "{operation} requires a float32 or float16 Tensor, got {}",
+                other.dtype_name()
+            ))),
+        }
+    }
+
+    /// Return the integer tensor, in its stored dtype, for a same-dtype external copy.
+    pub(super) fn external_int_source(self, operation: &str) -> PyResult<DynInt> {
+        match self {
+            Self::Int(value) | Self::Storage(StorageValue::Int32(value)) => Ok(value),
+            other => Err(PyTypeError::new_err(format!(
+                "{operation} requires an int64 or int32 Tensor, got {}",
+                other.dtype_name()
+            ))),
+        }
+    }
+
+    pub(super) fn into_runtime(self, operation: &str) -> PyResult<Value> {
+        match self {
+            Self::Float(value) => Ok(Value::Tensor(value)),
+            Self::Int(value) => Ok(Value::Int(value)),
+            Self::Bool(value) => Ok(Value::Bool(value)),
+            Self::Storage(value) => Err(value.unsupported(operation)),
         }
     }
 
@@ -276,6 +365,7 @@ impl TensorValue {
     pub(super) fn float(self, operation: &str) -> PyResult<DynTensor> {
         match self {
             Self::Float(value) => Ok(value),
+            Self::Storage(value) => Err(value.unsupported(operation)),
             other => Err(PyTypeError::new_err(format!(
                 "{operation} requires a float32 Tensor, got {}; convert it with .cast(\"float32\")",
                 other.dtype_name()
@@ -308,12 +398,16 @@ impl TensorValue {
                 .extract::<bool>()
                 .map(|scalar| Self::Bool(value.full_like(scalar)))
                 .map_err(|_| PyTypeError::new_err(format!("bool {context} expects a bool scalar"))),
+            Self::Storage(value) => Err(value.unsupported(context)),
         }
     }
 
     pub(super) fn detach(self) -> Self {
         match self {
             Self::Float(value) => Self::Float(value.detach()),
+            Self::Storage(StorageValue::Float16(value)) => {
+                Self::Storage(StorageValue::Float16(value.detach()))
+            }
             other => other,
         }
     }
@@ -331,6 +425,25 @@ impl TensorValue {
             }
             (Self::Bool(value), "int64") => Ok(Self::Int(value.to_int(tynx_core::DType::I64))),
             (Self::Bool(value), "bool") => Ok(Self::Bool(value)),
+            (Self::Storage(StorageValue::Float16(value)), "float32") => {
+                Ok(Self::Float(value.cast(tynx_core::DType::F32)))
+            }
+            (Self::Storage(StorageValue::Float16(value)), "int64") => {
+                Ok(Self::Int(value.to_int(tynx_core::DType::I64)))
+            }
+            (Self::Storage(StorageValue::Float16(value)), "bool") => {
+                Ok(Self::Bool(value.to_bool()))
+            }
+            (Self::Storage(StorageValue::Int32(value)), "float32") => {
+                Ok(Self::Float(value.to_float(tynx_core::DType::F32)))
+            }
+            (Self::Storage(StorageValue::Int32(value)), "int64") => {
+                Ok(Self::Int(value.cast(tynx_core::DType::I64)))
+            }
+            (Self::Storage(StorageValue::Int32(value)), "bool") => Ok(Self::Bool(value.to_bool())),
+            (Self::Storage(value), dtype) if dtype == value.dtype_name() => {
+                Ok(Self::Storage(value))
+            }
             (_, other) => Err(PyValueError::new_err(format!(
                 "unsupported Tensor dtype {other:?}; expected 'float32', 'int64', or 'bool'"
             ))),
@@ -342,6 +455,12 @@ impl TensorValue {
             Self::Float(value) => Self::Float(value.to_device(device)),
             Self::Int(value) => Self::Int(value.to_device(device)),
             Self::Bool(value) => Self::Bool(value.to_device(device)),
+            Self::Storage(StorageValue::Float16(value)) => {
+                Self::Storage(StorageValue::Float16(value.to_device(device)))
+            }
+            Self::Storage(StorageValue::Int32(value)) => {
+                Self::Storage(StorageValue::Int32(value.to_device(device)))
+            }
         }
     }
 
@@ -353,6 +472,7 @@ impl TensorValue {
                 .map_err(to_python_error),
             Self::Int(value) => value.reshape(dims).map(Self::Int).map_err(to_python_error),
             Self::Bool(value) => value.reshape(dims).map(Self::Bool).map_err(to_python_error),
+            Self::Storage(value) => Err(value.unsupported("reshape")),
         }
     }
 
@@ -361,6 +481,8 @@ impl TensorValue {
             Self::Float(value) => value.dims(),
             Self::Int(value) => value.dims(),
             Self::Bool(value) => value.dims(),
+            Self::Storage(StorageValue::Float16(value)) => value.dims(),
+            Self::Storage(StorageValue::Int32(value)) => value.dims(),
         }
     }
 
@@ -369,6 +491,8 @@ impl TensorValue {
             Self::Float(value) => value.rank(),
             Self::Int(value) => value.rank(),
             Self::Bool(value) => value.rank(),
+            Self::Storage(StorageValue::Float16(value)) => value.rank(),
+            Self::Storage(StorageValue::Int32(value)) => value.rank(),
         }
     }
 
@@ -377,6 +501,7 @@ impl TensorValue {
             Self::Float(_) => "float32",
             Self::Int(_) => "int64",
             Self::Bool(_) => "bool",
+            Self::Storage(value) => value.dtype_name(),
         }
     }
 
@@ -385,6 +510,8 @@ impl TensorValue {
             Self::Float(value) => value.device(),
             Self::Int(value) => value.device(),
             Self::Bool(value) => value.device(),
+            Self::Storage(StorageValue::Float16(value)) => value.device(),
+            Self::Storage(StorageValue::Int32(value)) => value.device(),
         }
     }
 
@@ -403,11 +530,22 @@ impl TensorValue {
                 let values = value.into_data().iter::<bool>().collect::<Vec<_>>();
                 nested_list(py, &values, &shape)
             }
+            // Every float16 and int32 value is exact as a Python float or int.
+            Self::Storage(StorageValue::Float16(value)) => {
+                let values = value.into_data().iter::<f32>().collect::<Vec<_>>();
+                nested_list(py, &values, &shape)
+            }
+            Self::Storage(StorageValue::Int32(value)) => {
+                let values = value.into_data().iter::<i64>().collect::<Vec<_>>();
+                nested_list(py, &values, &shape)
+            }
         }
     }
 
     pub(super) fn item(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match self {
+            Self::Storage(StorageValue::Float16(value)) => Self::Float(value).item(py),
+            Self::Storage(StorageValue::Int32(value)) => Self::Int(value).item(py),
             Self::Float(value) => Ok(value
                 .into_data()
                 .iter::<f32>()
@@ -456,6 +594,15 @@ impl TensorValue {
             Self::Float(value) => convert!(value, f32),
             Self::Int(value) => convert!(value, i64),
             Self::Bool(value) => convert!(value, bool),
+            Self::Storage(StorageValue::Int32(value)) => convert!(value, i32),
+            Self::Storage(StorageValue::Float16(value)) => {
+                // float16 values are exact in float32; NumPy narrows them back without rounding.
+                let array: PyResult<Py<PyAny>> = convert!(value, f32);
+                Ok(array?
+                    .bind(py)
+                    .call_method1("astype", ("float16",))?
+                    .unbind())
+            }
         }
     }
 }

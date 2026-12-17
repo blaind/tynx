@@ -16,7 +16,9 @@ use std::path::PathBuf;
 
 use capture::{PyCaptureSession, PyCapturedGraph};
 use device::PyDevice;
-pub use embedding::{external_copy_source, wrap_external_tensor};
+pub use embedding::{
+    external_copy_source, external_int_copy_source, wrap_external_int_tensor, wrap_external_tensor,
+};
 use grad_mode::{PyNoGrad, PyNoGradFunction, is_grad_enabled_py, no_grad};
 use gradient::{clip_grad_norm_py, clip_grad_value_py};
 use imported_model::{PyImportedModel, PyTrainabilityReport};
