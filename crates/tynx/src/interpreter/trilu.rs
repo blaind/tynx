@@ -1,7 +1,7 @@
 //! Upper and lower triangular tensor execution.
 
 use burn::tensor::{Device, TensorData};
-use onnx_ir::node::trilu::TriluNode;
+use onnx_ir::node::trilu::{TriluDiagonal, TriluNode};
 
 use super::{Env, resolve};
 use crate::{DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value};
@@ -25,6 +25,9 @@ pub(super) fn trilu(node: &TriluNode, env: &Env, device: &Device) -> Result<Vec<
             dims.len()
         )));
     }
+    if dims.contains(&0) {
+        return Ok(vec![input]);
+    }
     let mask = triangular_mask(&dims, node.config.upper, diagonal, device)?;
     let output = match input {
         Value::Tensor(input) => {
@@ -46,7 +49,12 @@ pub(super) fn trilu(node: &TriluNode, env: &Env, device: &Device) -> Result<Vec<
 
 fn diagonal(node: &TriluNode, env: &Env, device: &Device) -> Result<i64> {
     if !node.inputs.get(1).is_some_and(|input| !input.is_optional()) {
-        return Ok(node.config.diagonal);
+        return match &node.config.diagonal {
+            TriluDiagonal::Static(value) => Ok(*value),
+            TriluDiagonal::Runtime(_) => Err(TynxError::Shape(
+                "Trilu runtime diagonal input is missing".to_string(),
+            )),
+        };
     }
     match resolve::at(env, &node.name, &node.inputs, 1, device)? {
         Value::Scalar(Scalar::I64(value)) => Ok(value),
@@ -83,6 +91,11 @@ fn triangular_mask(dims: &[usize], upper: bool, diagonal: i64, device: &Device) 
 
 #[cfg(test)]
 mod tests {
+    use onnx_ir::{
+        DType,
+        node::trilu::{TriluConfig, TriluNodeBuilder},
+    };
+
     use super::*;
 
     #[test]
@@ -97,5 +110,41 @@ mod tests {
             output,
             [false, false, false, true, false, false, true, true, false]
         );
+    }
+
+    #[test]
+    fn preserves_empty_tensor_shapes() {
+        let node = TriluNodeBuilder::new("trilu")
+            .input_tensor("x", 2, DType::F32)
+            .output_tensor("y", 2, DType::F32)
+            .config(TriluConfig {
+                upper: true,
+                diagonal: TriluDiagonal::Static(0),
+            })
+            .build();
+        let device = Device::default();
+
+        for dims in [[0, 3], [3, 0]] {
+            let mut env = Env::new();
+            env.insert(
+                "x".into(),
+                Value::from_tensor_data(
+                    TensorData::new(Vec::<f32>::new(), dims),
+                    dims.len(),
+                    &device,
+                )
+                .unwrap(),
+            );
+
+            let output = trilu(&node, &env, &device)
+                .unwrap()
+                .pop()
+                .unwrap()
+                .into_tensor()
+                .unwrap();
+
+            assert_eq!(output.dims(), dims);
+            assert_eq!(output.into_data().num_elements(), 0);
+        }
     }
 }

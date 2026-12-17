@@ -2,8 +2,10 @@
 
 use burn::tensor::{DType, Device, TensorData};
 
-use crate::error::{Result, TynxError};
-use crate::tensor::{DynBool, DynInt, DynTensor};
+use crate::{
+    error::{Result, TynxError},
+    tensor::{DynBool, DynInt, DynTensor},
+};
 
 /// A host-side scalar value.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -58,7 +60,7 @@ impl Value {
 
     /// Materialize tensor data as the corresponding runtime value.
     pub fn from_tensor_data(data: TensorData, rank: usize, device: &Device) -> Result<Self> {
-        let dtype = data.dtype;
+        let dtype = data.dtype();
 
         if rank == 0 {
             return Ok(Self::Scalar(scalar_from_tensor_data(&data)?));
@@ -155,7 +157,7 @@ fn is_flex_device(device: &Device) -> bool {
 fn scalar_from_tensor_data(data: &TensorData) -> Result<Scalar> {
     let empty = || TynxError::Shape("empty rank-0 tensor".to_string());
 
-    match data.dtype {
+    match data.dtype() {
         DType::Bool(_) => data
             .iter::<bool>()
             .next()

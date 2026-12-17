@@ -393,7 +393,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            output.into_data().to_vec::<f32>().unwrap(),
+            output.into_data().try_to_vec::<f32>().unwrap(),
             vec![1.5, 3.0, 2.0, 3.5, 5.0, 6.0]
         );
     }

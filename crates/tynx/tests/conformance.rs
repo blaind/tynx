@@ -1,17 +1,20 @@
 //! ONNX backend conformance against the official cases vendored by Burn-ONNX.
 
-use std::collections::BTreeMap;
-use std::env;
-use std::fs;
-use std::panic::{self, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    panic::{self, AssertUnwindSafe},
+    path::{Path, PathBuf},
+};
 
 use burn::tensor::{BoolStore, DType, Device, TensorData};
 use half::{bf16, f16};
 use protobuf::Message;
 use serde::{Deserialize, Serialize};
-use tynx::onnx_ir::{Node, TensorProto};
-use tynx::{Env, Session, Value};
+use tynx::{
+    Env, Session, Value,
+    onnx_ir::{Node, TensorProto},
+};
 
 const REGISTRY_JSON: &str = include_str!("conformance.json");
 
@@ -380,8 +383,10 @@ fn load_tensor(path: &Path) -> Result<Reference, String> {
     match tensor.data_type {
         1 => Ok(Reference::F32(
             if tensor.float_data.is_empty() {
-                raw.chunks_exact(4)
-                    .map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| f32::from_le_bytes(*bytes))
                     .collect()
             } else {
                 tensor.float_data.clone()
@@ -390,8 +395,10 @@ fn load_tensor(path: &Path) -> Result<Reference, String> {
         )),
         11 => Ok(Reference::F64(
             if tensor.double_data.is_empty() {
-                raw.chunks_exact(8)
-                    .map(|bytes| f64::from_le_bytes(bytes.try_into().expect("eight-byte chunk")))
+                raw.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|bytes| f64::from_le_bytes(*bytes))
                     .collect()
             } else {
                 tensor.double_data.clone()
@@ -400,8 +407,10 @@ fn load_tensor(path: &Path) -> Result<Reference, String> {
         )),
         6 => Ok(Reference::I32(
             if tensor.int32_data.is_empty() {
-                raw.chunks_exact(4)
-                    .map(|bytes| i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| i32::from_le_bytes(*bytes))
                     .collect()
             } else {
                 tensor.int32_data.clone()
@@ -410,8 +419,10 @@ fn load_tensor(path: &Path) -> Result<Reference, String> {
         )),
         7 => Ok(Reference::I64(
             if tensor.int64_data.is_empty() {
-                raw.chunks_exact(8)
-                    .map(|bytes| i64::from_le_bytes(bytes.try_into().expect("eight-byte chunk")))
+                raw.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|bytes| i64::from_le_bytes(*bytes))
                     .collect()
             } else {
                 tensor.int64_data.clone()
@@ -476,8 +487,10 @@ fn load_tensor(path: &Path) -> Result<Reference, String> {
         )),
         12 => Ok(Reference::U32(
             if tensor.uint64_data.is_empty() {
-                raw.chunks_exact(4)
-                    .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| u32::from_le_bytes(*bytes))
                     .collect()
             } else {
                 tensor
@@ -490,8 +503,10 @@ fn load_tensor(path: &Path) -> Result<Reference, String> {
         )),
         13 => Ok(Reference::U64(
             if tensor.uint64_data.is_empty() {
-                raw.chunks_exact(8)
-                    .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("eight-byte chunk")))
+                raw.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|bytes| u64::from_le_bytes(*bytes))
                     .collect()
             } else {
                 tensor.uint64_data.clone()
@@ -531,8 +546,10 @@ fn half_values<T>(raw: &[u8], typed: &[i32], from_bits: impl Fn(u16) -> T) -> Ve
     if raw.is_empty() {
         typed.iter().map(|&value| from_bits(value as u16)).collect()
     } else {
-        raw.chunks_exact(2)
-            .map(|bytes| from_bits(u16::from_le_bytes([bytes[0], bytes[1]])))
+        raw.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|bytes| from_bits(u16::from_le_bytes(*bytes)))
             .collect()
     }
 }
@@ -636,7 +653,7 @@ fn float_values(value: &Value, expected_dtype: DType) -> Result<Vec<f64>, String
     match value {
         Value::Tensor(tensor) => {
             let data = tensor.clone().into_data();
-            require_dtype(data.dtype, expected_dtype)?;
+            require_dtype(data.dtype(), expected_dtype)?;
             Ok(data.iter::<f64>().collect())
         }
         Value::Scalar(tynx::Scalar::F64(value)) => Ok(vec![*value]),
@@ -648,7 +665,7 @@ fn signed_values(value: &Value, expected_dtype: DType) -> Result<Vec<i64>, Strin
     match value {
         Value::Int(tensor) => {
             let data = tensor.clone().into_data();
-            require_dtype(data.dtype, expected_dtype)?;
+            require_dtype(data.dtype(), expected_dtype)?;
             Ok(data.iter::<i64>().collect())
         }
         Value::Scalar(tynx::Scalar::I64(value)) => Ok(vec![*value]),
@@ -661,7 +678,7 @@ fn unsigned_values(value: &Value, expected_dtype: DType) -> Result<Vec<u64>, Str
     match value {
         Value::Int(tensor) => {
             let data = tensor.clone().into_data();
-            require_dtype(data.dtype, expected_dtype)?;
+            require_dtype(data.dtype(), expected_dtype)?;
             Ok(data.iter::<u64>().collect())
         }
         Value::Scalar(tynx::Scalar::U64(value)) => Ok(vec![*value]),
@@ -673,7 +690,7 @@ fn bool_values(value: &Value, expected_dtype: DType) -> Result<Vec<bool>, String
     match value {
         Value::Bool(tensor) => {
             let data = tensor.clone().into_data();
-            require_dtype(data.dtype, expected_dtype)?;
+            require_dtype(data.dtype(), expected_dtype)?;
             Ok(data.iter::<bool>().collect())
         }
         Value::Scalar(tynx::Scalar::Bool(value)) => Ok(vec![*value]),

@@ -19,12 +19,22 @@ use std::{
     thread::{self, ThreadId},
 };
 
+pub(crate) use combine::{cat_py, chunk_py, meshgrid_py, roll_py, split_py, stack_py};
+use comparison::{Comparison, MaskOperation};
+pub(crate) use data::IntBounds;
+use data::TensorValue;
+use extrema::Extremum;
+pub(crate) use factory::{
+    arange_py, empty_like_py, empty_py, full_like_py, full_py, ones_like_py, ones_py, rand_like_py,
+    rand_py, randint_py, randn_like_py, randn_py, zeros_like_py, zeros_py,
+};
 use fragile::Fragile;
 use pyo3::{
     exceptions::{PyIndexError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError},
     prelude::*,
     types::{PyAny, PyBool, PyList, PyTuple},
 };
+use reduction::ReductionSpec;
 use tynx_capture::{BinaryOp, UnaryOp};
 use tynx_core::{Device, DynInt, DynTensor, Gradients, Slice, TensorData, Value};
 use tynx_train::ParameterSlot;
@@ -38,16 +48,6 @@ use crate::{
     grad_mode::is_grad_enabled,
     to_python_error,
 };
-pub(crate) use combine::{cat_py, chunk_py, split_py, stack_py};
-use comparison::{Comparison, MaskOperation};
-pub(crate) use data::IntBounds;
-use data::TensorValue;
-use extrema::Extremum;
-pub(crate) use factory::{
-    arange_py, empty_like_py, empty_py, full_like_py, full_py, ones_like_py, ones_py, rand_like_py,
-    rand_py, randint_py, randn_like_py, randn_py, zeros_like_py, zeros_py,
-};
-use reduction::ReductionSpec;
 
 /// Eager device tensor with optional floating-point autodiff state.
 ///
@@ -923,6 +923,11 @@ impl PyTensor {
         self.require_owner_thread()?;
         record_unsupported(self, reason)
     }
+
+    pub(crate) fn tracks_gradients(&self) -> PyResult<bool> {
+        self.require_owner_thread()?;
+        Ok(!self.targets.is_empty())
+    }
 }
 
 #[pymethods]
@@ -1061,37 +1066,7 @@ impl PyTensor {
         }
         let value = self.source.value();
         let spec = indexing::basic_index(key, &value.dims())?;
-        let capture_op = UnaryOp::Slice {
-            slices: spec.slices.clone(),
-            output_shape: spec.output_shape.clone(),
-        };
-        let tracking = is_grad_enabled();
-        let mut output = match value {
-            TensorValue::Float(_) => {
-                let output = self
-                    .operation_input(tracking, "Tensor.__getitem__")?
-                    .slice(&spec.slices)
-                    .reshape(spec.output_shape.clone())
-                    .map_err(to_python_error)?;
-                if tracking {
-                    Self::from_operation(output, &[self])
-                } else {
-                    Self::from_inner(output)
-                }
-            }
-            TensorValue::Int(value) => value
-                .slice(&spec.slices)
-                .reshape(spec.output_shape.clone())
-                .map(Self::from_int_inner)
-                .map_err(to_python_error)?,
-            TensorValue::Bool(value) => value
-                .slice(&spec.slices)
-                .reshape(spec.output_shape)
-                .map(|value| Self::from_value(TensorValue::Bool(value)))
-                .map_err(to_python_error)?,
-        };
-        output.trace = record_unary(self, capture_op)?;
-        Ok(output)
+        self.slice_value(spec.slices, spec.output_shape)
     }
 
     /// Split into ordinary tensor results along one dimension.
@@ -1399,11 +1374,20 @@ impl PyTensor {
         for graph in &self.backward_graphs {
             graph.consumed.set(true);
         }
-        let gradients = catch_unwind(AssertUnwindSafe(|| root.backward())).map_err(|_| {
-            PyValueError::new_err(
-                "backward() could not traverse the autodiff graph; it may already have been freed",
-            )
-        })?;
+        let gradients = if root.is_tracked() {
+            catch_unwind(AssertUnwindSafe(|| root.backward())).map_err(|_| {
+                PyValueError::new_err(
+                    "backward() could not traverse the autodiff graph; it may already have been freed",
+                )
+            })?
+        } else {
+            // Burn rejects an untracked root, e.g. an empty reduction whose tracked input it
+            // dropped. No target reaches such a root, so backward from a fresh seed yields none.
+            DynTensor::full(&[1], 0.0, &root.device(), root.dtype())
+                .map_err(to_python_error)?
+                .require_grad()
+                .backward()
+        };
         for target in &self.targets {
             target
                 .accumulate(&gradients, self.zero_missing_gradients)
@@ -1636,32 +1620,7 @@ impl PyTensor {
     #[pyo3(signature = (*shape))]
     fn expand(&self, shape: &Bound<'_, PyTuple>) -> PyResult<Self> {
         let output = shape::expand(shape, &self.source.value().dims())?;
-        match self.source.value() {
-            TensorValue::Float(_) => self
-                .unary_captured(UnaryOp::Expand(output.clone()), move |input| {
-                    input.to_rank(output.len())?.expand(&output)
-                }),
-            value => {
-                let expanded = match value.detach() {
-                    TensorValue::Int(input) => TensorValue::Int(
-                        input
-                            .to_rank(output.len())
-                            .and_then(|input| input.expand(&output))
-                            .map_err(to_python_error)?,
-                    ),
-                    TensorValue::Bool(input) => TensorValue::Bool(
-                        input
-                            .to_rank(output.len())
-                            .and_then(|input| input.expand(&output))
-                            .map_err(to_python_error)?,
-                    ),
-                    TensorValue::Float(_) => unreachable!("float expansion handled above"),
-                };
-                let mut result = Self::from_value(expanded).with_inherited_int_bounds(self);
-                result.trace = record_unary(self, UnaryOp::Expand(output))?;
-                Ok(result)
-            }
-        }
+        self.expand_value(output)
     }
 
     /// Materialize repetitions along each dimension.
@@ -2032,6 +1991,41 @@ impl PyTensor {
 }
 
 impl PyTensor {
+    fn slice_value(&self, slices: Vec<Slice>, output_shape: Vec<usize>) -> PyResult<Self> {
+        let value = self.source.value();
+        let capture_op = UnaryOp::Slice {
+            slices: slices.clone(),
+            output_shape: output_shape.clone(),
+        };
+        let tracking = is_grad_enabled();
+        let mut output = match value {
+            TensorValue::Float(_) => {
+                let output = self
+                    .operation_input(tracking, "Tensor.__getitem__")?
+                    .slice(&slices)
+                    .reshape(output_shape.clone())
+                    .map_err(to_python_error)?;
+                if tracking {
+                    Self::from_operation(output, &[self])
+                } else {
+                    Self::from_inner(output)
+                }
+            }
+            TensorValue::Int(value) => value
+                .slice(&slices)
+                .reshape(output_shape.clone())
+                .map(Self::from_int_inner)
+                .map_err(to_python_error)?,
+            TensorValue::Bool(value) => value
+                .slice(&slices)
+                .reshape(output_shape)
+                .map(|value| Self::from_value(TensorValue::Bool(value)))
+                .map_err(to_python_error)?,
+        };
+        output.trace = record_unary(self, capture_op)?;
+        Ok(output)
+    }
+
     fn advanced_getitem(&self, index_tensor: &Self) -> PyResult<Self> {
         let input = self.source.value();
         let size = input.dims()[0];
@@ -2172,6 +2166,35 @@ impl PyTensor {
                 let mut result = Self::from_value(value.reshape(output.clone())?)
                     .with_inherited_int_bounds(self);
                 result.trace = record_unary(self, UnaryOp::Reshape(output))?;
+                Ok(result)
+            }
+        }
+    }
+
+    fn expand_value(&self, output: Vec<usize>) -> PyResult<Self> {
+        match self.source.value() {
+            TensorValue::Float(_) => self
+                .unary_captured(UnaryOp::Expand(output.clone()), move |input| {
+                    input.to_rank(output.len())?.expand(&output)
+                }),
+            value => {
+                let expanded = match value.detach() {
+                    TensorValue::Int(input) => TensorValue::Int(
+                        input
+                            .to_rank(output.len())
+                            .and_then(|input| input.expand(&output))
+                            .map_err(to_python_error)?,
+                    ),
+                    TensorValue::Bool(input) => TensorValue::Bool(
+                        input
+                            .to_rank(output.len())
+                            .and_then(|input| input.expand(&output))
+                            .map_err(to_python_error)?,
+                    ),
+                    TensorValue::Float(_) => unreachable!("float expansion handled above"),
+                };
+                let mut result = Self::from_value(expanded).with_inherited_int_bounds(self);
+                result.trace = record_unary(self, UnaryOp::Expand(output))?;
                 Ok(result)
             }
         }

@@ -4,7 +4,7 @@ use std::time::Instant;
 use burn::tensor::DeviceKind;
 use burn::{
     nn::loss::{MseLoss, Reduction},
-    optim::{GradientsParams, Optimizer, Sgd, SgdConfig, adaptor::OptimizerAdaptor},
+    optim::{GradientsParams, ModuleOptimizer, SgdConfig},
     prelude::*,
     tensor::{Bytes, TensorData},
 };
@@ -60,7 +60,7 @@ mod training_mlp {
     }
 }
 
-type OptimizerType = OptimizerAdaptor<Sgd, training_mlp::Model>;
+type OptimizerType = ModuleOptimizer;
 
 struct Workload {
     model_bytes: Vec<u8>,

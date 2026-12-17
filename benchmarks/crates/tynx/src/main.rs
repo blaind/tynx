@@ -85,7 +85,7 @@ fn run_case(
                 .ok_or_else(|| format!("Tynx did not produce output '{output_name}'"))?
                 .into_tensor()?
                 .into_data();
-            Ok(output.convert::<f32>().to_vec::<f32>()?)
+            Ok(output.convert::<f32>().try_to_vec::<f32>()?)
         },
     )?;
     Ok(match threading {

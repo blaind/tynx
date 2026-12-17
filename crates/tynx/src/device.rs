@@ -94,14 +94,21 @@ mod probe {
         CONFIGURED.get_or_init(|| {
             let device = burn::backend::wgpu::WgpuDevice::default();
             #[cfg(feature = "vulkan")]
-            let setup = burn::backend::wgpu::init_setup::<burn::backend::wgpu::graphics::Vulkan>(
-                &device,
-                Default::default(),
-            );
+            let setup = burn::backend::wgpu::try_init_setup::<
+                burn::backend::wgpu::graphics::Vulkan,
+            >(&device, Default::default());
             #[cfg(all(not(feature = "vulkan"), feature = "wgpu"))]
-            let setup = burn::backend::wgpu::init_setup::<
+            let setup = burn::backend::wgpu::try_init_setup::<
                 burn::backend::wgpu::graphics::AutoGraphicsApi,
             >(&device, Default::default());
+            // Burn may already have initialized the default device lazily; keep using it.
+            let setup = match setup {
+                Ok(setup) => setup,
+                Err(error) => {
+                    log::warn!("tynx: default wgpu device was not configured by Tynx: {error}");
+                    return;
+                }
+            };
 
             let limits = setup.device.limits();
             let buffer_size_limit = limits
@@ -151,7 +158,7 @@ mod probe {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
             compatible_surface: None,
-            ..wgpu::RequestAdapterOptions::default()
+            ..Default::default()
         }))
         .is_ok()
     }
@@ -222,7 +229,8 @@ mod tests {
     #[cfg(feature = "vulkan")]
     #[test]
     fn vulkan_backend_is_fusion_wrapped() {
-        assert_fusion_backend::<burn::backend::wgpu::Vulkan>();
+        // Burn 0.22 selects the graphics API through the device; `Vulkan` only aliases `Wgpu`.
+        assert_fusion_backend::<burn::backend::wgpu::Wgpu>();
     }
 
     #[test]
@@ -232,7 +240,7 @@ mod tests {
             burn::tensor::TensorData::new(vec![2.0_f32], [1]),
             (&device, burn::tensor::DType::F32),
         );
-        assert_eq!(tensor.into_data().to_vec::<f32>().unwrap(), vec![2.0]);
+        assert_eq!(tensor.into_data().try_to_vec::<f32>().unwrap(), vec![2.0]);
     }
 
     #[test]
@@ -315,7 +323,7 @@ mod tests {
             burn::tensor::TensorData::new(vec![2.0_f32], [1]),
             (&burn_device, burn::tensor::DType::F32),
         );
-        assert_eq!(tensor.into_data().to_vec::<f32>().unwrap(), vec![2.0]);
+        assert_eq!(tensor.into_data().try_to_vec::<f32>().unwrap(), vec![2.0]);
         assert_eq!(take_device_error(), None);
     }
 }

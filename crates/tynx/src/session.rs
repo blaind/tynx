@@ -8,8 +8,10 @@ use std::{
 };
 
 use burn::tensor::Device;
-use onnx_ir::ir::{Argument, Node, OnnxGraph};
-use onnx_ir::{ModelProto, OnnxGraphBuilder};
+use onnx_ir::{
+    ModelProto, OnnxGraphBuilder,
+    ir::{Argument, Node, OnnxGraph},
+};
 use protobuf::Message;
 
 use crate::{
@@ -265,7 +267,7 @@ impl Session {
 }
 
 fn validate_model(data: &[u8]) -> Result<()> {
-    // onnx-ir 0.21's compliance suite covers default-domain ONNX opsets 1 through 24.
+    // onnx-ir 0.22 supports default-domain ONNX opsets 1 through 24.
     const MAX_DEFAULT_OPSET: i64 = 24;
 
     let model =
@@ -611,9 +613,8 @@ mod tests {
     };
     use protobuf::{Message, MessageField};
 
-    use crate::{Scalar, TynxError, Value};
-
     use super::*;
+    use crate::{Scalar, TynxError, Value};
 
     fn session_from_graph(graph: OnnxGraph) -> Session {
         Session {

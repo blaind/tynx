@@ -15,7 +15,7 @@ use burn::tensor::{
         adaptive_avg_pool2d as burn_adaptive_avg_pool2d, avg_pool2d as burn_avg_pool2d,
         conv2d as burn_conv2d, max_pool2d as burn_max_pool2d,
     },
-    ops::PaddedConvOptions,
+    ops::{AvgPoolOptions, ConvOptions, MaxPoolOptions},
 };
 
 use crate::error::{Result, TynxError};
@@ -464,7 +464,7 @@ macro_rules! impl_metadata {
 
             /// Create a rank-erased tensor from host data.
             pub fn from_data(data: TensorData, rank: usize, device: &Device) -> Result<Self> {
-                let dtype = data.dtype;
+                let dtype = data.dtype();
                 Ok(match rank {
                     1 => Self::R1(Tensor::from_data(data, (device, dtype))),
                     2 => Self::R2(Tensor::from_data(data, (device, dtype))),
@@ -511,6 +511,18 @@ impl DynTensor {
             Self::R4(tensor) => tensor.is_require_grad(),
             Self::R5(tensor) => tensor.is_require_grad(),
             Self::R6(tensor) => tensor.is_require_grad(),
+        }
+    }
+
+    /// Return whether Burn records this tensor in an autodiff graph.
+    pub fn is_tracked(&self) -> bool {
+        match self {
+            Self::R1(tensor) => tensor.is_tracked(),
+            Self::R2(tensor) => tensor.is_tracked(),
+            Self::R3(tensor) => tensor.is_tracked(),
+            Self::R4(tensor) => tensor.is_tracked(),
+            Self::R5(tensor) => tensor.is_tracked(),
+            Self::R6(tensor) => tensor.is_tracked(),
         }
     }
 
@@ -1166,10 +1178,12 @@ impl DynTensor {
                 input,
                 weight,
                 bias,
-                PaddedConvOptions::asymmetric(
+                ConvOptions::new_with_padding(
                     stride,
-                    [padding[0][0], padding[1][0]],
-                    [padding[0][1], padding[1][1]],
+                    [
+                        (padding[0][0], padding[0][1]),
+                        (padding[1][0], padding[1][1]),
+                    ],
                     dilation,
                     groups,
                 ),
@@ -1198,11 +1212,13 @@ impl DynTensor {
         match self {
             Self::R4(input) => Ok(Self::R4(burn_max_pool2d(
                 input,
-                kernel_size,
-                stride,
-                padding,
-                dilation,
-                ceil_mode,
+                MaxPoolOptions {
+                    kernel_size,
+                    stride,
+                    padding: padding.map(|padding| (padding, padding)),
+                    dilation,
+                    ceil_mode,
+                },
             ))),
             _ => unreachable!("pooling rank was validated before dispatch"),
         }
@@ -1228,11 +1244,13 @@ impl DynTensor {
         match self {
             Self::R4(input) => Ok(Self::R4(burn_avg_pool2d(
                 input,
-                kernel_size,
-                stride,
-                padding,
-                count_include_pad,
-                ceil_mode,
+                AvgPoolOptions {
+                    kernel_size,
+                    stride,
+                    padding: padding.map(|padding| (padding, padding)),
+                    count_include_pad,
+                    ceil_mode,
+                },
             ))),
             _ => unreachable!("pooling rank was validated before dispatch"),
         }

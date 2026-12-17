@@ -3,6 +3,7 @@
     "args": [
       "--enable-unsafe-webgpu",
       "--use-webgpu-adapter=swiftshader",
+      "--enable-unsafe-swiftshader",
       "--use-gpu-in-tests"
     ]
   }

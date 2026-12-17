@@ -257,7 +257,7 @@ mod tests {
             erf::ErfNodeBuilder,
             exp::ExpNodeBuilder,
             floor::FloorNodeBuilder,
-            gelu::GeluNodeBuilder,
+            gelu::{GeluConfig, GeluNodeBuilder},
             hard_sigmoid::{HardSigmoidConfig, HardSigmoidNodeBuilder},
             hard_swish::HardSwishNodeBuilder,
             leaky_relu::{LeakyReluConfig, LeakyReluNodeBuilder},
@@ -1315,6 +1315,7 @@ mod tests {
         let node = GeluNodeBuilder::new("gelu")
             .input_tensor("x", 1, DType::F32)
             .output_tensor("y", 1, DType::F32)
+            .config(GeluConfig::default())
             .build();
         let device = Device::default();
         let input =

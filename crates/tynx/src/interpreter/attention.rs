@@ -21,9 +21,11 @@ pub(super) fn attention(node: &AttentionNode, env: &Env, device: &Device) -> Res
         )));
     }
 
+    let mut past_length = 0;
     if has_input(node, 4) {
         let past_key = resolve::at(env, &node.name, &node.inputs, 4, device)?.into_tensor()?;
         let past_value = resolve::at(env, &node.name, &node.inputs, 5, device)?.into_tensor()?;
+        past_length = past_key.dims()[2];
         key = DynTensor::concat(vec![past_key, key], 2)?;
         value = DynTensor::concat(vec![past_value, value], 2)?;
     }
@@ -60,14 +62,30 @@ pub(super) fn attention(node: &AttentionNode, env: &Env, device: &Device) -> Res
         device,
     )?
     .into_tensor()?;
-    let qk_matmul = scores.clone();
+
+    let qk_mode = (node.outputs.len() >= 4).then_some(node.config.qk_matmul_output_mode);
+    let mut qk_output = None;
+    if qk_mode == Some(QkOutputMode::Matmul) {
+        qk_output = Some(scores.clone());
+    }
+
+    // Soft-capping precedes the mask so that masked positions stay at negative infinity.
+    if node.config.softcap > 0.0 {
+        scores = scores
+            .div_scalar(node.config.softcap)
+            .tanh()
+            .mul_scalar(node.config.softcap);
+    }
+    if qk_mode == Some(QkOutputMode::MatmulAfterSoftcap) {
+        qk_output = Some(scores.clone());
+    }
 
     if has_input(node, 3) {
         let mask = resolve::at(env, &node.name, &node.inputs, 3, device)?;
         scores = apply_attention_mask(scores, mask, kv_length, device)?;
     }
     if node.config.is_causal {
-        let bias = causal_bias(q_length, kv_length, scores.dtype(), device)?;
+        let bias = causal_bias(q_length, kv_length, past_length, scores.dtype(), device)?;
         scores = scores.add_broadcast(bias)?;
     }
     if has_input(node, 6) {
@@ -75,17 +93,14 @@ pub(super) fn attention(node: &AttentionNode, env: &Env, device: &Device) -> Res
         let bias = nonpadding_bias(lengths, query_dims[0], kv_length, scores.dtype(), device)?;
         scores = scores.add_broadcast(bias)?;
     }
-    let qk_with_mask = scores.clone();
-
-    if node.config.softcap > 0.0 {
-        scores = scores
-            .div_scalar(node.config.softcap)
-            .tanh()
-            .mul_scalar(node.config.softcap);
+    if qk_mode == Some(QkOutputMode::MatmulPlusAttentionMask) {
+        qk_output = Some(scores.clone());
     }
-    let qk_after_softcap = scores.clone();
+
     let probabilities = scores.softmax(3);
-    let qk_after_softmax = probabilities.clone();
+    if qk_mode == Some(QkOutputMode::MatmulAfterSoftmax) {
+        qk_output = Some(probabilities.clone());
+    }
     let output = matrix::matmul_values(Value::Tensor(probabilities), Value::Tensor(value), device)?
         .into_tensor()?;
     let output = if rank3 {
@@ -99,13 +114,7 @@ pub(super) fn attention(node: &AttentionNode, env: &Env, device: &Device) -> Res
         outputs.push(Value::Tensor(present_key));
         outputs.push(Value::Tensor(present_value));
     }
-    if node.outputs.len() >= 4 {
-        let qk = match node.config.qk_matmul_output_mode {
-            QkOutputMode::Matmul => qk_matmul,
-            QkOutputMode::MatmulPlusAttentionMask => qk_with_mask,
-            QkOutputMode::MatmulAfterSoftcap => qk_after_softcap,
-            QkOutputMode::MatmulAfterSoftmax => qk_after_softmax,
-        };
+    if let Some(qk) = qk_output {
         outputs.push(Value::Tensor(qk));
     }
 
@@ -171,8 +180,13 @@ fn repeat_heads(input: DynTensor, q_heads: usize, kv_heads: usize) -> Result<Dyn
             "Attention query heads {q_heads} are not divisible by KV heads {kv_heads}"
         )));
     }
+    // Each KV head serves `groups` consecutive query heads: [h0, h0, h1, h1, ...].
     let groups = q_heads / kv_heads;
-    Ok(input.repeat(&[1, groups, 1, 1]))
+    let dims = input.dims();
+    input
+        .reshape(vec![dims[0], dims[1], 1, dims[2] * dims[3]])?
+        .repeat(&[1, 1, groups, 1])
+        .reshape(vec![dims[0], q_heads, dims[2], dims[3]])
 }
 
 fn collapse_heads(input: DynTensor) -> Result<DynTensor> {
@@ -294,16 +308,18 @@ fn normalize_mask_rank<T: AttentionMask>(mask: T) -> Result<T> {
     }
 }
 
+/// Query row `i` sees every past position and the new positions up to `i`.
 fn causal_bias(
     q_length: usize,
     kv_length: usize,
+    past_length: usize,
     dtype: burn::tensor::DType,
     device: &Device,
 ) -> Result<DynTensor> {
     let mut values = Vec::with_capacity(q_length * kv_length);
     for row in 0..q_length {
         for column in 0..kv_length {
-            values.push(if column <= row {
+            values.push(if column <= row + past_length {
                 0.0_f32
             } else {
                 f32::NEG_INFINITY
@@ -366,39 +382,120 @@ fn has_input(node: &AttentionNode, index: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use onnx_ir::{
+        DType,
+        node::attention::{AttentionConfig, AttentionNodeBuilder},
+    };
+
     use super::*;
 
+    fn tensor(values: Vec<f32>, dims: &[usize], device: &Device) -> DynTensor {
+        DynTensor::from_data(TensorData::new(values, dims.to_vec()), dims.len(), device).unwrap()
+    }
+
+    fn values(tensor: DynTensor) -> Vec<f32> {
+        tensor.into_data().iter::<f32>().collect()
+    }
+
     #[test]
-    fn grouped_query_heads_repeat_in_onnx_order() {
+    fn grouped_query_heads_interleave_kv_heads() {
         let device = Device::default();
-        let input = DynTensor::from_data(
-            TensorData::new(vec![10.0_f32, 20.0], [1, 2, 1, 1]),
-            4,
-            &device,
-        )
-        .unwrap();
+        let input = tensor(vec![10.0, 11.0, 20.0, 21.0], &[1, 2, 2, 1], &device);
 
-        let output = repeat_heads(input, 4, 2)
-            .unwrap()
-            .into_data()
-            .iter::<f32>()
-            .collect::<Vec<_>>();
+        let output = repeat_heads(input, 4, 2).unwrap();
 
-        assert_eq!(output, [10.0, 20.0, 10.0, 20.0]);
+        assert_eq!(output.dims(), [1, 4, 2, 1]);
+        assert_eq!(
+            values(output),
+            [10.0, 11.0, 10.0, 11.0, 20.0, 21.0, 20.0, 21.0]
+        );
     }
 
     #[test]
     fn causal_attention_uses_upper_left_alignment() {
         let device = Device::default();
-        let output = causal_bias(2, 3, burn::tensor::DType::F32, &device)
-            .unwrap()
-            .into_data()
-            .iter::<f32>()
-            .collect::<Vec<_>>();
+        let output = values(causal_bias(2, 3, 0, DType::F32, &device).unwrap());
 
         assert_eq!(output[0], 0.0);
         assert!(output[1].is_infinite() && output[1].is_sign_negative());
         assert!(output[2].is_infinite() && output[2].is_sign_negative());
         assert_eq!(&output[3..], &[0.0, 0.0, f32::NEG_INFINITY]);
+    }
+
+    #[test]
+    fn causal_attention_offsets_rows_by_the_past_length() {
+        let device = Device::default();
+        let output = values(causal_bias(2, 4, 2, DType::F32, &device).unwrap());
+
+        assert_eq!(&output[..3], &[0.0, 0.0, 0.0]);
+        assert!(output[3].is_infinite() && output[3].is_sign_negative());
+        assert_eq!(&output[4..], &[0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn softcap_precedes_the_mask_and_qk_output_modes_follow_it() {
+        let device = Device::default();
+        let mut env = Env::new();
+        env.insert(
+            "q".into(),
+            Value::Tensor(tensor(vec![2.0], &[1, 1, 1, 1], &device)),
+        );
+        env.insert(
+            "k".into(),
+            Value::Tensor(tensor(vec![1.0, 3.0], &[1, 1, 2, 1], &device)),
+        );
+        env.insert(
+            "v".into(),
+            Value::Tensor(tensor(vec![5.0, 7.0], &[1, 1, 2, 1], &device)),
+        );
+        env.insert(
+            "mask".into(),
+            Value::Tensor(tensor(vec![0.0, f32::NEG_INFINITY], &[1, 2], &device)),
+        );
+        let capped = [2.0_f32.tanh(), 6.0_f32.tanh()];
+        let cases = [
+            (QkOutputMode::Matmul, [2.0, 6.0]),
+            (QkOutputMode::MatmulAfterSoftcap, capped),
+            (
+                QkOutputMode::MatmulPlusAttentionMask,
+                [capped[0], f32::NEG_INFINITY],
+            ),
+            (QkOutputMode::MatmulAfterSoftmax, [1.0, 0.0]),
+        ];
+
+        for (mode, expected) in cases {
+            let node = AttentionNodeBuilder::new("attention")
+                .input_tensor("q", 4, DType::F32)
+                .input_tensor("k", 4, DType::F32)
+                .input_tensor("v", 4, DType::F32)
+                .input_tensor("mask", 2, DType::F32)
+                .output_tensor("y", 4, DType::F32)
+                .output_tensor("present_key", 4, DType::F32)
+                .output_tensor("present_value", 4, DType::F32)
+                .output_tensor("qk", 4, DType::F32)
+                .config(AttentionConfig::new(
+                    false,
+                    None,
+                    None,
+                    mode,
+                    Some(1.0),
+                    1.0,
+                    None,
+                ))
+                .build();
+
+            let mut outputs = attention(&node, &env, &device).unwrap().into_iter();
+            let output = values(outputs.next().unwrap().into_tensor().unwrap());
+            let qk = values(outputs.nth(2).unwrap().into_tensor().unwrap());
+
+            assert_eq!(output, [5.0], "mode {mode:?}");
+            assert_eq!(qk.len(), expected.len(), "mode {mode:?}");
+            for (actual, expected) in qk.into_iter().zip(expected) {
+                assert!(
+                    actual == expected || (actual - expected).abs() <= 1.0e-6,
+                    "mode {mode:?}: {actual} != {expected}"
+                );
+            }
+        }
     }
 }

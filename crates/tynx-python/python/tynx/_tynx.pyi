@@ -65,6 +65,13 @@ def _avg_pool2d(
     count_include_pad: bool,
 ) -> Tensor: ...
 def _adaptive_avg_pool2d(input: Tensor, output_size: tuple[int, int]) -> Tensor: ...
+def _grid_sample(
+    input: Tensor,
+    grid: Tensor,
+    mode: Literal["bilinear", "nearest", "bicubic"],
+    padding_mode: Literal["zeros", "border", "reflection"],
+    align_corners: bool,
+) -> Tensor: ...
 def _embedding(input: Tensor, weight: Tensor, padding_idx: int | None) -> Tensor: ...
 def get_default_device() -> Device: ...
 def synchronize(device: Device | None = None) -> None: ...
@@ -194,6 +201,15 @@ def arange(
     dtype: Literal["float32", "int64"] | None = None,
     device: Device | None = None,
     requires_grad: bool = False,
+) -> Tensor: ...
+def meshgrid(
+    *tensors: Tensor | tuple[Tensor, ...] | list[Tensor],
+    indexing: Literal["ij", "xy"] | None = None,
+) -> tuple[Tensor, ...]: ...
+def roll(
+    input: Tensor,
+    shifts: int | tuple[int, ...] | list[int],
+    dims: int | tuple[int, ...] | list[int] | None = None,
 ) -> Tensor: ...
 def empty_like(
     input: Tensor,
@@ -435,6 +451,7 @@ class ImportedModel:
         simplify: bool = True,
         initializer_names: dict[str, str] | None = None,
         outputs: list[str] | None = None,
+        device: Device | None = None,
     ) -> None: ...
     @property
     def inputs(self) -> list[str]: ...

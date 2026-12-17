@@ -9,31 +9,38 @@ readme.workspace = true
 keywords = ["machine-learning", "neural-network", "onnx", "inference", "webgpu"]
 
 [dependencies]
-burn = { git = "https://github.com/tracel-ai/burn", rev = "78f10aec1ca6c6ffb1edd17a0fa131ae59ad5403", default-features = false, features = ["extension", "std"] }
+burn = { version = "0.22.1", default-features = false, features = ["extension", "linalg", "signal", "std"] }
+burn-fusion = { version = "0.22.1", optional = true, default-features = false, features = ["std"] }
+burn-ir = { version = "0.22.1", optional = true, default-features = false }
+cubecl = { version = "0.11.4", optional = true, default-features = false }
 log = "0.4"
-onnx-ir = { git = "https://github.com/tracel-ai/burn-onnx", rev = "af2dfb43af43bf363dc2d7d858d933d86e2a65a8" }
+# onnx-ir 0.22.0 is burn-onnx 96660512a3fa72cf21c4a77226659b37e95d9f64; tests/conformance.json
+# pins its corpus to the same revision.
+onnx-ir = "0.22.0"
 pollster = { version = "0.4", optional = true }
 protobuf = "3"
 thiserror = "2"
-# rev must match cubecl's pinned wgpu: a mismatch splits the crate into two instances and the
-# probe's copy loses all backend features (fails the no-GPU wheel smoke test in CI).
-wgpu = { git = "https://github.com/gfx-rs/wgpu.git", rev = "bde709122f8320571ab1733ab055dcb54415a483", optional = true, default-features = false }
+# Keep this exact release aligned with Bevy 0.20. The external-wgpu xtask verifies that CubeCL
+# resolves the same version, so engine and learner share one Rust type identity.
+wgpu = { version = "=30.0.1", optional = true, default-features = false }
 
 [features]
 default = ["flex"]
+external-wgpu = ["dep:burn-fusion", "dep:burn-ir", "dep:cubecl"]
 flex = ["burn/flex"]
 training = ["burn/autodiff"]
-vulkan = ["burn/vulkan", "burn/autotune", "burn/fusion", "flex", "dep:wgpu", "dep:pollster"]
-wgpu = ["burn/wgpu", "burn/autotune", "burn/fusion", "flex", "dep:wgpu", "dep:pollster"]
+vulkan = ["burn/vulkan", "burn/autotune", "burn/fusion", "flex", "cubecl?/wgpu-spirv", "dep:wgpu", "dep:pollster"]
+wgpu = ["burn/wgpu", "burn/autotune", "burn/fusion", "flex", "cubecl?/wgpu", "dep:wgpu", "dep:pollster"]
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
-burn-fusion = { git = "https://github.com/tracel-ai/burn", rev = "78f10aec1ca6c6ffb1edd17a0fa131ae59ad5403", default-features = false }
+burn-fusion = { version = "0.22.1", default-features = false }
 half = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+wgpu = { version = "=30.0.1", default-features = false, features = ["noop"] }
 
 [lints]
 workspace = true

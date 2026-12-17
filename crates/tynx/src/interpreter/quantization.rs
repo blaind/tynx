@@ -44,7 +44,6 @@ pub(super) fn quantize_linear(
         zero,
         node.config.axis,
         dtype,
-        true,
     )?)])
 }
 
@@ -75,7 +74,6 @@ pub(super) fn qlinear_matmul(
         Some(resolve::at(env, &node.name, &node.inputs, 7, device)?),
         None,
         node.outputs[0].ty.elem_type(),
-        false,
     )?;
 
     Ok(vec![Value::Int(output)])
@@ -117,7 +115,6 @@ fn quantize(
     zero: Option<Value>,
     axis: Option<i64>,
     dtype: DType,
-    saturate: bool,
 ) -> Result<DynInt> {
     let rank = input.rank();
     let calculation_dtype = input.dtype();
@@ -142,12 +139,8 @@ fn quantize(
         };
     }
 
-    if saturate {
-        let (min, max) = quantized_range(dtype)?;
-        Ok(output.clip(Some(min), Some(max)).to_int(dtype))
-    } else {
-        Ok(output.to_int(dtype))
-    }
+    let (min, max) = quantized_range(dtype)?;
+    Ok(output.clip(Some(min), Some(max)).to_int(dtype))
 }
 
 fn reshape_parameter(
@@ -209,6 +202,7 @@ fn quantization_type_error(name: &str, value: &Value) -> TynxError {
 #[cfg(test)]
 mod tests {
     use burn::tensor::TensorData;
+    use onnx_ir::node::qlinear_matmul::QLinearMatMulNodeBuilder;
 
     use super::*;
     use crate::Scalar;
@@ -229,7 +223,6 @@ mod tests {
             None,
             None,
             DType::U8,
-            true,
         )
         .unwrap();
 
@@ -250,10 +243,55 @@ mod tests {
             Some(Value::Scalar(Scalar::U64(153))),
             None,
             DType::U8,
-            true,
         )
         .unwrap();
 
         assert_eq!(output.into_data().iter::<u64>().collect::<Vec<_>>(), [179]);
+    }
+
+    #[test]
+    fn qlinear_matmul_saturates_the_requantized_product() {
+        // Only the flex backend materializes int8 tensors.
+        let device = Device::flex();
+        let node = QLinearMatMulNodeBuilder::new("qlinear_matmul")
+            .input_tensor("a", 2, DType::I8)
+            .input_scalar("a_scale", DType::F32)
+            .input_scalar("a_zero_point", DType::I8)
+            .input_tensor("b", 2, DType::I8)
+            .input_scalar("b_scale", DType::F32)
+            .input_scalar("b_zero_point", DType::I8)
+            .input_scalar("y_scale", DType::F32)
+            .input_scalar("y_zero_point", DType::I8)
+            .output_tensor("y", 2, DType::I8)
+            .build();
+        let mut env = Env::new();
+        env.insert(
+            "a".into(),
+            Value::from_tensor_data(TensorData::new(vec![100_i8, -100], [2, 1]), 2, &device)
+                .unwrap(),
+        );
+        env.insert(
+            "b".into(),
+            Value::from_tensor_data(TensorData::new(vec![100_i8, 1], [1, 2]), 2, &device).unwrap(),
+        );
+        for name in ["a_scale", "b_scale", "y_scale"] {
+            env.insert(name.into(), Value::Scalar(Scalar::F64(1.0)));
+        }
+        for name in ["a_zero_point", "b_zero_point", "y_zero_point"] {
+            env.insert(name.into(), Value::Scalar(Scalar::I64(0)));
+        }
+
+        let output = qlinear_matmul(&node, &env, &device)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .into_int()
+            .unwrap();
+
+        assert_eq!(output.dtype(), DType::I8);
+        assert_eq!(
+            output.into_data().iter::<i64>().collect::<Vec<_>>(),
+            [127, 100, -128, -100]
+        );
     }
 }

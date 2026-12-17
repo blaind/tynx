@@ -3,8 +3,10 @@
 use std::collections::{HashMap, HashSet};
 
 use burn::tensor::{DType, Device, TensorData};
-use tynx_core::onnx_ir::ir::{Argument, OnnxGraph};
-use tynx_core::{DynTensor, Result, TynxError};
+use tynx_core::{
+    DynTensor, Result, TynxError,
+    onnx_ir::ir::{Argument, OnnxGraph},
+};
 
 use crate::{
     InitializerId, InitializerRole, ParamId, ParameterSlot, ParameterStore, TrainabilityOverrides,
@@ -223,16 +225,16 @@ fn materialize_report(
             ))
         })?;
         validate_tensor_metadata(initializer, &value)?;
-        let rank = value.shape.len();
+        let rank = value.rank();
         if !(1..=6).contains(&rank) {
             return Err(TynxError::Shape(format!(
                 "initializer '{state_name}' has rank {rank}; imported state currently supports ranks 1 through 6"
             )));
         }
-        if value.dtype != DType::F32 {
+        if value.dtype() != DType::F32 {
             return Err(TynxError::TypeMismatch(format!(
                 "initializer '{state_name}' has dtype {:?}; v1 materialized training parameters and buffers must use f32",
-                value.dtype
+                value.dtype()
             )));
         }
 
@@ -264,15 +266,15 @@ fn validate_tensor_metadata(
     initializer: &crate::InitializerReport,
     value: &TensorData,
 ) -> Result<()> {
-    if initializer.dtype() != Some(value.dtype) {
+    if initializer.dtype() != Some(value.dtype()) {
         return Err(TynxError::TypeMismatch(format!(
             "initializer '{}' report dtype {:?} differs from embedded dtype {:?}",
             initializer.name(),
             initializer.dtype(),
-            value.dtype
+            value.dtype()
         )));
     }
-    let embedded_shape = value.shape.iter().copied().collect::<Vec<_>>();
+    let embedded_shape = value.shape().iter().copied().collect::<Vec<_>>();
     if let Some(shape) = initializer.shape()
         && shape != embedded_shape
     {

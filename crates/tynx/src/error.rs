@@ -115,7 +115,9 @@ mod tests {
         assert_eq!(
             error,
             TynxError::Parse(
-                "ONNX model must specify opset version for default domain".to_string()
+                "ONNX model uses default-domain operators but its opset_import declares no \
+                 version for the default domain (\"\" or \"ai.onnx\")"
+                    .to_string()
             )
         );
     }

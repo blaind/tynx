@@ -10,7 +10,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/blaind/tynx"
@@ -29,3 +29,28 @@ unsafe_code = "forbid"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+
+# External WGPU buffer registration is not in a CubeCL release yet. Until it is, every CubeCL
+# crate resolves to CubeCL v0.11.4 with that change (patches/cubecl-external-wgpu/).
+[patch.crates-io]
+cubecl = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-common = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-core = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-cpp = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-cpu = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-cuda = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-environment = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-hip = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-ir = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-llvm = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-macros = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-macros-internal = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-metal = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-monitoring = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-opt = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-runtime = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-server = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-spirv = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-std = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-wgpu = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }
+cubecl-zspace = { git = "https://github.com/blaind/cubecl", rev = "4e4edd77204747574f5ef0b1619e5ef5ac56781e" }

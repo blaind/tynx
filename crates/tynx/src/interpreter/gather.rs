@@ -246,7 +246,7 @@ mod tests {
 
         let output = data.gather(1, indices).unwrap().into_data();
 
-        assert_eq!(output.dtype, DType::F32);
+        assert_eq!(output.dtype(), DType::F32);
         assert_eq!(
             output.iter::<f32>().collect::<Vec<_>>(),
             [2.0, 1.0, 3.0, 4.0]
