@@ -1242,6 +1242,22 @@ impl PyTensor {
         self.to(None, Some(dtype))
     }
 
+    /// Cast to float32, like `cast("float32")`; a float32 tensor keeps its gradient path.
+    fn float(&self) -> PyResult<Self> {
+        self.cast("float32")
+    }
+
+    /// Cast to int64, like `cast("int64")`.
+    fn long(&self) -> PyResult<Self> {
+        self.cast("int64")
+    }
+
+    /// Cast to bool, like `cast("bool")`.
+    #[pyo3(name = "bool")]
+    fn to_bool(&self) -> PyResult<Self> {
+        self.cast("bool")
+    }
+
     /// Move or cast a tensor without a host staging path.
     #[pyo3(signature = (device=None, *, dtype=None))]
     fn to(&self, device: Option<&Bound<'_, PyAny>>, dtype: Option<&str>) -> PyResult<Self> {

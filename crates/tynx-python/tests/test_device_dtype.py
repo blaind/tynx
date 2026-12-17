@@ -59,6 +59,58 @@ def test_cast_converts_supported_dtype_pairs() -> None:
     assert booleans.cast("int64").tolist() == [1, 0, 1]
 
 
+def test_torch_style_cast_aliases_convert_every_dtype_like_cast() -> None:
+    floats = tynx.Tensor([-1.5, 0.0, 2.75])
+    integers = tynx.Tensor([3, 0, -2], dtype="int64")
+    booleans = tynx.Tensor([True, False])
+
+    assert [floats.float().dtype, floats.long().dtype, floats.bool().dtype] == [
+        "float32",
+        "int64",
+        "bool",
+    ]
+    assert floats.float().tolist() == [-1.5, 0.0, 2.75]
+    assert floats.long().tolist() == [-1, 0, 2]
+    assert floats.bool().tolist() == [True, False, True]
+    assert integers.float().dtype == "float32"
+    assert integers.float().tolist() == [3.0, 0.0, -2.0]
+    assert integers.long().tolist() == [3, 0, -2]
+    assert integers.bool().tolist() == [True, False, True]
+    assert booleans.float().tolist() == [1.0, 0.0]
+    assert booleans.long().dtype == "int64"
+    assert booleans.long().tolist() == [1, 0]
+    assert booleans.bool().tolist() == [True, False]
+
+
+def test_same_dtype_alias_returns_a_new_tensor_not_the_parameter() -> None:
+    parameter = tynx.Parameter([1.0, 2.0], name="weight")
+
+    converted = parameter.float()
+    parameter.copy_(tynx.Tensor([5.0, 6.0]))
+
+    assert converted is not parameter
+    assert not isinstance(converted, tynx.Parameter)
+    assert converted.dtype == "float32"
+    assert converted.tolist() == [1.0, 2.0]
+    assert parameter.tolist() == [5.0, 6.0]
+
+
+def test_float_alias_keeps_the_gradient_path_while_discrete_aliases_detach() -> None:
+    value = tynx.Tensor([1.0, 2.0, 3.0], requires_grad=True)
+
+    converted = value.float()
+    (converted * 2.0).sum().backward()
+
+    assert converted.requires_grad
+    assert value.grad is not None
+    assert value.grad.tolist() == [2.0, 2.0, 2.0]
+    assert not value.long().requires_grad
+    assert not value.bool().requires_grad
+    assert not tynx.Tensor([1, 2], dtype="int64").float().requires_grad
+    with tynx.no_grad():
+        assert not value.float().requires_grad
+
+
 def test_float_operations_explain_how_to_convert_discrete_tensors() -> None:
     floats = tynx.Tensor([1.0, 2.0])
     integers = tynx.Tensor([1, 2], dtype="int64")

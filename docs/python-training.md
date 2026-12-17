@@ -8,7 +8,7 @@ device work internally; that does not change Python-visible eager semantics.
 
 | Area | Current support |
 | --- | --- |
-| Tensor storage | `float32`, `int64`, and `bool`; ranks 1 to 6; Python scalars and rectangular sequences; NumPy interchange |
+| Tensor storage | `float32`, `int64`, and `bool`, converted with `cast()`, `to()`, or the PyTorch-style `float()`, `long()`, and `bool()`; ranks 1 to 6; Python scalars and rectangular sequences; NumPy interchange |
 | Differentiation | Reverse-mode autograd for `float32`, leaf and parameter gradients, `backward()` from a one-element loss or with an explicit gradient, accumulation until `zero_grad`, `detach`, and `no_grad` |
 | Core math | Broadcast arithmetic, matmul, reductions, extrema, activations, softmax/log-softmax, clamp, reshape/flatten/transpose/permute/squeeze/unsqueeze, masks/where, and differentiable gather |
 | Layers | `Linear`, `Conv2d`, `Embedding`, pooling, `LayerNorm`, `BatchNorm1d`, `BatchNorm2d`, `Dropout`, `ReLU`, and `Sequential` |
@@ -37,6 +37,10 @@ fine-tuning, and a captured imported PPO update.
   to the rank-one scalar floor above.
 - Training is currently `float32` only. Integer and boolean tensors participate in indexing,
   selection, targets, and masks but do not carry gradients.
+- `float()`, `long()`, and `bool()` always return a new tensor, even when the dtype already
+  matches. There is no `half()` or `int()`: tensors cannot be cast to `float16` or `int32`.
+  Adopted external storage can report either dtype, and `cast()` converts it to a computing
+  dtype.
 - Tensor ranks above six, full PyTorch advanced-indexing semantics, sparse tensors, distributed
   training, and mixed precision are not implemented. Basic slicing and one-dimensional first-axis
   advanced indexing are supported.

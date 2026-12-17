@@ -517,6 +517,35 @@ fn wraps_f16_and_i32_adoptions_without_relabelling_them() {
             "float16"
         );
 
+        // The PyTorch-style aliases are the same explicit casts.
+        let floats = normals.call_method0("float")?;
+        assert_eq!(floats.getattr("dtype")?.extract::<String>()?, "float32");
+        assert_eq!(
+            floats.call_method0("tolist")?.extract::<Vec<f64>>()?,
+            [0.5, -1.0, 0.25]
+        );
+        let longs = labels.call_method0("long")?;
+        assert_eq!(longs.getattr("dtype")?.extract::<String>()?, "int64");
+        assert_eq!(
+            longs.call_method0("tolist")?.extract::<Vec<i64>>()?,
+            [-7, 16_777_217]
+        );
+        assert_eq!(
+            normals
+                .call_method0("bool")?
+                .call_method0("tolist")?
+                .extract::<Vec<bool>>()?,
+            [true, true, true]
+        );
+        // int32 to float32 rounds what float32 cannot hold.
+        assert_eq!(
+            labels
+                .call_method0("float")?
+                .call_method0("tolist")?
+                .extract::<Vec<f64>>()?,
+            [-7.0, 16_777_216.0]
+        );
+
         // Everything else is refused instead of running a mixed-dtype kernel.
         expect_error::<PyTypeError, _>(
             py,
