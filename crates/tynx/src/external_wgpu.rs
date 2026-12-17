@@ -10,7 +10,7 @@ use std::{
 use burn::backend::{Autodiff, AutodiffBackend};
 use burn::{
     backend::wgpu::{CubeBackend, CubeTensor},
-    prelude::{DeviceKind, Shape, Tensor},
+    prelude::{DeviceKind, Int, Shape, Tensor},
 };
 use burn_fusion::{Fusion, FusionTensor, NoOp, get_client, stream::StreamId};
 use burn_ir::{BackendIr, InitOperationIr, OperationIr};
@@ -24,8 +24,8 @@ use cubecl::{
 };
 
 use crate::{
-    AcquiredExternalTensorDescriptor, Device, DeviceContextCapability, DynTensor,
-    ExternalBufferLease, ExternalBufferUsage, Result, TynxError,
+    AcquiredExternalTensorDescriptor, DType, Device, DeviceContextCapability, DynInt, DynTensor,
+    ExternalAccess, ExternalBufferLease, ExternalBufferUsage, Result, TynxError,
 };
 
 type FusedWgpu = Fusion<CubeBackend>;
@@ -163,8 +163,10 @@ impl Debug for ExternalWgpuBuffer {
 /// producer submission token submitted to this context. Adoption registers a view of the original
 /// WGPU buffer with CubeCL; it does not allocate a staging buffer or copy tensor data.
 ///
-/// Kernels never write into a read-only adopted buffer, including when Burn would otherwise
-/// reuse a dropped input for an output.
+/// Read-only adoptions keep their element type: `F32` and `F16` storage become float tensors
+/// with that dtype and `I32` storage becomes an integer tensor. Kernels never write into a
+/// read-only adopted buffer, including when Burn would otherwise reuse a dropped input for an
+/// output. Converting to another dtype is an explicit cast that produces a new tensor.
 ///
 /// Adoption needs WGSL kernels. SPIR-V kernels address buffers by device address, which an
 /// engine-allocated buffer does not carry, so a build that also enables Tynx's `vulkan` feature
@@ -175,6 +177,8 @@ pub struct ExternalWgpuContext {
     runtime_device: WgpuDevice,
     device: Device,
     binding_alignment: u64,
+    max_binding_bytes: u64,
+    supports_f16: bool,
     read_only_pins: ReadOnlyPins,
 }
 
@@ -207,30 +211,34 @@ impl ExternalWgpuContext {
     /// Create at most one Tynx context for each engine device generation. Other runtimes may use
     /// the same underlying device and queue through their own CubeCL runtime identities.
     pub fn from_wgpu_setup(setup: WgpuSetup, options: RuntimeOptions) -> Result<Self> {
-        let storage_alignment =
-            u64::from(setup.device.limits().min_storage_buffer_offset_alignment);
+        let limits = setup.device.limits();
+        let storage_alignment = u64::from(limits.min_storage_buffer_offset_alignment);
+        let max_binding_bytes = limits.max_storage_buffer_binding_size;
+        // CubeCL derives its type support from the adapter. Half-precision kernels also need the
+        // feature on the device the engine actually created.
+        let device_f16 = setup.device.features().contains(wgpu::Features::SHADER_F16);
         let runtime_device = cubecl::wgpu::try_init_device(setup, options).map_err(|error| {
             external_error(format!(
                 "CubeCL could not register the engine device: {error}"
             ))
         })?;
+        let client = runtime_client(&runtime_device);
+        let properties = client.properties();
         // CubeCL registers external views at its own memory alignment, which can exceed the
         // storage offset alignment (it also honours the uniform one). Validation must use the
         // stricter of the two so a misaligned view never reaches registration.
         let binding_alignment = storage_alignment
-            .max(
-                runtime_client(&runtime_device)
-                    .properties()
-                    .memory
-                    .alignment,
-            )
+            .max(properties.memory.alignment)
             .max(BINDING_WORD_BYTES);
+        let supports_f16 = device_f16 && properties.supports_type(ElemType::Float(FloatKind::F16));
         let device = Device::wgpu(existing_device_kind(&runtime_device)?);
         Ok(Self {
             capability: DeviceContextCapability::new(),
             runtime_device,
             device,
             binding_alignment,
+            max_binding_bytes,
+            supports_f16,
             read_only_pins: ReadOnlyPins::default(),
         })
     }
@@ -255,6 +263,19 @@ impl ExternalWgpuContext {
         self.device.clone()
     }
 
+    /// Return whether this context can adopt external storage of `dtype`.
+    ///
+    /// `F32` and `I32` storage are always supported. `F16` storage needs a device created with
+    /// [`wgpu::Features::SHADER_F16`] and a CubeCL runtime that compiles half-precision kernels
+    /// for it. Every other dtype is unsupported.
+    pub fn supports_dtype(&self, dtype: DType) -> bool {
+        match dtype {
+            DType::F32 | DType::I32 => true,
+            DType::F16 => self.supports_f16,
+            _ => false,
+        }
+    }
+
     /// Return the byte-offset alignment that every adopted view must satisfy.
     ///
     /// This is the larger of the device's minimum storage-buffer offset alignment and the
@@ -262,6 +283,15 @@ impl ExternalWgpuContext {
     /// [`Self::lease_buffer`] carry it, so descriptor validation rejects other offsets.
     pub fn offset_alignment(&self) -> u64 {
         self.binding_alignment
+    }
+
+    /// Return the largest storage binding, in bytes, the device accepts.
+    ///
+    /// An adopted view binds its logical byte length rounded up to whole 32-bit words, so an odd
+    /// number of `F16` elements binds two bytes beyond the tensor. Those bytes must lie inside
+    /// the buffer, and the whole binding must fit this limit.
+    pub fn max_binding_bytes(&self) -> u64 {
+        self.max_binding_bytes
     }
 
     /// Bind an engine buffer and its logical allocation owner to this context.
@@ -328,25 +358,54 @@ impl ExternalWgpuContext {
         crate::synchronize(&self.device)
     }
 
-    /// Adopt an acquired descriptor as a read-only inference tensor without copying.
+    /// Adopt an acquired `F32` descriptor as a read-only inference tensor without copying.
     ///
-    /// The adopted tensor never writes into the buffer.
+    /// The descriptor may have been validated for either access; the adopted tensor never
+    /// writes into the buffer.
     pub fn adopt_f32(&self, descriptor: AcquiredExternalTensorDescriptor) -> Result<DynTensor> {
-        let (tensor, shape) = self.register(descriptor, Adoption::ReadOnly)?;
-        into_dyn_inference::<FusedWgpu>(into_fusion(tensor, &shape), &shape)
+        let (tensor, shape) =
+            self.register(descriptor, DType::F32, Adoption::ReadOnly, "adopt_f32")?;
+        into_dyn_inference::<FusedWgpu>(into_fusion(tensor, PrimitiveKind::Float, &shape), &shape)
+    }
+
+    /// Adopt an acquired `F16` descriptor as a read-only `F16` inference tensor without copying.
+    ///
+    /// The tensor keeps half-precision storage; operations on it run half-precision kernels and
+    /// mixing it with `F32` tensors needs an explicit [`DynTensor::cast`]. A device without
+    /// half-precision support (see [`Self::supports_dtype`]) rejects the descriptor before any
+    /// registration.
+    pub fn adopt_f16(&self, descriptor: AcquiredExternalTensorDescriptor) -> Result<DynTensor> {
+        let (tensor, shape) =
+            self.register(descriptor, DType::F16, Adoption::ReadOnly, "adopt_f16")?;
+        into_dyn_inference::<FusedWgpu>(into_fusion(tensor, PrimitiveKind::Float, &shape), &shape)
+    }
+
+    /// Adopt an acquired `I32` descriptor as a read-only `I32` integer tensor without copying.
+    ///
+    /// Values keep their 32-bit integer storage and never pass through floating point.
+    pub fn adopt_i32(&self, descriptor: AcquiredExternalTensorDescriptor) -> Result<DynInt> {
+        let (tensor, shape) =
+            self.register(descriptor, DType::I32, Adoption::ReadOnly, "adopt_i32")?;
+        into_dyn_int::<FusedWgpu>(into_fusion(tensor, PrimitiveKind::Int, &shape), &shape)
     }
 
     /// Adopt a writable engine-owned f32 buffer.
     ///
-    /// The returned tensor may be populated with eager in-place operations such as
-    /// `Tensor.copy_`. Publication and downstream visibility remain the owner's
-    /// responsibility; Tynx only retains the allocation through queued work.
+    /// The descriptor must have been validated for read-write access. The returned tensor may be
+    /// populated with eager in-place operations such as `Tensor.copy_`. Publication and
+    /// downstream visibility remain the owner's responsibility; Tynx only retains the allocation
+    /// through queued work.
     pub fn adopt_f32_write(
         &self,
         descriptor: AcquiredExternalTensorDescriptor,
     ) -> Result<DynTensor> {
-        let (tensor, shape) = self.register(descriptor, Adoption::Writable)?;
-        into_dyn_inference::<FusedWgpu>(into_fusion(tensor, &shape), &shape)
+        let (tensor, shape) = self.register(
+            descriptor,
+            DType::F32,
+            Adoption::Writable,
+            "adopt_f32_write",
+        )?;
+        into_dyn_inference::<FusedWgpu>(into_fusion(tensor, PrimitiveKind::Float, &shape), &shape)
     }
 
     /// Copy one dense inference tensor into a writable adopted tensor on the shared GPU queue.
@@ -385,7 +444,7 @@ impl ExternalWgpuContext {
         copy_dyn_f32!(source, destination)
     }
 
-    /// Adopt an acquired descriptor as a read-only tensor on the autodiff backend.
+    /// Adopt an acquired `F32` descriptor as a read-only tensor on the autodiff backend.
     ///
     /// The external input does not require its own gradient, but operations that combine it with
     /// trainable parameters are recorded normally.
@@ -394,23 +453,85 @@ impl ExternalWgpuContext {
         &self,
         descriptor: AcquiredExternalTensorDescriptor,
     ) -> Result<DynTensor> {
-        let (tensor, shape) = self.register(descriptor, Adoption::ReadOnly)?;
-        into_dyn_training::<FusedWgpu>(into_fusion(tensor, &shape), &shape)
+        let (tensor, shape) = self.register(
+            descriptor,
+            DType::F32,
+            Adoption::ReadOnly,
+            "adopt_f32_training",
+        )?;
+        into_dyn_training::<FusedWgpu>(into_fusion(tensor, PrimitiveKind::Float, &shape), &shape)
     }
 
-    /// Register a descriptor's buffer view, pinning it when the adoption is read-only.
+    /// Check a descriptor against one adoption entry point and register its buffer view.
+    ///
+    /// Every check runs before CubeCL sees the buffer, so a rejected descriptor registers
+    /// nothing and its lease is released when the descriptor drops.
     fn register(
         &self,
         descriptor: AcquiredExternalTensorDescriptor,
+        dtype: DType,
         adoption: Adoption,
+        operation: &str,
     ) -> Result<(CubeTensor, Vec<usize>)> {
         self.ensure_context(&descriptor)?;
+        if descriptor.dtype() != dtype {
+            return Err(external_error(format!(
+                "{operation} requires a {} descriptor, got {}; adopt it with the entry point for \
+                 its dtype and cast explicitly",
+                dtype.name(),
+                descriptor.dtype().name()
+            )));
+        }
+        if adoption == Adoption::Writable && descriptor.access() != ExternalAccess::ReadWrite {
+            return Err(external_error(format!(
+                "{operation} requires a descriptor validated for ReadWrite access, got {:?}",
+                descriptor.access()
+            )));
+        }
+        if !self.supports_dtype(dtype) {
+            return Err(external_error(format!(
+                "{operation}: this WGPU device cannot bind {} storage; it needs a device created \
+                 with SHADER_F16 on a backend whose kernels support half precision",
+                dtype.name()
+            )));
+        }
+        let binding_bytes = self.binding_bytes(&descriptor)?;
         self.read_only_pins.release_unused();
-        let (tensor, handle, shape) = register_external(descriptor, &self.runtime_device)?;
+        let (tensor, handle, shape) =
+            register_external(descriptor, &self.runtime_device, binding_bytes)?;
         if adoption == Adoption::ReadOnly {
             self.read_only_pins.pin(&handle);
         }
         Ok((tensor, shape))
+    }
+
+    /// Return the bytes a descriptor binds: its logical length rounded up to whole words.
+    fn binding_bytes(&self, descriptor: &AcquiredExternalTensorDescriptor) -> Result<u64> {
+        let length = descriptor.length_bytes();
+        let offset = descriptor.offset_bytes();
+        let binding = length
+            .checked_next_multiple_of(BINDING_WORD_BYTES)
+            .ok_or_else(|| external_error("external tensor binding length overflowed u64"))?;
+        let buffer_length = descriptor.buffer().byte_length();
+        if offset
+            .checked_add(binding)
+            .is_none_or(|end| end > buffer_length)
+        {
+            return Err(external_error(format!(
+                "external {} view of {length} bytes at offset {offset} binds {binding} bytes of \
+                 whole 32-bit words, which exceeds the buffer's {buffer_length} bytes; allocate \
+                 the padding word",
+                descriptor.dtype().name()
+            )));
+        }
+        if binding > self.max_binding_bytes {
+            return Err(external_error(format!(
+                "external tensor binding of {binding} bytes exceeds the device's storage binding \
+                 limit of {} bytes",
+                self.max_binding_bytes
+            )));
+        }
+        Ok(binding)
     }
 
     fn ensure_context(&self, descriptor: &AcquiredExternalTensorDescriptor) -> Result<()> {
@@ -445,9 +566,14 @@ fn existing_device_kind(device: &WgpuDevice) -> Result<DeviceKind> {
     }
 }
 
+/// Register `binding_bytes` of the descriptor's buffer and wrap them as a tensor of its dtype.
+///
+/// The tensor's shape carries the logical element count; the binding may end in one padding
+/// word that no kernel indexes.
 fn register_external(
     descriptor: AcquiredExternalTensorDescriptor,
     device: &WgpuDevice,
+    binding_bytes: u64,
 ) -> Result<(CubeTensor, Handle, Vec<usize>)> {
     let buffer = descriptor
         .buffer()
@@ -460,7 +586,7 @@ fn register_external(
     let resource = WgpuResource::from_external_buffer_with_retention(
         buffer.buffer.clone(),
         descriptor.offset_bytes(),
-        descriptor.length_bytes(),
+        binding_bytes,
         Arc::new(descriptor.retain()),
     );
     let handle = client
@@ -476,13 +602,24 @@ fn register_external(
     Ok((tensor, handle, shape))
 }
 
+/// The kind of primitive a registered CubeCL tensor becomes in the fusion backend.
+#[derive(Debug, Clone, Copy)]
+enum PrimitiveKind {
+    Float,
+    Int,
+}
+
 fn into_fusion(
     tensor: CubeTensor,
+    kind: PrimitiveKind,
     shape: &[usize],
 ) -> FusionTensor<<CubeBackend as burn_fusion::FusionBackend>::FusionRuntime> {
     let device = tensor.device.clone();
     let dtype = tensor.dtype;
-    let handle = <CubeBackend as BackendIr>::float_tensor_handle(tensor);
+    let handle = match kind {
+        PrimitiveKind::Float => <CubeBackend as BackendIr>::float_tensor_handle(tensor),
+        PrimitiveKind::Int => <CubeBackend as BackendIr>::int_tensor_handle(tensor),
+    };
     let client = get_client::<CubeBackend>(&device);
     let descriptor = InitOperationIr::create(Shape::from(shape.to_vec()), dtype, || {
         client.register_tensor_handle(handle)
@@ -508,6 +645,25 @@ where
         4 => Ok(DynTensor::R4(Tensor::<4>::from_primitive::<B>(tensor))),
         5 => Ok(DynTensor::R5(Tensor::<5>::from_primitive::<B>(tensor))),
         6 => Ok(DynTensor::R6(Tensor::<6>::from_primitive::<B>(tensor))),
+        rank => Err(TynxError::RankOverflow {
+            rank,
+            max: crate::MAX_RANK,
+        }),
+    }
+}
+
+fn into_dyn_int<B>(tensor: B::IntTensorPrimitive, shape: &[usize]) -> Result<DynInt>
+where
+    B: burn::backend::Backend,
+    burn::backend::DispatchTensor: burn::backend::DispatchKindConversion<B>,
+{
+    match shape.len() {
+        1 => Ok(DynInt::R1(Tensor::<1, Int>::from_primitive::<B>(tensor))),
+        2 => Ok(DynInt::R2(Tensor::<2, Int>::from_primitive::<B>(tensor))),
+        3 => Ok(DynInt::R3(Tensor::<3, Int>::from_primitive::<B>(tensor))),
+        4 => Ok(DynInt::R4(Tensor::<4, Int>::from_primitive::<B>(tensor))),
+        5 => Ok(DynInt::R5(Tensor::<5, Int>::from_primitive::<B>(tensor))),
+        6 => Ok(DynInt::R6(Tensor::<6, Int>::from_primitive::<B>(tensor))),
         rank => Err(TynxError::RankOverflow {
             rank,
             max: crate::MAX_RANK,
@@ -1034,6 +1190,354 @@ mod tests {
         assert!(error.to_string().contains("generation is retired"));
     }
 
+    struct TypedView {
+        dtype: DType,
+        offset: u64,
+        length: u64,
+        shape: Vec<usize>,
+        access: ExternalAccess,
+    }
+
+    impl TypedView {
+        fn read_only(dtype: DType, length: u64, shape: Vec<usize>) -> Self {
+            Self {
+                dtype,
+                offset: 0,
+                length,
+                shape,
+                access: ExternalAccess::ReadOnly,
+            }
+        }
+    }
+
+    fn dense_strides(shape: &[usize]) -> Vec<usize> {
+        let mut strides = vec![1; shape.len()];
+        for index in (0..shape.len().saturating_sub(1)).rev() {
+            strides[index] = strides[index + 1] * shape[index + 1];
+        }
+        strides
+    }
+
+    fn typed_descriptor(
+        context: &ExternalWgpuContext,
+        buffer: wgpu::Buffer,
+        view: TypedView,
+        owner: Arc<RecyclingOwner>,
+    ) -> AcquiredExternalTensorDescriptor {
+        let lease = context.lease_buffer(buffer, owner).unwrap();
+        let capability = context.capability();
+        let descriptor = ExternalTensorDescriptor::new(
+            capability.clone(),
+            lease,
+            view.offset,
+            view.length,
+            view.shape.clone(),
+            view.dtype,
+            dense_strides(&view.shape),
+            view.access,
+            SubmissionToken::new(
+                capability.clone(),
+                Submission {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                },
+            ),
+        );
+        match view.access {
+            ExternalAccess::ReadOnly => descriptor.validate_read_only_dense(&capability),
+            ExternalAccess::ReadWrite => descriptor.validate_read_write_dense(&capability),
+        }
+        .unwrap()
+        .acquire()
+        .unwrap()
+    }
+
+    fn recycling_owner() -> (Arc<RecyclingOwner>, Weak<RecyclingOwner>, Arc<AtomicUsize>) {
+        let releases = Arc::new(AtomicUsize::new(0));
+        let owner = Arc::new(RecyclingOwner {
+            releases: releases.clone(),
+        });
+        let weak = Arc::downgrade(&owner);
+        (owner, weak, releases)
+    }
+
+    fn f16_bytes(values: &[f32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| half::f16::from_f32(*value).to_ne_bytes())
+            .collect()
+    }
+
+    fn i32_bytes(values: &[i32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect()
+    }
+
+    struct Executing {
+        context: ExternalWgpuContext,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    }
+
+    impl Executing {
+        fn new() -> Option<Self> {
+            let setup = executing_setup()?;
+            let info = setup.adapter.get_info();
+            eprintln!(
+                "external WGPU test adapter: {} ({:?}, {:?})",
+                info.name, info.backend, info.device_type
+            );
+            let device = setup.device.clone();
+            let queue = setup.queue.clone();
+            let context =
+                ExternalWgpuContext::from_wgpu_setup(setup, RuntimeOptions::default()).unwrap();
+            Some(Self {
+                context,
+                device,
+                queue,
+            })
+        }
+
+        /// A producer-owned buffer holding `bytes`, followed by `size - bytes.len()` sentinel
+        /// bytes.
+        fn buffer(&self, bytes: &[u8], size: u64) -> wgpu::Buffer {
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Tynx typed external input"),
+                size,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut contents = bytes.to_vec();
+            contents.resize(usize::try_from(size).unwrap(), 0xA5);
+            self.queue.write_buffer(&buffer, 0, &contents);
+            buffer
+        }
+
+        /// Read the whole engine buffer through WGPU, independently of Tynx.
+        fn read(&self, buffer: &wgpu::Buffer) -> Vec<u8> {
+            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Tynx typed external readback"),
+                size: buffer.size(),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, buffer.size());
+            self.queue.submit([encoder.finish()]);
+            staging.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            let bytes = staging.get_mapped_range(..).unwrap().to_vec();
+            staging.unmap();
+            bytes
+        }
+    }
+
+    fn registered_view(tensor: burn::prelude::Tensor<1>) -> (wgpu::Buffer, u64, u64) {
+        let primitive = tensor.try_into_primitive::<Wgpu>().unwrap();
+        let client = primitive.client.clone();
+        let primitive = client.resolve_tensor_float::<CubeBackend>(primitive);
+        let resource = primitive
+            .client
+            .get_resource::<WgpuServer<AutoCompiler>>(primitive.handle.clone())
+            .unwrap();
+        (
+            resource.resource().buffer.clone(),
+            resource.resource().offset,
+            resource.resource().size,
+        )
+    }
+
+    #[test]
+    fn f32_entry_points_reject_other_external_dtypes_before_registration() {
+        let (context, buffer) = context_and_buffer();
+        let cases = [
+            (
+                DType::F16,
+                8,
+                vec![4],
+                "adopt_f32 requires a f32 descriptor, got f16",
+            ),
+            (
+                DType::I32,
+                16,
+                vec![4],
+                "adopt_f32 requires a f32 descriptor, got i32",
+            ),
+        ];
+        for (dtype, length, shape, message) in cases {
+            let (owner, weak, releases) = recycling_owner();
+            let descriptor = typed_descriptor(
+                &context,
+                buffer.clone(),
+                TypedView::read_only(dtype, length, shape),
+                owner,
+            );
+            let error = context.adopt_f32(descriptor).unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+            assert!(weak.upgrade().is_none());
+            assert_eq!(releases.load(Ordering::SeqCst), 1);
+        }
+
+        let (owner, _, _) = recycling_owner();
+        let descriptor = typed_descriptor(
+            &context,
+            buffer.clone(),
+            TypedView::read_only(DType::F32, 16, vec![4]),
+            owner,
+        );
+        let error = context.adopt_i32(descriptor).unwrap_err().to_string();
+        assert!(error.contains("adopt_i32 requires a i32 descriptor, got f32"));
+
+        let (owner, _, _) = recycling_owner();
+        let descriptor = typed_descriptor(
+            &context,
+            buffer,
+            TypedView::read_only(DType::I32, 16, vec![4]),
+            owner,
+        );
+        let error = context.adopt_f16(descriptor).unwrap_err().to_string();
+        assert!(error.contains("adopt_f16 requires a f16 descriptor, got i32"));
+    }
+
+    #[test]
+    fn adopts_i32_storage_as_an_integer_view_of_the_original_buffer() {
+        let (context, buffer) = context_and_buffer();
+        let (owner, weak, releases) = recycling_owner();
+        let descriptor = typed_descriptor(
+            &context,
+            buffer.clone(),
+            TypedView::read_only(DType::I32, 12, vec![3]),
+            owner,
+        );
+
+        let adopted = context.adopt_i32(descriptor).unwrap();
+
+        assert_eq!(adopted.dtype(), DType::I32);
+        assert_eq!(adopted.dims(), [3]);
+        assert_eq!(adopted.device(), context.device());
+        let DynInt::R1(tensor) = adopted else {
+            panic!("expected a rank-1 integer tensor");
+        };
+        let primitive = tensor.try_into_primitive::<Wgpu>().unwrap();
+        let client = primitive.client.clone();
+        let primitive = client.resolve_tensor_int::<CubeBackend>(primitive);
+        assert_eq!(primitive.dtype, DType::I32);
+        let resource = primitive
+            .client
+            .get_resource::<WgpuServer<AutoCompiler>>(primitive.handle.clone())
+            .unwrap();
+        assert_eq!(resource.resource().buffer, buffer);
+        assert_eq!(resource.resource().offset, 0);
+        assert_eq!(resource.resource().size, 12);
+        drop(resource);
+        drop(primitive);
+
+        context.reclaim_unused_external_buffers().unwrap();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+        assert_eq!(context.read_only_pins.len(), 0);
+    }
+
+    #[test]
+    fn rejects_f16_storage_on_a_device_without_shader_f16() {
+        let (context, buffer) = context_and_buffer();
+        assert!(!context.supports_dtype(DType::F16));
+        assert!(context.supports_dtype(DType::F32));
+        assert!(context.supports_dtype(DType::I32));
+        assert!(!context.supports_dtype(DType::I64));
+        let (owner, weak, releases) = recycling_owner();
+        let descriptor = typed_descriptor(
+            &context,
+            buffer,
+            TypedView::read_only(DType::F16, 6, vec![3]),
+            owner,
+        );
+
+        let error = context.adopt_f16(descriptor).unwrap_err().to_string();
+
+        assert!(error.contains("cannot bind f16 storage"), "{error}");
+        assert!(weak.upgrade().is_none());
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+        assert_eq!(context.read_only_pins.len(), 0);
+    }
+
+    #[test]
+    fn rejects_bindings_past_the_buffer_or_the_device_limit_before_registration() {
+        let setup = noop_setup();
+        let short = setup.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Tynx odd-length external input"),
+            size: 6,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let large = setup.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Tynx external input"),
+            size: 256,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut context =
+            ExternalWgpuContext::from_wgpu_setup(setup, RuntimeOptions::default()).unwrap();
+        // The noop device has no half precision; force it so the binding check is reached.
+        context.supports_f16 = true;
+
+        let (owner, weak, releases) = recycling_owner();
+        let descriptor = typed_descriptor(
+            &context,
+            short,
+            TypedView::read_only(DType::F16, 6, vec![3]),
+            owner,
+        );
+        let error = context.adopt_f16(descriptor).unwrap_err().to_string();
+        assert!(
+            error.contains("binds 8 bytes of whole 32-bit words, which exceeds the buffer's 6"),
+            "{error}"
+        );
+        assert!(weak.upgrade().is_none());
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+
+        context.max_binding_bytes = 12;
+        let (owner, weak, _) = recycling_owner();
+        let descriptor = typed_descriptor(
+            &context,
+            large,
+            TypedView::read_only(DType::I32, 16, vec![4]),
+            owner,
+        );
+        let error = context.adopt_i32(descriptor).unwrap_err().to_string();
+        assert!(
+            error.contains("binding of 16 bytes exceeds the device's storage binding limit of 12"),
+            "{error}"
+        );
+        assert!(weak.upgrade().is_none());
+        assert_eq!(context.read_only_pins.len(), 0);
+    }
+
+    #[test]
+    fn writable_adoption_requires_a_read_write_descriptor() {
+        let (context, buffer) = context_and_buffer();
+        let (descriptor, _, owner, _) = descriptor(&context, buffer);
+
+        let error = context.adopt_f32_write(descriptor).unwrap_err().to_string();
+
+        assert!(
+            error.contains("adopt_f32_write requires a descriptor validated for ReadWrite"),
+            "{error}"
+        );
+        assert!(owner.upgrade().is_none());
+    }
+
     #[test]
     fn read_only_adoption_never_writes_into_engine_storage() {
         let Some((context, buffer, queue)) = executing_context_and_buffer() else {
@@ -1065,6 +1569,238 @@ mod tests {
             .iter::<f32>()
             .collect::<Vec<_>>();
         assert_eq!(engine, [1.0, -2.0, 3.0, -4.0]);
+    }
+
+    #[test]
+    fn adopts_f16_normals_and_motion_vectors_without_casting() {
+        let Some(gpu) = Executing::new() else {
+            eprintln!("skipping external WGPU f16 test: no executing adapter");
+            return;
+        };
+        if !gpu.context.supports_dtype(DType::F16) {
+            eprintln!("skipping external WGPU f16 test: device has no SHADER_F16");
+            return;
+        }
+        // Signed unit normals, odd length, packed two to a word with one padding half.
+        let normals = [0.0, -1.0, 0.5, -0.25, 0.70703125, -0.70703125, 1.0];
+        let normal_bytes = f16_bytes(&normals);
+        let normal_buffer = gpu.buffer(&normal_bytes, 16);
+        // Motion vectors in pixels, rank 3: [height, width, xy].
+        let motion = [
+            -0.5, 12.25, 3.0, -7.75, 0.0, 0.125, -1024.0, 512.5, 2.0, -2.0, 65504.0, -65504.0,
+        ];
+        let motion_bytes = f16_bytes(&motion);
+        let motion_buffer = gpu.buffer(&motion_bytes, 256);
+        let (normal_owner, normal_weak, normal_releases) = recycling_owner();
+        let (motion_owner, motion_weak, motion_releases) = recycling_owner();
+
+        let adopted_normals = gpu
+            .context
+            .adopt_f16(typed_descriptor(
+                &gpu.context,
+                normal_buffer.clone(),
+                TypedView::read_only(DType::F16, 14, vec![7]),
+                normal_owner,
+            ))
+            .unwrap();
+        let adopted_motion = gpu
+            .context
+            .adopt_f16(typed_descriptor(
+                &gpu.context,
+                motion_buffer.clone(),
+                TypedView::read_only(DType::F16, 24, vec![2, 3, 2]),
+                motion_owner,
+            ))
+            .unwrap();
+
+        assert_eq!(adopted_normals.dtype(), DType::F16);
+        assert_eq!(adopted_normals.dims(), [7]);
+        assert_eq!(adopted_motion.dtype(), DType::F16);
+        assert_eq!(adopted_motion.dims(), [2, 3, 2]);
+        let (buffer, offset, size) = match adopted_normals.clone() {
+            DynTensor::R1(tensor) => registered_view(tensor),
+            _ => panic!("expected rank-1 normals"),
+        };
+        assert_eq!((buffer, offset, size), (normal_buffer.clone(), 0, 16));
+
+        let read_normals = adopted_normals
+            .clone()
+            .into_data()
+            .iter::<f32>()
+            .collect::<Vec<_>>();
+        assert_eq!(read_normals, normals);
+        // A half-precision kernel over the adopted storage, then an explicit cast.
+        let doubled = adopted_normals.clone().mul_scalar(2.0);
+        assert_eq!(doubled.dtype(), DType::F16);
+        assert_eq!(
+            doubled.into_data().iter::<f32>().collect::<Vec<_>>(),
+            normals.map(|value| value * 2.0)
+        );
+        let negated = adopted_normals.negated().cast(DType::F32);
+        assert_eq!(negated.dtype(), DType::F32);
+        assert_eq!(
+            negated.into_data().iter::<f32>().collect::<Vec<_>>(),
+            normals.map(|value| -value)
+        );
+        let flows = adopted_motion.clone().sum_dims(&[2]);
+        assert_eq!(flows.dtype(), DType::F16);
+        assert_eq!(flows.dims(), [2, 3, 1]);
+        assert_eq!(
+            flows.into_data().iter::<f32>().collect::<Vec<_>>(),
+            [11.75, -4.75, 0.125, -511.5, 0.0, 0.0]
+        );
+
+        assert_eq!(gpu.read(&normal_buffer)[..14], normal_bytes);
+        assert_eq!(gpu.read(&motion_buffer)[..24], motion_bytes);
+        drop(adopted_motion);
+        gpu.context.reclaim_unused_external_buffers().unwrap();
+        assert!(normal_weak.upgrade().is_none());
+        assert!(motion_weak.upgrade().is_none());
+        assert_eq!(normal_releases.load(Ordering::SeqCst), 1);
+        assert_eq!(motion_releases.load(Ordering::SeqCst), 1);
+        assert_eq!(gpu.context.read_only_pins.len(), 0);
+    }
+
+    #[test]
+    fn adopts_odd_f16_lengths_and_both_rank_boundaries() {
+        let Some(gpu) = Executing::new() else {
+            eprintln!("skipping external WGPU f16 shape test: no executing adapter");
+            return;
+        };
+        if !gpu.context.supports_dtype(DType::F16) {
+            eprintln!("skipping external WGPU f16 shape test: device has no SHADER_F16");
+            return;
+        }
+        let one = gpu.buffer(&f16_bytes(&[-0.375]), 4);
+        let one_tensor = gpu
+            .context
+            .adopt_f16(typed_descriptor(
+                &gpu.context,
+                one,
+                TypedView::read_only(DType::F16, 2, vec![1]),
+                recycling_owner().0,
+            ))
+            .unwrap();
+        assert_eq!(one_tensor.rank(), 1);
+        assert_eq!(
+            one_tensor
+                .add_scalar(1.0)
+                .into_data()
+                .iter::<f32>()
+                .collect::<Vec<_>>(),
+            [0.625]
+        );
+
+        let values = [1.0, -2.0, 3.0, -4.0, 5.0];
+        let offset = gpu.context.offset_alignment();
+        let mut bytes = vec![0_u8; usize::try_from(offset).unwrap()];
+        bytes.extend(f16_bytes(&values));
+        let buffer = gpu.buffer(&bytes, offset + 12);
+        let deepest = gpu
+            .context
+            .adopt_f16(typed_descriptor(
+                &gpu.context,
+                buffer.clone(),
+                TypedView {
+                    dtype: DType::F16,
+                    offset,
+                    length: 10,
+                    shape: vec![1, 1, 1, 1, 1, 5],
+                    access: ExternalAccess::ReadOnly,
+                },
+                recycling_owner().0,
+            ))
+            .unwrap();
+        assert_eq!(deepest.rank(), crate::MAX_RANK);
+        assert_eq!(
+            deepest
+                .clone()
+                .abs()
+                .sum_dims(&[5])
+                .into_data()
+                .iter::<f32>()
+                .collect::<Vec<_>>(),
+            [15.0]
+        );
+        let reshaped = deepest.reshape(vec![5]).unwrap();
+        assert_eq!(
+            reshaped.into_data().iter::<f32>().collect::<Vec<_>>(),
+            values
+        );
+        assert_eq!(gpu.read(&buffer)[..bytes.len()], bytes);
+        gpu.context.reclaim_unused_external_buffers().unwrap();
+        assert_eq!(gpu.context.read_only_pins.len(), 0);
+    }
+
+    #[test]
+    fn adopts_i32_values_that_float_conversion_would_change() {
+        let Some(gpu) = Executing::new() else {
+            eprintln!("skipping external WGPU i32 test: no executing adapter");
+            return;
+        };
+        let values = [-7, 16_777_217, 0, i32::MAX, i32::MIN + 1];
+        let bytes = i32_bytes(&values);
+        let buffer = gpu.buffer(&bytes, 20);
+        let (owner, weak, releases) = recycling_owner();
+
+        let adopted = gpu
+            .context
+            .adopt_i32(typed_descriptor(
+                &gpu.context,
+                buffer.clone(),
+                TypedView::read_only(DType::I32, 20, vec![5]),
+                owner,
+            ))
+            .unwrap();
+
+        assert_eq!(adopted.dtype(), DType::I32);
+        assert_eq!(
+            adopted
+                .clone()
+                .into_data()
+                .iter::<i64>()
+                .collect::<Vec<_>>(),
+            values.map(i64::from)
+        );
+        let shifted = adopted.clone().add_scalar(1);
+        assert_eq!(shifted.dtype(), DType::I32);
+        assert_eq!(
+            shifted
+                .slice(&[crate::Slice::new(0, Some(3), 1)])
+                .into_data()
+                .iter::<i64>()
+                .collect::<Vec<_>>(),
+            [-6, 16_777_218, 1]
+        );
+        let matches = adopted
+            .clone()
+            .equal_scalar(16_777_217)
+            .into_data()
+            .iter::<bool>()
+            .collect::<Vec<_>>();
+        assert_eq!(matches, [false, true, false, false, false]);
+        let widened = adopted.clone().cast(DType::I64);
+        assert_eq!(widened.dtype(), DType::I64);
+        assert_eq!(
+            widened.into_data().iter::<i64>().collect::<Vec<_>>(),
+            values.map(i64::from)
+        );
+
+        // A view derived from the adoption keeps the lease after the adopted tensor is gone.
+        let view = adopted.reshape(vec![1, 5]).unwrap();
+        gpu.context.reclaim_unused_external_buffers().unwrap();
+        assert!(weak.upgrade().is_some());
+        assert_eq!(releases.load(Ordering::SeqCst), 0);
+        assert_eq!(view.dtype(), DType::I32);
+        assert_eq!(
+            view.into_data().iter::<i64>().collect::<Vec<_>>(),
+            values.map(i64::from)
+        );
+        assert_eq!(gpu.read(&buffer), bytes);
+        gpu.context.reclaim_unused_external_buffers().unwrap();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+        assert_eq!(gpu.context.read_only_pins.len(), 0);
     }
 
     #[test]
