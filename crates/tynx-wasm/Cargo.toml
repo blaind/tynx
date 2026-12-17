@@ -13,6 +13,8 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = ["webgpu"]
 webgpu = []
+# Browser tests of engine-buffer adoption; the bindings themselves do not adopt buffers.
+external-wgpu = ["webgpu", "tynx-core/external-wgpu", "tynx-core/wgpu"]
 
 [dependencies]
 burn = { version = "0.22.1", default-features = false, features = ["flex", "std"] }
@@ -27,6 +29,9 @@ burn = { version = "0.22.1", default-features = false, features = ["autotune", "
 
 [dev-dependencies]
 wasm-bindgen-test = "0.3"
+
+[target.'cfg(target_family = "wasm")'.dev-dependencies]
+wgpu = { version = "=30.0.1", default-features = false }
 
 [lints]
 workspace = true
