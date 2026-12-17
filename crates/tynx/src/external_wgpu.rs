@@ -43,47 +43,51 @@ struct ExternalWgpuBuffer {
     _owner: Arc<dyn Any + Send + Sync>,
 }
 
-/// One extra CubeCL handle for every read-only registration that tensors may still reach.
+/// One extra CubeCL handle for every registration that tensors may still reach.
 ///
 /// Burn reuses an input allocation for a kernel's output once nothing else holds its handle.
-/// For an adopted read-only buffer that would write into engine storage, so the context holds
-/// one more handle until every tensor derived from the registration is gone.
+/// For an adopted buffer that would write kernel results into engine storage, so the context
+/// holds one more handle until every tensor derived from the registration is gone. The record
+/// also tells external copies which registrations were adopted for writing.
 #[derive(Clone, Default)]
-struct ReadOnlyPins {
-    handles: Arc<Mutex<Vec<Handle>>>,
+struct Registrations {
+    handles: Arc<Mutex<Vec<(Handle, Adoption)>>>,
 }
 
-impl ReadOnlyPins {
-    fn pin(&self, handle: &Handle) {
-        self.handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(handle.clone());
+impl Registrations {
+    fn record(&self, handle: &Handle, adoption: Adoption) {
+        self.lock().push((handle.clone(), adoption));
     }
 
-    /// Drop the pins whose registration no tensor holds any longer.
+    /// Drop the records whose registration no tensor holds any longer.
     ///
-    /// A registration reports itself mutable once only the memory pool and this pin hold it.
+    /// A registration reports itself mutable once only the memory pool and this record hold it.
     fn release_unused(&self) {
-        self.handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|handle| !handle.can_mut());
+        self.lock().retain(|(handle, _)| !handle.can_mut());
+    }
+
+    /// Return whether `handle` addresses memory of a live writable registration.
+    fn is_writable(&self, handle: &Handle) -> bool {
+        let id = handle.memory.descriptor().id;
+        self.lock().iter().any(|(registered, adoption)| {
+            *adoption == Adoption::Writable && registered.memory.descriptor().id == id
+        })
     }
 
     fn len(&self) -> usize {
-        self.handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
+        self.lock().len()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(Handle, Adoption)>> {
+        self.handles.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-impl Debug for ReadOnlyPins {
+impl Debug for Registrations {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("ReadOnlyPins")
-            .field("pinned", &self.len())
+            .debug_struct("Registrations")
+            .field("live", &self.len())
             .finish()
     }
 }
@@ -96,7 +100,7 @@ enum Adoption {
 }
 
 macro_rules! copy_rank_f32 {
-    ($source:expr, $destination:expr) => {{
+    ($context:expr, $source:expr, $destination:expr) => {{
         let source = $source
             .try_into_primitive::<FusedWgpu>()
             .map_err(|error| external_error(format!("invalid external copy source: {error:?}")))?;
@@ -109,6 +113,11 @@ macro_rules! copy_rank_f32 {
         let source = source_client.resolve_tensor_float::<CubeBackend>(source);
         let destination_client = destination.client.clone();
         let destination = destination_client.resolve_tensor_float::<CubeBackend>(destination);
+        if !$context.registrations.is_writable(&destination.handle) {
+            return Err(external_error(
+                "external copy destination must be a tensor adopted for writing by this context",
+            ));
+        }
         let client = source.client.clone();
         cubecl::std::tensor::copy_into(
             &client,
@@ -121,25 +130,25 @@ macro_rules! copy_rank_f32 {
 }
 
 macro_rules! copy_dyn_f32 {
-    ($source:expr, $destination:expr) => {{
+    ($context:expr, $source:expr, $destination:expr) => {{
         match ($source, $destination) {
             (DynTensor::R1(source), DynTensor::R1(destination)) => {
-                copy_rank_f32!(source, destination)
+                copy_rank_f32!($context, source, destination)
             }
             (DynTensor::R2(source), DynTensor::R2(destination)) => {
-                copy_rank_f32!(source, destination)
+                copy_rank_f32!($context, source, destination)
             }
             (DynTensor::R3(source), DynTensor::R3(destination)) => {
-                copy_rank_f32!(source, destination)
+                copy_rank_f32!($context, source, destination)
             }
             (DynTensor::R4(source), DynTensor::R4(destination)) => {
-                copy_rank_f32!(source, destination)
+                copy_rank_f32!($context, source, destination)
             }
             (DynTensor::R5(source), DynTensor::R5(destination)) => {
-                copy_rank_f32!(source, destination)
+                copy_rank_f32!($context, source, destination)
             }
             (DynTensor::R6(source), DynTensor::R6(destination)) => {
-                copy_rank_f32!(source, destination)
+                copy_rank_f32!($context, source, destination)
             }
             _ => Err(external_error(
                 "external copy requires source and destination to have the same rank",
@@ -179,7 +188,7 @@ pub struct ExternalWgpuContext {
     binding_alignment: u64,
     max_binding_bytes: u64,
     supports_f16: bool,
-    read_only_pins: ReadOnlyPins,
+    registrations: Registrations,
 }
 
 impl ExternalWgpuContext {
@@ -239,7 +248,7 @@ impl ExternalWgpuContext {
             binding_alignment,
             max_binding_bytes,
             supports_f16,
-            read_only_pins: ReadOnlyPins::default(),
+            registrations: Registrations::default(),
         })
     }
 
@@ -349,7 +358,7 @@ impl ExternalWgpuContext {
         crate::synchronize(&self.device)?;
         // Synchronization also processed the drops of fused tensors, so a read-only registration
         // that no tensor reaches now holds only its pin.
-        self.read_only_pins.release_unused();
+        self.registrations.release_unused();
         runtime_client(&self.runtime_device)
             .memory_cleanup()
             .map_err(|error| external_error(format!("CubeCL memory cleanup failed: {error}")))?;
@@ -411,8 +420,9 @@ impl ExternalWgpuContext {
     /// Copy one dense inference tensor into a writable adopted tensor on the shared GPU queue.
     ///
     /// Both tensors must be f32, have the same shape, and belong to this context's inference
-    /// backend. This queues a device-to-device CubeCL copy; it never maps either allocation or
-    /// stages through host memory. A training result should be detached and converted with
+    /// backend, and the destination must have been adopted for writing by this context. This
+    /// queues a device-to-device CubeCL copy; it never maps either allocation or stages through
+    /// host memory. A training result should be detached and converted with
     /// [`DynTensor::inner`] before calling this method.
     pub fn copy_f32_into(&self, source: DynTensor, destination: DynTensor) -> Result<()> {
         self.ensure_active()?;
@@ -441,7 +451,7 @@ impl ExternalWgpuContext {
             )));
         }
 
-        copy_dyn_f32!(source, destination)
+        copy_dyn_f32!(self, source, destination)
     }
 
     /// Adopt an acquired `F32` descriptor as a read-only tensor on the autodiff backend.
@@ -496,12 +506,10 @@ impl ExternalWgpuContext {
             )));
         }
         let binding_bytes = self.binding_bytes(&descriptor)?;
-        self.read_only_pins.release_unused();
+        self.registrations.release_unused();
         let (tensor, handle, shape) =
             register_external(descriptor, &self.runtime_device, binding_bytes)?;
-        if adoption == Adoption::ReadOnly {
-            self.read_only_pins.pin(&handle);
-        }
+        self.registrations.record(&handle, adoption);
         Ok((tensor, shape))
     }
 
@@ -1442,7 +1450,7 @@ mod tests {
         context.reclaim_unused_external_buffers().unwrap();
         assert!(weak.upgrade().is_none());
         assert_eq!(releases.load(Ordering::SeqCst), 1);
-        assert_eq!(context.read_only_pins.len(), 0);
+        assert_eq!(context.registrations.len(), 0);
     }
 
     #[test]
@@ -1465,7 +1473,7 @@ mod tests {
         assert!(error.contains("cannot bind f16 storage"), "{error}");
         assert!(weak.upgrade().is_none());
         assert_eq!(releases.load(Ordering::SeqCst), 1);
-        assert_eq!(context.read_only_pins.len(), 0);
+        assert_eq!(context.registrations.len(), 0);
     }
 
     #[test]
@@ -1521,7 +1529,7 @@ mod tests {
             "{error}"
         );
         assert!(weak.upgrade().is_none());
-        assert_eq!(context.read_only_pins.len(), 0);
+        assert_eq!(context.registrations.len(), 0);
     }
 
     #[test]
@@ -1559,7 +1567,7 @@ mod tests {
         assert_eq!(values, [3.0, 0.0, 9.0, 0.0]);
         context.reclaim_unused_external_buffers().unwrap();
         assert!(owner.upgrade().is_none());
-        assert_eq!(context.read_only_pins.len(), 0);
+        assert_eq!(context.registrations.len(), 0);
 
         let (reread, _, _, _) = descriptor(&context, buffer);
         let engine = context
@@ -1658,7 +1666,7 @@ mod tests {
         assert!(motion_weak.upgrade().is_none());
         assert_eq!(normal_releases.load(Ordering::SeqCst), 1);
         assert_eq!(motion_releases.load(Ordering::SeqCst), 1);
-        assert_eq!(gpu.context.read_only_pins.len(), 0);
+        assert_eq!(gpu.context.registrations.len(), 0);
     }
 
     #[test]
@@ -1729,7 +1737,7 @@ mod tests {
         );
         assert_eq!(gpu.read(&buffer)[..bytes.len()], bytes);
         gpu.context.reclaim_unused_external_buffers().unwrap();
-        assert_eq!(gpu.context.read_only_pins.len(), 0);
+        assert_eq!(gpu.context.registrations.len(), 0);
     }
 
     #[test]
@@ -1800,7 +1808,7 @@ mod tests {
         gpu.context.reclaim_unused_external_buffers().unwrap();
         assert!(weak.upgrade().is_none());
         assert_eq!(releases.load(Ordering::SeqCst), 1);
-        assert_eq!(gpu.context.read_only_pins.len(), 0);
+        assert_eq!(gpu.context.registrations.len(), 0);
     }
 
     #[test]
@@ -1858,5 +1866,61 @@ mod tests {
         .to_string();
         assert!(error.contains("is not aligned to"), "{error}");
         assert!(owner_weak.upgrade().is_none());
+    }
+
+    impl TypedView {
+        fn read_write(dtype: DType, length: u64, shape: Vec<usize>) -> Self {
+            Self {
+                access: ExternalAccess::ReadWrite,
+                ..Self::read_only(dtype, length, shape)
+            }
+        }
+    }
+
+    #[test]
+    fn copies_never_write_into_storage_adopted_read_only() {
+        let Some(gpu) = Executing::new() else {
+            eprintln!("skipping external WGPU copy authority test: no executing adapter");
+            return;
+        };
+        let device = gpu.context.device();
+        let engine = [1.0_f32, -2.0, 3.0, -4.0];
+        let (owner, weak, releases) = recycling_owner();
+        let buffer = gpu.buffer(&f32_bytes(&engine), 16);
+        // Validated for writing, but adopted through the read-only entry point.
+        let read_only = gpu
+            .context
+            .adopt_f32(typed_descriptor(
+                &gpu.context,
+                buffer.clone(),
+                TypedView::read_write(DType::F32, 16, vec![4]),
+                owner,
+            ))
+            .unwrap();
+        let source =
+            DynTensor::from_data(crate::TensorData::new(vec![9.0_f32; 4], [4]), 1, &device)
+                .unwrap();
+        let unrelated =
+            DynTensor::from_data(crate::TensorData::new(vec![0.0_f32; 4], [4]), 1, &device)
+                .unwrap();
+
+        for destination in [read_only.clone(), unrelated] {
+            let error = gpu
+                .context
+                .copy_f32_into(source.clone(), destination)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("must be a tensor adopted for writing by this context"),
+                "{error}"
+            );
+        }
+        crate::synchronize(&device).unwrap();
+        assert_eq!(gpu.read(&buffer), f32_bytes(&engine));
+
+        drop(read_only);
+        gpu.context.reclaim_unused_external_buffers().unwrap();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
     }
 }
