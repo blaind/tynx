@@ -30,6 +30,9 @@ use crate::{
 
 type FusedWgpu = Fusion<CubeBackend>;
 
+/// Storage bindings are bound in whole 32-bit words.
+const BINDING_WORD_BYTES: u64 = 4;
+
 /// An engine-owned WGPU buffer paired with its logical allocation lease.
 ///
 /// Cloning a [`wgpu::Buffer`] keeps the GPU object alive but does not stop an engine allocator
@@ -204,13 +207,24 @@ impl ExternalWgpuContext {
     /// Create at most one Tynx context for each engine device generation. Other runtimes may use
     /// the same underlying device and queue through their own CubeCL runtime identities.
     pub fn from_wgpu_setup(setup: WgpuSetup, options: RuntimeOptions) -> Result<Self> {
-        let binding_alignment =
+        let storage_alignment =
             u64::from(setup.device.limits().min_storage_buffer_offset_alignment);
         let runtime_device = cubecl::wgpu::try_init_device(setup, options).map_err(|error| {
             external_error(format!(
                 "CubeCL could not register the engine device: {error}"
             ))
         })?;
+        // CubeCL registers external views at its own memory alignment, which can exceed the
+        // storage offset alignment (it also honours the uniform one). Validation must use the
+        // stricter of the two so a misaligned view never reaches registration.
+        let binding_alignment = storage_alignment
+            .max(
+                runtime_client(&runtime_device)
+                    .properties()
+                    .memory
+                    .alignment,
+            )
+            .max(BINDING_WORD_BYTES);
         let device = Device::wgpu(existing_device_kind(&runtime_device)?);
         Ok(Self {
             capability: DeviceContextCapability::new(),
@@ -239,6 +253,15 @@ impl ExternalWgpuContext {
     /// Return the inference device backed by the shared engine context.
     pub fn device(&self) -> Device {
         self.device.clone()
+    }
+
+    /// Return the byte-offset alignment that every adopted view must satisfy.
+    ///
+    /// This is the larger of the device's minimum storage-buffer offset alignment and the
+    /// alignment CubeCL registers buffers at, and at least one 32-bit word. Leases created by
+    /// [`Self::lease_buffer`] carry it, so descriptor validation rejects other offsets.
+    pub fn offset_alignment(&self) -> u64 {
+        self.binding_alignment
     }
 
     /// Bind an engine buffer and its logical allocation owner to this context.
@@ -271,7 +294,7 @@ impl ExternalWgpuContext {
                 _owner: owner,
             }),
             byte_length,
-            self.binding_alignment.max(4),
+            self.offset_alignment(),
             usage,
         )
     }
@@ -1042,5 +1065,62 @@ mod tests {
             .iter::<f32>()
             .collect::<Vec<_>>();
         assert_eq!(engine, [1.0, -2.0, 3.0, -4.0]);
+    }
+
+    #[test]
+    fn validates_offsets_at_the_alignment_cubecl_registers_with() {
+        let Some(setup) = executing_setup() else {
+            eprintln!("skipping external WGPU alignment test: no executing adapter");
+            return;
+        };
+        let device = setup.device.clone();
+        let storage_alignment = u64::from(device.limits().min_storage_buffer_offset_alignment);
+        let context =
+            ExternalWgpuContext::from_wgpu_setup(setup, RuntimeOptions::default()).unwrap();
+        let cubecl_alignment = runtime_client(&context.runtime_device)
+            .properties()
+            .memory
+            .alignment;
+        let offset = context.offset_alignment();
+        assert!(offset.is_multiple_of(cubecl_alignment));
+        assert!(offset.is_multiple_of(storage_alignment));
+        assert!(offset.is_multiple_of(4));
+        if storage_alignment >= cubecl_alignment {
+            return;
+        }
+        // An offset that only the storage limit allows fails validation, not registration.
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Tynx misaligned external view"),
+            size: offset + 16,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let owner = Arc::new(Owner);
+        let owner_weak = Arc::downgrade(&owner);
+        let lease = context.lease_buffer(buffer, owner).unwrap();
+        let capability = context.capability();
+        let error = ExternalTensorDescriptor::new(
+            capability.clone(),
+            lease,
+            storage_alignment,
+            16,
+            vec![4],
+            DType::F32,
+            vec![1],
+            ExternalAccess::ReadOnly,
+            SubmissionToken::new(
+                capability.clone(),
+                Submission {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                },
+            ),
+        )
+        .validate_read_only_dense(&capability)
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("is not aligned to"), "{error}");
+        assert!(owner_weak.upgrade().is_none());
     }
 }
