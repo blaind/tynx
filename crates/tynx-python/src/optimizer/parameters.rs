@@ -7,9 +7,13 @@ use pyo3::{
     prelude::*,
     types::{PyAny, PyAnyMethods, PyTuple, PyTupleMethods},
 };
+use tynx_core::DType;
 use tynx_train::{ParameterSlot, ParameterStore};
 
-use crate::{tensor::PyTensor, to_python_error};
+use crate::{
+    tensor::{PyTensor, float16_autograd},
+    to_python_error,
+};
 
 pub(crate) struct CollectedParameters {
     pub(crate) slots: Vec<ParameterSlot>,
@@ -111,10 +115,27 @@ fn extract_parameter(value: &Bound<'_, PyAny>, optimizer_name: &str) -> PyResult
             "{optimizer_name} parameters must contain only Parameter objects"
         ))
     })?;
+    if slot.value().dtype() == DType::F16 {
+        return Err(float16_autograd(&format!("{optimizer_name} optimization")));
+    }
     if !slot.contract().trainable() {
         return Err(PyTypeError::new_err(format!(
             "{optimizer_name} parameters must contain only Parameter objects"
         )));
     }
     Ok(slot)
+}
+
+/// Refuse a step over parameters a module converted to float16 after the optimizer was built.
+pub(crate) fn ensure_float32_parameters(
+    parameters: &[ParameterSlot],
+    optimizer_name: &str,
+) -> PyResult<()> {
+    if parameters
+        .iter()
+        .any(|slot| slot.value().dtype() == DType::F16)
+    {
+        return Err(float16_autograd(&format!("{optimizer_name}.step()")));
+    }
+    Ok(())
 }

@@ -18,21 +18,22 @@ pub(super) enum TensorValue {
     /// An int64 tensor.
     Int(DynInt),
     Bool(DynBool),
-    /// Adopted external storage that computes only with operands of its own dtype.
+    /// A float16 or int32 tensor that computes only with operands of its own dtype.
     Storage(StorageValue),
 }
 
-/// Adopted external storage that keeps its float16 or int32 element type.
+/// A tensor that keeps its float16 or int32 element type.
 ///
-/// Storage reports its dtype, reads back exactly and computes with operands of the same dtype;
-/// Python scalars take its dtype. It never joins autograd or a captured graph, and anything that
-/// would mix it with another dtype requires an explicit `cast()`, so storage is never relabelled
-/// or converted implicitly.
+/// float16 comes from `cast()`, factories, float16 parameters, or adopted external storage;
+/// int32 only from adopted storage. Each reports its dtype, reads back exactly and computes with
+/// operands of the same dtype; Python scalars take its dtype. Neither joins autograd or a captured
+/// graph, and anything that would mix it with another dtype requires an explicit `cast()`, so it
+/// is never relabelled or converted implicitly.
 #[derive(Debug, Clone)]
 pub(super) enum StorageValue {
-    /// float16 storage.
+    /// A float16 tensor.
     Float16(DynTensor),
-    /// int32 storage.
+    /// Adopted int32 storage.
     Int32(DynInt),
 }
 
@@ -91,6 +92,33 @@ impl IntBounds {
 }
 
 impl TensorValue {
+    /// Classify a float32 or float16 tensor, such as a parameter slot's current value.
+    pub(super) fn from_float(value: DynTensor) -> Self {
+        if value.dtype() == DType::F16 {
+            Self::Storage(StorageValue::Float16(value))
+        } else {
+            Self::Float(value)
+        }
+    }
+
+    /// Return the float32 or float16 tensor of a value that may start a gradient path.
+    ///
+    /// float16 is refused with the autograd error rather than the conversion hint.
+    pub(super) fn gradient_input(self, operation: &str) -> PyResult<DynTensor> {
+        match self {
+            Self::Storage(StorageValue::Float16(_)) => Err(storage::float16_autograd(operation)),
+            other => other.float(operation),
+        }
+    }
+
+    /// Return a float32 or float16 tensor for Parameter or Buffer state.
+    pub(super) fn state_float(self, operation: &str) -> PyResult<DynTensor> {
+        match self {
+            Self::Float(value) | Self::Storage(StorageValue::Float16(value)) => Ok(value),
+            other => other.float(operation),
+        }
+    }
+
     /// Classify a float tensor handed over by a Rust embedding, keeping its dtype.
     pub(super) fn external_float(value: DynTensor) -> PyResult<Self> {
         match value.dtype() {
@@ -180,6 +208,11 @@ impl TensorValue {
                     .map(|value| (value, Some(bounds)))
                     .map_err(to_python_error)
             }
+            "float16" => {
+                // Like PyTorch, Python floats round to float32 first and then to float16.
+                let (values, shape) = parse(data, "float16", |value| value.extract::<f32>())?;
+                half_from_f32(values, shape, device).map(|value| (value, None))
+            }
             "bool" => {
                 let (values, shape) = parse(data, "bool", |value| value.extract::<bool>())?;
                 validate_allocation(&shape, DType::Bool(BoolStore::U32), device)?;
@@ -188,9 +221,7 @@ impl TensorValue {
                     .map(|value| (value, None))
                     .map_err(to_python_error)
             }
-            other => Err(PyValueError::new_err(format!(
-                "unsupported Tensor dtype {other:?}; expected 'float32', 'int64', or 'bool'"
-            ))),
+            other => Err(unsupported_dtype(other)),
         }
     }
 
@@ -203,6 +234,30 @@ impl TensorValue {
             return Ok(None);
         }
         data.py().import("numpy")?;
+        if is_float16_array(data)? {
+            if let Some(requested) = dtype
+                && requested != "float16"
+            {
+                return Err(PyTypeError::new_err(format!(
+                    "NumPy array dtype float16 must match requested Tensor dtype {requested}"
+                )));
+            }
+            // Every float16 value is exact in float32, so widening on the host loses nothing.
+            let widened = data.call_method1("astype", ("float32",))?;
+            let array = widened.extract::<PyReadonlyArrayDyn<'_, f32>>()?;
+            let array = array.as_array();
+            let mut shape = array.shape().to_vec();
+            if shape.is_empty() {
+                shape.push(1);
+            }
+            if array.is_empty() {
+                return Err(PyValueError::new_err(
+                    "Tensor data cannot contain an empty NumPy array",
+                ));
+            }
+            let values = array.iter().copied().collect::<Vec<_>>();
+            return half_from_f32(values, shape, device).map(|value| Some((value, None)));
+        }
 
         macro_rules! extract {
             ($element:ty, $dtype:literal, $kind:ident, $constructor:ident) => {
@@ -359,19 +414,25 @@ impl TensorValue {
                 "NumPy array dtype must match requested Tensor dtype {dtype}"
             ))),
             None => Err(PyTypeError::new_err(
-                "unsupported NumPy dtype; expected float32, float64, int32, int64, or bool",
+                "unsupported NumPy dtype; expected float16, float32, float64, int32, int64, or \
+                 bool",
             )),
         }
     }
 
-    pub(super) fn float_from_python(
+    /// Parse Parameter or Buffer data: float32, or float16 from a float16 NumPy array.
+    pub(super) fn state_from_python(
         data: &Bound<'_, PyAny>,
         device: &Device,
     ) -> PyResult<DynTensor> {
-        match Self::from_python(data, Some("float32"), device)?.0 {
-            Self::Float(value) => Ok(value),
-            _ => unreachable!("the float32 parser always creates a floating-point tensor"),
-        }
+        let dtype = if is_float16_array(data)? {
+            "float16"
+        } else {
+            "float32"
+        };
+        Self::from_python(data, Some(dtype), device)?
+            .0
+            .state_float("Parameter/Buffer construction")
     }
 
     pub(super) fn float(self, operation: &str) -> PyResult<DynTensor> {
@@ -436,6 +497,9 @@ impl TensorValue {
     }
 
     pub(super) fn cast(self, dtype: &str) -> PyResult<Self> {
+        if dtype == "float16" {
+            return self.into_half();
+        }
         match (self, dtype) {
             (Self::Float(value), "float32") => Ok(Self::Float(value.cast(tynx_core::DType::F32))),
             (Self::Float(value), "int64") => Ok(Self::Int(value.to_int(tynx_core::DType::I64))),
@@ -448,14 +512,14 @@ impl TensorValue {
             }
             (Self::Bool(value), "int64") => Ok(Self::Int(value.to_int(tynx_core::DType::I64))),
             (Self::Bool(value), "bool") => Ok(Self::Bool(value)),
-            (Self::Storage(StorageValue::Float16(value)), "float32") => {
-                Ok(Self::Float(value.cast(tynx_core::DType::F32)))
-            }
-            (Self::Storage(StorageValue::Float16(value)), "int64") => {
-                Ok(Self::Int(value.to_int(tynx_core::DType::I64)))
-            }
+            (Self::Storage(StorageValue::Float16(value)), "float32") => Ok(Self::Float(
+                storage::half(value)?.cast(tynx_core::DType::F32),
+            )),
+            (Self::Storage(StorageValue::Float16(value)), "int64") => Ok(Self::Int(
+                storage::half(value)?.to_int(tynx_core::DType::I64),
+            )),
             (Self::Storage(StorageValue::Float16(value)), "bool") => {
-                Ok(Self::Bool(value.to_bool()))
+                Ok(Self::Bool(storage::half(value)?.to_bool()))
             }
             (Self::Storage(StorageValue::Int32(value)), "float32") => {
                 Ok(Self::Float(value.to_float(tynx_core::DType::F32)))
@@ -467,10 +531,21 @@ impl TensorValue {
             (Self::Storage(value), dtype) if dtype == value.dtype_name() => {
                 Ok(Self::Storage(value))
             }
-            (_, other) => Err(PyValueError::new_err(format!(
-                "unsupported Tensor dtype {other:?}; expected 'float32', 'int64', or 'bool'"
-            ))),
+            (_, other) => Err(unsupported_dtype(other)),
         }
+    }
+
+    /// Convert to float16, refusing a device without half-precision kernels before any launch.
+    fn into_half(self) -> PyResult<Self> {
+        storage::ensure_half_device(&self.device())?;
+        let value = match self {
+            Self::Float(value) => value.cast(DType::F16),
+            Self::Int(value) => value.to_float(DType::F16),
+            Self::Bool(value) => value.to_float(DType::F16),
+            Self::Storage(StorageValue::Int32(value)) => value.to_float(DType::F16),
+            Self::Storage(StorageValue::Float16(value)) => value,
+        };
+        Ok(Self::Storage(StorageValue::Float16(value)))
     }
 
     pub(super) fn move_to_device(self, device: &Device) -> Self {
@@ -635,6 +710,33 @@ impl TensorValue {
             }
         }
     }
+}
+
+fn is_float16_array(data: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if !data.hasattr("__array_interface__")? || !data.hasattr("dtype")? {
+        return Ok(false);
+    }
+    Ok(data.getattr("dtype")?.str()? == "float16")
+}
+
+/// The error for a dtype Python tensors cannot be created or cast to.
+pub(super) fn unsupported_dtype(dtype: &str) -> PyErr {
+    PyValueError::new_err(format!(
+        "unsupported Tensor dtype {dtype:?}; expected 'float32', 'float16', 'int64', or 'bool'"
+    ))
+}
+
+/// Upload float32 host values as a float16 tensor, rounding to nearest even on the host.
+fn half_from_f32(values: Vec<f32>, shape: Vec<usize>, device: &Device) -> PyResult<TensorValue> {
+    validate_allocation(&shape, DType::F16, device)?;
+    storage::ensure_half_device(device)?;
+    let rank = shape.len();
+    let data = TensorData::new(values, shape)
+        .try_cast(DType::F16)
+        .map_err(|error| PyValueError::new_err(format!("float16 conversion failed: {error}")))?;
+    DynTensor::from_data(data, rank, device)
+        .map(|value| TensorValue::Storage(StorageValue::Float16(value)))
+        .map_err(to_python_error)
 }
 
 fn bool_from_data(

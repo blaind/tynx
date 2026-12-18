@@ -793,11 +793,18 @@ fn refuses_f16_compute_on_a_device_without_half_precision_kernels() {
         &context.device(),
     )
     .unwrap();
+    let floats = DynTensor::from_data(
+        TensorData::new(vec![0.5_f32, -1.0], [2]),
+        1,
+        &context.device(),
+    )
+    .unwrap();
     Python::attach(|py| {
         checked(py, {
             compute_checks(py).and_then(|checks| {
                 let half = wrap_external_tensor(py, half)?;
-                checks.call_method1("check_float16_refused", (half,))?;
+                let floats = wrap_external_tensor(py, floats)?;
+                checks.call_method1("check_float16_refused", (half, floats))?;
                 Ok(())
             })
         });

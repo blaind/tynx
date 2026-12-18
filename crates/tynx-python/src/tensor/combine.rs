@@ -7,7 +7,11 @@ use pyo3::{
 };
 use tynx_core::{DynBool, DynInt, DynTensor, MAX_RANK, Slice};
 
-use super::{PyTensor, data::TensorValue, shape, storage};
+use super::{
+    PyTensor,
+    data::{StorageValue, TensorValue},
+    shape, storage,
+};
 use crate::{
     capture::{record_combine, record_split},
     grad_mode::is_grad_enabled,
@@ -70,6 +74,29 @@ fn combine_tensors(
     let first = tensors[0].source.value();
     let tracking = is_grad_enabled();
     let result = match first {
+        TensorValue::Storage(StorageValue::Float16(_)) => {
+            // float16 joins neither autograd nor a captured graph, so nothing is recorded.
+            let inputs = tensors
+                .iter()
+                .map(|tensor| match tensor.source.value() {
+                    TensorValue::Storage(StorageValue::Float16(value)) => storage::half(value),
+                    other => Err(storage::mixed_dtypes(
+                        operation,
+                        "float16",
+                        other.dtype_name(),
+                    )),
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            let output = if stack {
+                DynTensor::stack(inputs, axis)
+            } else {
+                DynTensor::concat(inputs, axis)
+            }
+            .map_err(to_python_error)?;
+            return Ok(PyTensor::from_value(TensorValue::Storage(
+                StorageValue::Float16(output),
+            )));
+        }
         TensorValue::Storage(value) => return Err(value.unsupported(operation)),
         TensorValue::Float(_) => {
             let inputs = tensors

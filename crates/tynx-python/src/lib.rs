@@ -26,7 +26,7 @@ use nn::{
     adaptive_avg_pool2d_py, avg_pool2d_py, conv2d_py, embedding_py, grid_sample_py, max_pool2d_py,
 };
 use optimizer::{PyAdam, PyAdamW, PySgd};
-use parameter::{PyBuffer, PyParameter};
+use parameter::{PyBuffer, PyParameter, cast_state_py};
 use pyo3::{
     exceptions::{PyIndexError, PyOSError, PyRuntimeError, PyTypeError, PyValueError},
     prelude::*,
@@ -331,6 +331,7 @@ pub fn init_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(rand_like_py, module)?)?;
     module.add_function(wrap_pyfunction!(randn_like_py, module)?)?;
     module.add_function(wrap_pyfunction!(cat_py, module)?)?;
+    module.add_function(wrap_pyfunction!(cast_state_py, module)?)?;
     module.add_function(wrap_pyfunction!(stack_py, module)?)?;
     module.add_function(wrap_pyfunction!(meshgrid_py, module)?)?;
     module.add_function(wrap_pyfunction!(roll_py, module)?)?;

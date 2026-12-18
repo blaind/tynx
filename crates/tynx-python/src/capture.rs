@@ -10,6 +10,7 @@ use pyo3::{exceptions::PyRuntimeError, prelude::*, types::PyTuple};
 use tynx_capture::{
     BinaryOp, CapturedOperation, CapturedOptimizer, Graph, GraphBuilder, UnaryOp, ValueId,
 };
+use tynx_core::DType;
 use tynx_train::{ParamId, ParameterSlot};
 
 use crate::{grad_mode::is_grad_enabled, tensor::PyTensor, to_python_error};
@@ -356,6 +357,11 @@ fn trace_for(tensor: &PyTensor) -> PyResult<Option<TraceValue>> {
     let (Some(state), Some(slot)) = (active(), tensor.parameter_slot()?) else {
         return Ok(None);
     };
+    if slot.value().dtype() == DType::F16 {
+        // A captured graph computes in float32 only, so float16 state stays out of it.
+        state.unsupported("float16 Parameter or Buffer state")?;
+        return Ok(None);
+    }
     let value = state.parameter(slot)?;
     Ok(Some(TraceValue { state, value }))
 }
