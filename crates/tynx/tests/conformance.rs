@@ -336,7 +336,7 @@ fn compare_binary_random_value(reference: &Reference, value: &Value) -> Result<(
                 .all(|value| value == 0 || value == 1)
         }
         Reference::Bool(..) => {
-            bool_values(value, reference.dtype())?;
+            bool_values(value)?;
             true
         }
     };
@@ -633,9 +633,7 @@ fn compare_value(reference: &Reference, value: &Value) -> Result<(), String> {
         Reference::U64(expected, _) => {
             compare_exact(&unsigned_values(value, reference.dtype())?, expected)
         }
-        Reference::Bool(expected, _) => {
-            compare_exact(&bool_values(value, reference.dtype())?, expected)
-        }
+        Reference::Bool(expected, _) => compare_exact(&bool_values(value)?, expected),
     }
 }
 
@@ -686,16 +684,28 @@ fn unsigned_values(value: &Value, expected_dtype: DType) -> Result<Vec<u64>, Str
     }
 }
 
-fn bool_values(value: &Value, expected_dtype: DType) -> Result<Vec<bool>, String> {
+fn bool_values(value: &Value) -> Result<Vec<bool>, String> {
     match value {
-        Value::Bool(tensor) => {
-            let data = tensor.clone().into_data();
-            require_dtype(data.dtype(), expected_dtype)?;
-            Ok(data.iter::<bool>().collect())
-        }
+        Value::Bool(tensor) => stored_bools(&tensor.clone().into_data()),
         Value::Scalar(tynx::Scalar::Bool(value)) => Ok(vec![*value]),
         _ => Err("expected a boolean value".to_string()),
     }
+}
+
+// Backends store booleans as bytes or 32-bit words, so compare truth values
+// and reject any stored word other than 0 or 1.
+fn stored_bools(data: &TensorData) -> Result<Vec<bool>, String> {
+    if !matches!(data.dtype(), DType::Bool(_)) {
+        return Err(format!("dtype {:?} is not boolean", data.dtype()));
+    }
+    data.iter::<u32>()
+        .enumerate()
+        .map(|(index, word)| match word {
+            0 => Ok(false),
+            1 => Ok(true),
+            word => Err(format!("value {index}: boolean stored as {word}")),
+        })
+        .collect()
 }
 
 fn require_dtype(actual: DType, expected: DType) -> Result<(), String> {
@@ -889,6 +899,47 @@ mod tests {
 
         assert!(compare_value(&reference, &actual).is_ok());
         assert!(compare_value(&reference, &widened).is_err());
+    }
+
+    #[test]
+    fn compares_booleans_by_value_across_storage_widths() {
+        let expected = [true, false, true];
+        let words = |values: [u32; 3]| {
+            TensorData::from_bytes_vec(
+                values
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect(),
+                [3],
+                DType::Bool(BoolStore::U32),
+            )
+        };
+
+        assert_eq!(
+            stored_bools(&TensorData::new(expected.to_vec(), [3])).unwrap(),
+            expected
+        );
+        assert_eq!(stored_bools(&words([1, 0, 1])).unwrap(), expected);
+        assert_eq!(
+            stored_bools(&words([1, 0, 2])).unwrap_err(),
+            "value 2: boolean stored as 2"
+        );
+        assert!(stored_bools(&TensorData::new(vec![1_u32, 0, 1], [3])).is_err());
+    }
+
+    #[test]
+    fn compares_device_booleans_with_the_reference() {
+        let device = Device::default();
+        let reference = Reference::Bool(vec![true, false], vec![2]);
+        let matching = reference.to_value(&device).unwrap();
+        let different =
+            Value::from_tensor_data(TensorData::new(vec![true, true], [2]), 1, &device).unwrap();
+
+        assert!(compare_value(&reference, &matching).is_ok());
+        assert_eq!(
+            compare_value(&reference, &different).unwrap_err(),
+            "value 1: true != false"
+        );
     }
 
     #[test]
