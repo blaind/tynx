@@ -32,10 +32,17 @@ pub fn take_device_error() -> Option<String> {
     LAST_DEVICE_ERROR.lock().ok()?.take()
 }
 
-/// Wait for queued work and report any pending asynchronous device error.
+/// Wait for queued work and report any pending asynchronous error of that device.
+///
+/// Asynchronous errors are recorded for the process-default device only. Synchronizing another
+/// device, such as the Flex CPU device or an external engine device whose owner keeps its error
+/// callbacks, leaves a pending default-device error for the default device's next
+/// synchronization or [`take_device_error`].
 pub fn synchronize(device: &burn::tensor::Device) -> Result<()> {
     let synchronized = device.sync();
-    if let Some(error) = take_device_error() {
+    if *device == burn::tensor::Device::default()
+        && let Some(error) = take_device_error()
+    {
         return Err(TynxError::AsynchronousDevice(error));
     }
     synchronized.map_err(|error| TynxError::DeviceSynchronization(error.to_string()))
@@ -208,6 +215,8 @@ pub fn allocation_size_limit(device: &burn::tensor::Device) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, PoisonError};
+
     use super::{default_device, record_device_error, synchronize, take_device_error};
     use crate::TynxError;
 
@@ -243,14 +252,37 @@ mod tests {
         assert_eq!(tensor.into_data().try_to_vec::<f32>().unwrap(), vec![2.0]);
     }
 
+    // Serializes the tests that inject errors into the process-wide slot.
+    static INJECTED_ERRORS: Mutex<()> = Mutex::new(());
+
     #[test]
     fn asynchronous_device_errors_can_be_observed_once() {
+        let _slot = INJECTED_ERRORS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let _ = take_device_error();
         record_device_error("Out of Memory".to_string());
         record_device_error("cascading validation error".to_string());
 
         assert_eq!(
             synchronize(&default_device()),
+            Err(TynxError::AsynchronousDevice("Out of Memory".to_string()))
+        );
+        assert_eq!(take_device_error(), None);
+    }
+
+    #[cfg(any(feature = "wgpu", feature = "vulkan"))]
+    #[test]
+    fn synchronizing_another_device_leaves_the_default_device_error_pending() {
+        let _slot = INJECTED_ERRORS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _ = take_device_error();
+        record_device_error("Out of Memory".to_string());
+
+        assert_eq!(synchronize(&burn::tensor::Device::flex()), Ok(()));
+        assert_eq!(
+            synchronize(&burn::tensor::Device::default()),
             Err(TynxError::AsynchronousDevice("Out of Memory".to_string()))
         );
         assert_eq!(take_device_error(), None);
