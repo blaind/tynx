@@ -263,7 +263,7 @@ def check_mixed_dtypes(
 
 
 def check_capture(half: tynx.Tensor, ints: tynx.Tensor, floats: tynx.Tensor) -> None:
-    """Compiled functions run float16 and int32 eagerly or refuse them; capture never sees them."""
+    """Compiled functions run float16 and int32 calls eagerly or refuse them; others capture."""
 
     def double(x: tynx.Tensor) -> tynx.Tensor:
         return x * 2
@@ -279,6 +279,11 @@ def check_capture(half: tynx.Tensor, ints: tynx.Tensor, floats: tynx.Tensor) -> 
         assert compiled.compile_count == 0
         assert compiled.last_fallback_reason == f"{dtype} Tensor argument 'x'"
         assert [warning.category for warning in caught] == [RuntimeWarning]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            captured = compiled(floats)
+        assert flat(captured.tolist()) == [2 * v for v in flat(floats.tolist())]
+        assert compiled.compile_count == 1
 
         strict = tynx.compile(double, fullgraph=True)
         expected = f"cannot capture {dtype} Tensor argument 'x'"
