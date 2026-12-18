@@ -1,7 +1,7 @@
 From 68caa9910f19768dfbabf79e83a11a4f41287bf1 Mon Sep 17 00:00:00 2001
 From: Mika Vatanen <blaind@blaind.net>
 Date: Fri, 18 Dec 2026 13:00:27 +0200
-Subject: [PATCH 7/7] feat(server): release unused external storage without a
+Subject: [PATCH 7/8] feat(server): release unused external storage without a
  full cleanup
 
 An explicit memory cleanup was the only call that handed a registered

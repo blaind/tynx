@@ -1,7 +1,7 @@
 From 5fb24d94d9bfb72106616e9f70d7810e5855f824 Mon Sep 17 00:00:00 2001
 From: Mika Vatanen <blaind@blaind.net>
 Date: Fri, 18 Dec 2026 00:13:36 +0200
-Subject: [PATCH 6/7] fix(server): never offer external storage for in-place
+Subject: [PATCH 6/8] fix(server): never offer external storage for in-place
  writes
 
 A tensor library writes an operation's output over an input whose

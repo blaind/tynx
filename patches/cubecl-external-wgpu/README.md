@@ -1,16 +1,17 @@
 # CubeCL external WGPU patch series
 
-These seven patches are the reviewable source record for the CubeCL changes Tynx's
+These eight patches are the reviewable source record for the CubeCL changes Tynx's
 `external-wgpu` adapter needs: registering a buffer another wgpu user allocated
 as a CubeCL handle that operations never write their output over, releasing
-unused registrations without emptying CubeCL's own memory pools, and leaving
-the error and device-lost callbacks of a device CubeCL did not create to its
-owner. Applied in lexical order to CubeCL `v0.11.4` (`d092bd99`), they produce
-the tree of the `feat/external-wgpu-buffers-0.11` branch of
-[blaind/cubecl](https://github.com/blaind/cubecl) at `68caa991`:
+unused registrations without emptying CubeCL's own memory pools and reporting
+how many went back and how many remain, and leaving the error and device-lost
+callbacks of a device CubeCL did not create to its owner. Applied in lexical
+order to CubeCL `v0.11.4` (`d092bd99`), they produce the tree of the
+`feat/external-wgpu-buffers-0.11` branch of
+[blaind/cubecl](https://github.com/blaind/cubecl) at `75695c53`:
 
 ```text
-f2c38d376404e13264b5cab5803b3938f274f5fb
+afaab132fa2f232437a7e40f85be0f10c1d34799
 ```
 
 Tynx builds do not apply these files. The workspace `[patch.crates-io]` table
@@ -70,9 +71,13 @@ F16 and I32 work:
   and I32 only with operands of the same dtype, raising `TypeError` before any
   mixed-dtype kernel, and runs F16 only where `tynx::supports_dtype` reports
   half-precision kernels for the engine device.
-- On wasm, release adopted buffers with
-  `reclaim_unused_external_buffers_async`; the blocking form needs a device
-  wait that a browser cannot do.
+- `release_unused_external_buffers` hands back the adoptions nothing holds
+  without waiting for the device, once Tynx's work on them was submitted, and
+  reports how many went back and how many remain, or that a CubeCL graph
+  recording deferred the release. `reclaim_unused_external_buffers` waits until
+  that work has finished; on wasm use
+  `reclaim_unused_external_buffers_async` for that, since a browser cannot
+  block.
 
 Once a CubeCL release contains the external buffer API, drop the workspace
 Cargo patch and retire this directory.

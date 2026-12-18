@@ -1,0 +1,507 @@
+From 75695c5317d60df68343f97282ada2c4bebb722c Mon Sep 17 00:00:00 2001
+From: Mika Vatanen <blaind@blaind.net>
+Date: Fri, 18 Dec 2026 17:31:06 +0200
+Subject: [PATCH 8/8] feat(server): report what releasing unused external
+ storage handed back
+
+`Client::release_unused_external` returned nothing, so a caller could
+not tell a release from a no-op, nor see the registrations that stay
+held. It now returns an `ExternalRelease`: the registrations handed
+back and the ones a handle, a binding or a graph still holds, summed
+over the device's streams. `ExternalPool::release_unused` counts them,
+and the pool's explicit cleanup runs through it.
+
+A release while a stream records a graph was refused with a generic
+error that only its message told apart. It is now
+`ServerError::GraphRecording`, which says that nothing changed and that
+the call can be retried once the recording seals, so a caller that
+releases every frame can wait for the next frame instead of reporting
+a failure.
+
+The docs state that the call is device-wide: it also hands back, and
+counts, the unused registrations other code made on the same device.
+---
+ crates/cubecl-runtime/src/client.rs           | 17 ++++--
+ .../src/memory_management/base.rs             | 21 +++++++
+ crates/cubecl-runtime/src/server/base.rs      | 42 ++++++++++++--
+ .../src/memory_management/memory_manage.rs    | 38 +++++++++----
+ .../memory_pool/external_pool.rs              | 42 +++++++++-----
+ crates/cubecl-wgpu/src/compute/server.rs      | 17 +++---
+ crates/cubecl-wgpu/tests/external_buffer.rs   | 55 ++++++++++++++++---
+ 7 files changed, 178 insertions(+), 54 deletions(-)
+
+diff --git a/crates/cubecl-runtime/src/client.rs b/crates/cubecl-runtime/src/client.rs
+index 6fc7d803..f23aa0e5 100644
+--- a/crates/cubecl-runtime/src/client.rs
++++ b/crates/cubecl-runtime/src/client.rs
+@@ -3,7 +3,7 @@ use crate::{
+     id::{GraphId, KernelId},
+     kernel::CubeKernel,
+     logging::ProfileLevel,
+-    memory_management::{MemoryAllocationMode, MemoryReport, MemoryScope},
++    memory_management::{ExternalRelease, MemoryAllocationMode, MemoryReport, MemoryScope},
+     server::{
+         BufferBinding, Collective, CommunicationId, CopyDescriptor, CubeCount, Handle,
+         KernelArguments, KernelResource, MemoryLayout, MemoryLayoutDescriptor,
+@@ -1603,25 +1603,32 @@ impl Client {
+     }
+ 
+     /// Hand back every resource [registered](Self::register_external) from outside that nothing
+-    /// holds any more, on every stream, and leave the rest of the memory where it is.
++    /// holds any more, on every stream, and leave the rest of the memory where it is. Returns how
++    /// many registrations went back and how many stay.
+     ///
+     /// A [memory cleanup](Self::memory_cleanup) hands these back too, but it also empties every
+     /// pool, so the work that follows allocates its memory again. This releases external storage
+     /// alone, cheaply enough for a caller that registers buffers every frame to release them
+     /// every frame.
+     ///
++    /// The call is device-wide: it also hands back the unused registrations that other code,
++    /// such as another library, made on the same device, and counts them. Nothing holds those
++    /// either, so releasing them early is harmless.
++    ///
+     /// # Guarantees
+     ///
+     /// - Work already queued on a resource this hands back, on any stream, is submitted before
+     ///   the resource goes back, so the owner's later submissions to the same queue run after it.
++    ///   The call does not wait for that work to finish.
+     /// - A registration that a handle, a binding or a graph still holds stays registered, for a
+     ///   later call to release.
+     ///
+     /// # Errors
+     ///
+-    /// Refused while a stream records a graph, before anything is released: a recording holds
+-    /// the resources it records until it seals.
+-    pub fn release_unused_external(&self) -> Result<(), ServerError> {
++    /// [`ServerError::GraphRecording`] while a stream records a graph, before anything is
++    /// released: a recording holds the resources it records until it seals. This means "retry
++    /// later", not a failure: a caller that releases every frame tries again on the next one.
++    pub fn release_unused_external(&self) -> Result<ExternalRelease, ServerError> {
+         let stream_id = self.stream_id();
+         self.device
+             .submit_blocking(move |server| server.release_unused_external(stream_id))
+diff --git a/crates/cubecl-runtime/src/memory_management/base.rs b/crates/cubecl-runtime/src/memory_management/base.rs
+index 7f3f8841..487953ef 100644
+--- a/crates/cubecl-runtime/src/memory_management/base.rs
++++ b/crates/cubecl-runtime/src/memory_management/base.rs
+@@ -40,6 +40,27 @@ impl MemoryUsage {
+     }
+ }
+ 
++/// What a [release of unused external storage](crate::client::Client::release_unused_external)
++/// handed back, and what it left registered.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct ExternalRelease {
++    /// Registrations handed back to their owners.
++    pub released: u64,
++    /// Registrations still held by a handle, a binding or a graph, which a later release hands
++    /// back once nothing holds them.
++    pub remaining: u64,
++}
++
++impl ExternalRelease {
++    /// The combined outcome of two releases, such as those of two streams (summing them).
++    pub fn combine(&self, other: ExternalRelease) -> ExternalRelease {
++        ExternalRelease {
++            released: self.released + other.released,
++            remaining: self.remaining + other.remaining,
++        }
++    }
++}
++
+ #[derive(new)]
+ #[doc(hidden)]
+ pub struct BytesFormat {
+diff --git a/crates/cubecl-runtime/src/server/base.rs b/crates/cubecl-runtime/src/server/base.rs
+index 45a0ec34..62fb123b 100644
+--- a/crates/cubecl-runtime/src/server/base.rs
++++ b/crates/cubecl-runtime/src/server/base.rs
+@@ -9,7 +9,8 @@ use crate::{
+     kernel::CubeKernel,
+     logging::ServerLogger,
+     memory_management::{
+-        ManagedMemoryHandle, ManagedMemoryId, MemoryAllocationMode, StreamMemoryReport,
++        ExternalRelease, ManagedMemoryHandle, ManagedMemoryId, MemoryAllocationMode,
++        StreamMemoryReport,
+     },
+     poison::DevicePoison,
+     server::{BufferBinding, KernelResource},
+@@ -411,6 +412,22 @@ pub enum ServerError {
+         backtrace: BackTrace,
+     },
+ 
++    /// The call was refused because a stream of the device is recording a
++    /// graph, before it changed anything. Nothing is wrong: retry once the
++    /// recording seals. Its own variant rather than a `Generic` reason, so a
++    /// caller that repeats the call, such as a release of unused external
++    /// storage every frame, can tell "later" apart from a failure.
++    #[error(
++        "{operation} was refused while a stream records a graph; retry once the recording seals\nBacktrace:\n{backtrace}"
++    )]
++    GraphRecording {
++        /// The call that was refused.
++        operation: String,
++        /// The backtrace for this error.
++        #[cfg_attr(serializable, serde(skip))]
++        backtrace: BackTrace,
++    },
++
+     /// A handle from one service was handed to a client of another: memory
+     /// coordinates mean nothing there, so nothing was run.
+     #[error("A handle of {handle} was used on {client}\nBacktrace:\n{backtrace}")]
+@@ -580,6 +597,15 @@ impl ServerError {
+         }
+     }
+ 
++    /// The refusal of `operation` while a stream records a graph: see
++    /// [`GraphRecording`](Self::GraphRecording).
++    pub fn graph_recording(operation: impl Into<String>) -> Self {
++        Self::GraphRecording {
++            operation: operation.into(),
++            backtrace: BackTrace::capture(),
++        }
++    }
++
+     /// A graph-capture call the stream's lifecycle does not allow — a
+     /// `begin_capture` without `graph_prepare`, a second overlapping capture, a
+     /// replay of an unknown graph, or an operation a capture window cannot
+@@ -810,7 +836,8 @@ pub trait Server:
+ 
+     /// Hand back every resource [registered](ServerStorage::register_external) from outside
+     /// that nothing holds any more, on every stream of the device, and leave the rest of the
+-    /// memory as it is. `stream_id` is the caller's stream.
++    /// memory as it is. Returns how many registrations went back and how many stay, summed
++    /// over the device's streams. `stream_id` is the caller's stream.
+     ///
+     /// # Guarantees
+     ///
+@@ -824,11 +851,14 @@ pub trait Server:
+     ///
+     /// # Errors
+     ///
+-    /// Refused while a stream records a graph, before anything is released: a recording holds
+-    /// the resources it records until it seals.
+-    fn release_unused_external(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
++    /// [`ServerError::GraphRecording`] while a stream records a graph, before anything is
++    /// released: a recording holds the resources it records until it seals. Retry later.
++    fn release_unused_external(
++        &mut self,
++        stream_id: StreamId,
++    ) -> Result<ExternalRelease, ServerError> {
+         let _ = stream_id;
+-        Ok(())
++        Ok(ExternalRelease::default())
+     }
+ 
+     /// Enable collecting timestamps.
+diff --git a/crates/cubecl-server/src/memory_management/memory_manage.rs b/crates/cubecl-server/src/memory_management/memory_manage.rs
+index 4257a8ec..dfab0229 100644
+--- a/crates/cubecl-server/src/memory_management/memory_manage.rs
++++ b/crates/cubecl-server/src/memory_management/memory_manage.rs
+@@ -1,7 +1,7 @@
+ use super::{
+-    DEDICATED_POOL_POS, EXTERNAL_POOL_POS, ManagedMemoryBinding, ManagedMemoryDescriptor,
+-    ManagedMemoryHandle, MemoryAllocationMode, MemoryConfiguration, MemoryLocation,
+-    MemoryPoolsReport, PERSISTENT_POOL_POS, PageGuard,
++    DEDICATED_POOL_POS, EXTERNAL_POOL_POS, ExternalRelease, ManagedMemoryBinding,
++    ManagedMemoryDescriptor, ManagedMemoryHandle, MemoryAllocationMode, MemoryConfiguration,
++    MemoryLocation, MemoryPoolsReport, PERSISTENT_POOL_POS, PageGuard,
+     memory_pool::{DirectPool, ExternalPool, MemoryPool, PageMapping, PersistentPool},
+ };
+ use crate::{
+@@ -583,19 +583,16 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
+     }
+ 
+     /// Hand every [registered](Self::register_external) storage that nothing
+-    /// holds back to the storage, and leave every other pool as it is.
++    /// holds back to the storage, leave every other pool as it is, and return
++    /// how many registrations went back and how many stay.
+     ///
+     /// What an explicit [cleanup](Self::cleanup) does to external storage,
+     /// without emptying the pools the memory reserves from, so the next
+     /// reservations find the pages they used before.
+-    pub fn release_unused_external(&mut self, failures: &mut ErrorGraph) {
+-        self.external.cleanup(
+-            &mut self.storage,
+-            self.alloc_reserve_count,
+-            Cleanup::Explicit,
+-            failures,
+-        );
++    pub fn release_unused_external(&mut self, failures: &mut ErrorGraph) -> ExternalRelease {
++        let outcome = self.external.release_unused(&mut self.storage, failures);
+         self.storage.flush();
++        outcome
+     }
+ 
+     /// Fetch the storage used by the memory manager.
+@@ -1018,8 +1015,15 @@ mod tests {
+         let reserved = managed_bytes_reserved(&memory);
+         assert!(reserved > one_page, "the freed allocation keeps a page");
+ 
+-        memory.release_unused_external(&mut failures);
++        let outcome = memory.release_unused_external(&mut failures);
+ 
++        assert_eq!(
++            outcome,
++            ExternalRelease {
++                released: 1,
++                remaining: 2
++            }
++        );
+         assert_eq!(
+             memory.storage().returned,
+             [unused_id],
+@@ -1033,6 +1037,16 @@ mod tests {
+         assert!(memory.get_storage(held.clone().binding()).is_ok());
+         assert!(memory.get_storage(bound.clone()).is_ok());
+ 
++        // Nothing more to release while the handle and the binding hold theirs.
++        assert_eq!(
++            memory.release_unused_external(&mut failures),
++            ExternalRelease {
++                released: 0,
++                remaining: 2
++            }
++        );
++        assert_eq!(memory.storage().returned.len(), 1);
++
+         // An explicit cleanup releases external storage too, and also the free page.
+         drop((held, bound));
+         memory.cleanup(Cleanup::Explicit, &mut failures);
+diff --git a/crates/cubecl-server/src/memory_management/memory_pool/external_pool.rs b/crates/cubecl-server/src/memory_management/memory_pool/external_pool.rs
+index 5709820a..27f9ef5e 100644
+--- a/crates/cubecl-server/src/memory_management/memory_pool/external_pool.rs
++++ b/crates/cubecl-server/src/memory_management/memory_pool/external_pool.rs
+@@ -1,6 +1,7 @@
+ use super::{ManagedMemoryBinding, ManagedMemoryHandle, MemoryPool, PageMapping, Slice};
+ use crate::memory_management::{
+-    Cleanup, ErrorGraph, MemoryLocation, MemoryPoolKind, MemoryPoolReport, MemoryUsage, PageGuard,
++    Cleanup, ErrorGraph, ExternalRelease, MemoryLocation, MemoryPoolKind, MemoryPoolReport,
++    MemoryUsage, PageGuard,
+ };
+ use crate::server::IoError;
+ use crate::storage::{ComputeStorage, StorageHandle};
+@@ -70,6 +71,30 @@ impl ExternalPool {
+         handle
+     }
+ 
++    /// Hand every slice nothing holds back to the storage, which is what an
++    /// explicit cleanup does, and count the slices handed back and the ones
++    /// that stay.
++    pub fn release_unused<Storage: ComputeStorage>(
++        &mut self,
++        storage: &mut Storage,
++        failures: &mut ErrorGraph,
++    ) -> ExternalRelease {
++        let mut outcome = ExternalRelease::default();
++        for (index, entry) in self.slices.iter_mut().enumerate() {
++            let Some(slice) = entry else { continue };
++            if !slice.is_free() {
++                outcome.remaining += 1;
++                continue;
++            }
++            storage.dealloc(slice.storage.id);
++            slice.tainted.clear(failures);
++            *entry = None;
++            self.vacant.push(index);
++            outcome.released += 1;
++        }
++        outcome
++    }
++
+     /// A structured snapshot of the pool: shape, usage, high-water marks.
+     pub(crate) fn report(&self) -> MemoryPoolReport {
+         MemoryPoolReport {
+@@ -184,19 +209,8 @@ impl MemoryPool for ExternalPool {
+         cleanup: Cleanup,
+         failures: &mut ErrorGraph,
+     ) {
+-        if cleanup == Cleanup::Periodic {
+-            return;
+-        }
+-
+-        for (index, entry) in self.slices.iter_mut().enumerate() {
+-            let Some(slice) = entry else { continue };
+-            if !slice.is_free() {
+-                continue;
+-            }
+-            storage.dealloc(slice.storage.id);
+-            slice.tainted.clear(failures);
+-            *entry = None;
+-            self.vacant.push(index);
++        if cleanup == Cleanup::Explicit {
++            self.release_unused(storage, failures);
+         }
+     }
+ }
+diff --git a/crates/cubecl-wgpu/src/compute/server.rs b/crates/cubecl-wgpu/src/compute/server.rs
+index da9ffaa6..1442c102 100644
+--- a/crates/cubecl-wgpu/src/compute/server.rs
++++ b/crates/cubecl-wgpu/src/compute/server.rs
+@@ -37,7 +37,7 @@ use cubecl_server::compiler::CompilationRecording;
+ #[cfg(feature = "spirv")]
+ use cubecl_server::compiler::{KernelCacheKey, compilation_store, store_compiled};
+ use cubecl_server::memory_management::{
+-    ManagedMemoryHandle, SharedMemoryBindings, StreamMemoryReport,
++    ExternalRelease, ManagedMemoryHandle, SharedMemoryBindings, StreamMemoryReport,
+     relocation::{RelocatingStreams, RelocationReason},
+ };
+ use cubecl_server::{
+@@ -725,7 +725,10 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
+         self.scheduler.relocating(stream_id).reclaim()
+     }
+ 
+-    fn release_unused_external(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
++    fn release_unused_external(
++        &mut self,
++        stream_id: StreamId,
++    ) -> Result<ExternalRelease, ServerError> {
+         // A recording holds the resources it records without a binding the pool can see, so a
+         // release under it would hand back a buffer the graph still uses. Refuse before anything
+         // runs, so a refused call changes nothing.
+@@ -736,20 +739,18 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
+             .device()
+             .any_recording()
+         {
+-            return Err(ServerError::graph_state(
+-                "release_unused_external: a stream is recording a graph, which holds the \
+-                 external storage it records until it seals",
+-            ));
++            return Err(ServerError::graph_recording("release_unused_external"));
+         }
+         // Any stream's queued tasks may hold a registration. Run and submit them all, so none
+         // still holds it and its work reaches the queue before the owner gets it back.
+         self.scheduler.flush_all();
+         let stream_ids: Vec<_> = self.scheduler.stream_ids().collect();
++        let mut outcome = ExternalRelease::default();
+         for stream_id in stream_ids {
+             let (stream, failures) = self.scheduler.stream_and_failures(&stream_id);
+-            stream.memory.release_unused_external(failures);
++            outcome = outcome.combine(stream.memory.release_unused_external(failures));
+         }
+-        Ok(())
++        Ok(outcome)
+     }
+ 
+     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
+diff --git a/crates/cubecl-wgpu/tests/external_buffer.rs b/crates/cubecl-wgpu/tests/external_buffer.rs
+index 50ebba68..63a38fe1 100644
+--- a/crates/cubecl-wgpu/tests/external_buffer.rs
++++ b/crates/cubecl-wgpu/tests/external_buffer.rs
+@@ -13,7 +13,7 @@ use cubecl_core::prelude::*;
+ use cubecl_core::server::Handle;
+ use cubecl_environment::future::block_on;
+ use cubecl_server::client::Client;
+-use cubecl_server::memory_management::{MemoryPoolReport, MemoryScope};
++use cubecl_server::memory_management::{ExternalRelease, MemoryPoolReport, MemoryScope};
+ use cubecl_server::runtime::Runtime;
+ use cubecl_server::server::{IoError, ServerError};
+ use cubecl_wgpu::{
+@@ -405,9 +405,16 @@ fn releasing_unused_registrations_leaves_the_pools_alone() {
+     double_in_place(&client, &kept_handle);
+     drop(handle);
+ 
+-    client
++    let outcome = client
+         .release_unused_external()
+         .expect("nothing records a graph");
++    assert_eq!(
++        outcome,
++        ExternalRelease {
++            released: 1,
++            remaining: 1
++        }
++    );
+     assert!(
+         released_claim.upgrade().is_none(),
+         "nothing held the registration"
+@@ -438,14 +445,26 @@ fn releasing_unused_registrations_leaves_the_pools_alone() {
+     assert_eq!(f32::from_bytes(&read), doubled.as_slice());
+ 
+     drop(kept_handle);
+-    client
++    let outcome = client
+         .release_unused_external()
+         .expect("nothing records a graph");
++    assert_eq!(
++        outcome,
++        ExternalRelease {
++            released: 1,
++            remaining: 0
++        }
++    );
+     assert!(
+         kept_claim.upgrade().is_none(),
+         "released once its handle went"
+     );
+     assert_eq!(external_pool(&client).pages, 0);
++    assert_eq!(
++        client.release_unused_external().expect("nothing records"),
++        ExternalRelease::default(),
++        "each registration goes back once"
++    );
+     assert_eq!(kept.read(setup), doubled, "the owner's data, in place");
+ 
+     client.memory_cleanup().unwrap();
+@@ -455,8 +474,9 @@ fn releasing_unused_registrations_leaves_the_pools_alone() {
+     );
+ }
+ 
+-/// A graph holds the registrations it recorded. A release while it records is refused and hands
+-/// back nothing, and once sealed, the graph keeps its registration until it is dropped.
++/// A graph holds the registrations it recorded. A release while it records is refused as "retry
++/// later" and hands back nothing, and once sealed, the graph keeps its registration until it is
++/// dropped.
+ #[test]
+ fn a_graph_keeps_its_registration_until_dropped() {
+     let (setup, device) = runtime();
+@@ -489,8 +509,10 @@ fn a_graph_keeps_its_registration_until_dropped() {
+     double_in_place(&client, &handle);
+     let refused = client.release_unused_external();
+     let graph = client.stop_capture().expect("the recording seals");
+-    let reason = refused.expect_err("refused while recording").to_string();
+-    assert!(reason.contains("recording a graph"), "{reason}");
++    assert!(
++        matches!(refused, Err(ServerError::GraphRecording { .. })),
++        "{refused:?}"
++    );
+     assert!(
+         unused_claim.upgrade().is_some(),
+         "a refused release hands nothing back"
+@@ -501,9 +523,17 @@ fn a_graph_keeps_its_registration_until_dropped() {
+     assert_eq!(f32::from_bytes(&read), quadrupled.as_slice());
+ 
+     drop(handle);
+-    client
++    let outcome = client
+         .release_unused_external()
+         .expect("nothing records a graph");
++    assert_eq!(
++        outcome,
++        ExternalRelease {
++            released: 1,
++            remaining: 1
++        },
++        "the retry hands back what the refusal kept"
++    );
+     assert!(unused_claim.upgrade().is_none(), "nothing held it");
+     assert!(
+         recorded_claim.upgrade().is_some(),
+@@ -511,9 +541,16 @@ fn a_graph_keeps_its_registration_until_dropped() {
+     );
+ 
+     drop(graph);
+-    client
++    let outcome = client
+         .release_unused_external()
+         .expect("nothing records a graph");
++    assert_eq!(
++        outcome,
++        ExternalRelease {
++            released: 1,
++            remaining: 0
++        }
++    );
+     assert!(
+         recorded_claim.upgrade().is_none(),
+         "released once the graph went"
