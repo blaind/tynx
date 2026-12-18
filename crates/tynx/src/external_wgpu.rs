@@ -16,7 +16,7 @@ use burn_fusion::{Fusion, FusionTensor, NoOp, get_client, stream::StreamId};
 use burn_ir::{BackendIr, InitOperationIr, OperationIr};
 use cubecl::{
     ir::{ElemType, FloatKind, IntKind},
-    server::Handle,
+    server::{Handle, ServerError},
     wgpu::{
         AutoCompiler, RuntimeOptions, WgpuDevice, WgpuDeviceKind, WgpuResource, WgpuServer,
         WgpuSetup,
@@ -136,6 +136,27 @@ impl Debug for Registrations {
     }
 }
 
+/// What [`ExternalWgpuContext::release_unused_external_buffers`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum ExternalBufferRelease {
+    /// CubeCL handed back every adopted buffer that nothing held.
+    ///
+    /// The counts cover the context's CubeCL device. Tynx registers that device for the context
+    /// alone, so they count its adoptions unless other code registers external buffers on it.
+    Released {
+        /// Registrations this call handed back to their owners.
+        released: u64,
+        /// Registrations still held, which a later call hands back once nothing holds them. A
+        /// count that keeps growing means a program keeps tensors or tapes of its adoptions.
+        remaining: u64,
+    },
+    /// Nothing was released, because a CubeCL stream on the device was recording a graph, which
+    /// holds the buffers it records until it seals. Nothing went wrong: call again later, such as
+    /// at the next transaction boundary.
+    Deferred,
+}
+
 /// Whether an adoption may write into the external buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Adoption {
@@ -232,9 +253,11 @@ impl Debug for ExternalWgpuBuffer {
 /// - **Offsets and bindings.** Every view starts at a multiple of [`Self::offset_alignment`] and
 ///   binds its logical length rounded up to whole 32-bit words. The rounded binding must lie
 ///   inside the buffer and fit [`Self::max_binding_bytes`]; adoption refuses it otherwise.
-/// - **Release.** Adopted buffers return to their owners at
-///   [`Self::reclaim_unused_external_buffers`], or its asynchronous form on wasm, once no tensor
-///   reaches them.
+/// - **Release.** Adopted buffers return to their owners once no tensor reaches them, at
+///   [`Self::release_unused_external_buffers`], which does not wait for the device and hands a
+///   buffer back once Tynx's work on it was *submitted*, or at
+///   [`Self::reclaim_unused_external_buffers`] (asynchronous on wasm), which waits until that
+///   work has *finished*.
 /// - **WebGPU.** On wasm the engine device needs `timestamp-query`; see [`Self::from_wgpu_setup`].
 #[derive(Debug, Clone)]
 pub struct ExternalWgpuContext {
@@ -427,29 +450,83 @@ impl ExternalWgpuContext {
         self.device.clone().autodiff()
     }
 
-    /// Release external allocations whose Tynx handles and queued bindings are no longer live.
+    /// Hand adopted buffers that nothing holds any longer back to their owners, without waiting
+    /// for the device.
+    ///
+    /// Runs the operations fusion has queued on this thread, including tensor drops, has CubeCL
+    /// submit the work queued on each of its streams and release the external registrations
+    /// that nothing holds, and returns. It does not wait for submitted work to finish, so a host
+    /// can call it at every transaction boundary while the GPU is busy, on wasm too. Running the
+    /// queued operations costs host time for the work they encode, and CubeCL's submission
+    /// throttling, which applies to every CubeCL submit, can wait for an older submission when
+    /// very many kernels are queued. Like the blocking form, it releases those registrations and
+    /// nothing else, each owner exactly once, and it is allowed after retirement.
+    ///
+    /// # Submitted, not finished
+    ///
+    /// A buffer goes back once the Tynx work that uses it has been *submitted* to the engine's
+    /// queue, not once that work has *finished*. The owner may reuse it at once through the same
+    /// [`wgpu::Queue`], where submission order runs the owner's later work after Tynx's, or
+    /// through a wgpu operation that waits for in-flight use, such as mapping the buffer. Any
+    /// other use must first wait for the device; [`Self::reclaim_unused_external_buffers`] does
+    /// that wait and hands buffers back only once their work has *finished*.
+    ///
+    /// # What stays registered
+    ///
+    /// A buffer that a live tensor, a derived tensor or an autodiff tape still reaches stays
+    /// registered. So does one whose tensor was dropped on another thread while the drop is still
+    /// queued on that thread's fusion stream, one read to the host lazily (see
+    /// [`Self::reclaim_unused_external_buffers`]), and one CubeCL keeps for work it shares between
+    /// its streams until the GPU has finished that work. A later call releases them.
+    ///
+    /// # Outcome
+    ///
+    /// [`ExternalBufferRelease::Released`] counts the registrations handed back and those that
+    /// remain. [`ExternalBufferRelease::Deferred`] means that a CubeCL stream on the device was
+    /// recording a graph: nothing was released, and a later call retries.
+    ///
+    /// # Errors
+    ///
+    /// Fails when fusion cannot run the queued operations or CubeCL's release fails. It does not
+    /// report asynchronous device errors, which surface at the next synchronization.
+    pub fn release_unused_external_buffers(&self) -> Result<ExternalBufferRelease> {
+        self.run_queued_operations()?;
+        self.release_unused_registrations()
+    }
+
+    /// Release external allocations whose Tynx handles and queued bindings are no longer live,
+    /// once the work that used them has finished.
     ///
     /// CubeCL keeps external registrations out of its reusable allocation pools and hands one
-    /// back only when asked, once no handle reaches it, so this is the call that returns adopted
-    /// buffers to their owners. It releases those registrations and nothing else: CubeCL's own
-    /// pools and caches keep their memory, so the work after a reclaim does not allocate again,
-    /// and a host may reclaim every frame. Calling it at an engine transaction boundary lets the
-    /// external owner recycle completed slots. Each owner is released exactly once. This is the
-    /// only context operation intentionally allowed after retirement. Live tensors and autodiff
-    /// tapes remain retained. So does a tensor dropped on another thread while its drop is still
-    /// queued on that thread's fusion stream, and host data read from an adopted tensor with no
-    /// kernel in between (`into_data` of the tensor itself or of a view), which Burn copies from
-    /// the buffer lazily until the data is dropped. A later reclaim releases them.
+    /// back only when asked, once no handle reaches it. This call waits for the device before
+    /// and after the release, so an owner gets back buffers that no Tynx work still uses: the
+    /// work has *finished*, not only been submitted. Use it for shutdown, for retirement and
+    /// wherever the owner needs that; a host that reclaims every transaction should call
+    /// [`Self::release_unused_external_buffers`], which does not wait for the device.
+    ///
+    /// It releases those registrations and nothing else: CubeCL's own pools and caches keep their
+    /// memory, so the work after a reclaim does not allocate again. Each owner is released
+    /// exactly once. The reclaims are the only context operations intentionally allowed after
+    /// retirement. Live tensors and autodiff tapes remain retained. So does a tensor dropped on
+    /// another thread while its drop is still queued on that thread's fusion stream, and host
+    /// data read from an adopted tensor with no kernel in between (`into_data` of the tensor
+    /// itself or of a view), which Burn copies from the buffer lazily until the data is dropped.
+    /// A later reclaim releases them.
     /// If the adapter is actually lost, synchronization may return a visible device error; the
     /// integration must still drop the old context after dropping its tensors and tapes.
     ///
     /// This blocks on the device. On wasm, where a browser cannot block, use
     /// [`Self::reclaim_unused_external_buffers_async`].
+    ///
+    /// # Errors
+    ///
+    /// Besides device errors, fails without releasing anything while a CubeCL stream on the
+    /// device records a graph; reclaim again once it seals.
     pub fn reclaim_unused_external_buffers(&self) -> Result<()> {
         // Complete queued bindings before asking CubeCL which external registrations are unused.
         // Releasing first leaves the just-submitted binding live until a later reclaim.
         crate::synchronize(&self.device)?;
-        self.release_unused_registrations()?;
+        require_released(self.release_unused_registrations()?)?;
         // CubeCL submits the work other threads queued on a buffer before handing it back. Wait
         // for that work too, so owners get back buffers that no Tynx work still uses.
         crate::synchronize(&self.device)
@@ -462,29 +539,44 @@ impl ExternalWgpuContext {
     /// then awaits the device instead of waiting for it.
     pub async fn reclaim_unused_external_buffers_async(&self) -> Result<()> {
         self.synchronize_async().await?;
-        self.release_unused_registrations()?;
+        require_released(self.release_unused_registrations()?)?;
         self.synchronize_async().await
     }
 
-    /// Forget the registrations no tensor reaches, then hand their buffers back.
+    /// Hand back the registrations nothing holds, then forget them.
     ///
-    /// The caller has synchronized, which also processed the drops of fused tensors, so a
-    /// registration that no tensor reaches is now held only by CubeCL's memory pool. CubeCL's
-    /// release hands back those registrations alone and leaves its other memory as it is.
-    fn release_unused_registrations(&self) -> Result<()> {
+    /// CubeCL runs the tasks still queued on its streams first, so a registration whose last
+    /// binding was one of them goes back too. Its release hands back those registrations alone
+    /// and leaves its other memory as it is.
+    fn release_unused_registrations(&self) -> Result<ExternalBufferRelease> {
+        let released = runtime_client(&self.runtime_device).release_unused_external();
+        // After the release, so the records of registrations it just handed back go too.
         self.registrations.release_unused();
-        runtime_client(&self.runtime_device)
-            .release_unused_external()
-            .map_err(|error| external_error(format!("CubeCL external release failed: {error}")))
+        match released {
+            Ok(released) => Ok(ExternalBufferRelease::Released {
+                released: released.released,
+                remaining: released.remaining,
+            }),
+            Err(ServerError::GraphRecording { .. }) => Ok(ExternalBufferRelease::Deferred),
+            Err(error) => Err(external_error(format!(
+                "CubeCL external release failed: {error}"
+            ))),
+        }
+    }
+
+    /// Run the operations fusion has queued on this thread's stream, including tensor drops,
+    /// without waiting for the device to execute them.
+    fn run_queued_operations(&self) -> Result<()> {
+        let device = cubecl::Device::from(self.runtime_device.clone());
+        get_client::<CubeBackend>(&device)
+            .try_sync(|| ())
+            .map_err(|error| TynxError::DeviceSynchronization(format!("{error:?}")))
     }
 
     /// Run the operations fusion has queued on this thread's stream, including tensor drops, and
     /// await the device's completion of all submitted work.
     async fn synchronize_async(&self) -> Result<()> {
-        let device = cubecl::Device::from(self.runtime_device.clone());
-        get_client::<CubeBackend>(&device)
-            .try_sync(|| ())
-            .map_err(|error| TynxError::DeviceSynchronization(format!("{error:?}")))?;
+        self.run_queued_operations()?;
         let synchronized = runtime_client(&self.runtime_device).sync().await;
         if let Some(error) = crate::take_device_error() {
             return Err(TynxError::AsynchronousDevice(error));
@@ -1006,11 +1098,27 @@ fn external_error(message: impl Into<String>) -> TynxError {
     TynxError::ExternalTensor(message.into())
 }
 
+/// Refuse a deferred release where the caller needs the buffers back now.
+fn require_released(outcome: ExternalBufferRelease) -> Result<()> {
+    match outcome {
+        ExternalBufferRelease::Released { .. } => Ok(()),
+        ExternalBufferRelease::Deferred => Err(external_error(
+            "CubeCL external release deferred: a stream on the device is recording a graph, \
+             which holds the buffers it records until it seals; reclaim again once it does",
+        )),
+    }
+}
+
 #[cfg(all(test, feature = "wgpu"))]
 mod tests {
-    use std::sync::{
-        Weak,
-        atomic::{AtomicUsize, Ordering},
+    use std::{
+        sync::{
+            Weak,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread,
+        time::{Duration, Instant},
     };
 
     use burn::backend::Wgpu;
@@ -2588,6 +2696,307 @@ mod tests {
         );
 
         gpu.context.reclaim_unused_external_buffers().unwrap();
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+        assert_eq!(gpu.read(&input.buffer), input.contents);
+    }
+
+    /// The non-waiting release keeps an adoption a derived tensor still reaches and counts it as
+    /// remaining, then hands it back on a later call once the tensor is gone. Each owner goes back
+    /// once.
+    #[test]
+    fn releases_a_held_adoption_on_a_later_call() {
+        let (context, buffer) = context_and_buffer();
+        let view = TypedView::read_only(DType::F32, 16, vec![4]);
+        let (held_owner, held, held_releases) = recycling_owner();
+        let (unused_owner, unused, unused_releases) = recycling_owner();
+        let derived = context
+            .adopt_f32(typed_descriptor(
+                &context,
+                buffer.clone(),
+                view.clone(),
+                held_owner,
+            ))
+            .unwrap()
+            .reshape(vec![2, 2])
+            .unwrap();
+        drop(
+            context
+                .adopt_f32(typed_descriptor(&context, buffer, view, unused_owner))
+                .unwrap(),
+        );
+
+        assert_eq!(
+            context.release_unused_external_buffers().unwrap(),
+            ExternalBufferRelease::Released {
+                released: 1,
+                remaining: 1
+            }
+        );
+        assert!(unused.upgrade().is_none());
+        assert!(held.upgrade().is_some(), "the derived tensor holds it");
+        assert_eq!(
+            context.release_unused_external_buffers().unwrap(),
+            ExternalBufferRelease::Released {
+                released: 0,
+                remaining: 1
+            }
+        );
+        assert_eq!(context.registrations.len(), 1);
+
+        drop(derived);
+        assert_eq!(
+            context.release_unused_external_buffers().unwrap(),
+            ExternalBufferRelease::Released {
+                released: 1,
+                remaining: 0
+            }
+        );
+        assert!(held.upgrade().is_none());
+        assert_eq!(
+            context.release_unused_external_buffers().unwrap(),
+            ExternalBufferRelease::Released {
+                released: 0,
+                remaining: 0
+            }
+        );
+        assert_eq!(held_releases.load(Ordering::SeqCst), 1);
+        assert_eq!(unused_releases.load(Ordering::SeqCst), 1);
+        assert_eq!(context.registrations.len(), 0);
+    }
+
+    /// One GPU thread stepping a counter, to keep the queue busy for as long as a test needs.
+    struct BusyWork {
+        pipeline: wgpu::ComputePipeline,
+        bind_group: wgpu::BindGroup,
+        state: wgpu::Buffer,
+    }
+
+    const BUSY_SHADER: &str = "
+        @group(0) @binding(0) var<storage, read_write> state: array<u32, 2>;
+
+        @compute @workgroup_size(1)
+        fn main() {
+            let steps = state[0];
+            var value = state[1];
+            for (var step = 0u; step < steps; step++) {
+                value = value * 1664525u + 1013904223u;
+            }
+            state[1] = value;
+        }
+    ";
+
+    impl BusyWork {
+        fn new(gpu: &Executing) -> Self {
+            let module = gpu
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("Tynx busy work"),
+                    source: wgpu::ShaderSource::Wgsl(BUSY_SHADER.into()),
+                });
+            let pipeline = gpu
+                .device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("Tynx busy work"),
+                    layout: None,
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                });
+            let state = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Tynx busy work state"),
+                size: 8,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Tynx busy work"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: state.as_entire_binding(),
+                }],
+            });
+            Self {
+                pipeline,
+                bind_group,
+                state,
+            }
+        }
+
+        /// Submit `steps` steps to the queue without waiting for them.
+        fn submit(&self, gpu: &Executing, steps: u32) {
+            gpu.queue.write_buffer(&self.state, 0, &steps.to_ne_bytes());
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            gpu.queue.submit([encoder.finish()]);
+        }
+
+        /// The number of steps that keeps this device busy for at least `duration`.
+        fn steps_lasting(&self, gpu: &Executing, duration: Duration) -> u32 {
+            let mut steps = 1 << 20;
+            loop {
+                let start = Instant::now();
+                self.submit(gpu, steps);
+                gpu.device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .unwrap();
+                if start.elapsed() >= duration || steps >= 1 << 30 {
+                    return steps;
+                }
+                steps *= 2;
+            }
+        }
+    }
+
+    /// The non-waiting release hands back an unused adoption while the queue still runs work
+    /// submitted before it, so it returned without waiting for the device. The owner may reuse
+    /// the buffer through the same queue at once: Tynx's submitted read still sees the values it
+    /// was adopted with. The blocking form, by contrast, returns with the queue empty.
+    #[test]
+    fn releases_without_waiting_for_the_device() {
+        let Some(gpu) = Executing::new("external WGPU non-waiting release test") else {
+            return;
+        };
+        let busy = BusyWork::new(&gpu);
+        // Far longer than the release takes, so the queue is still busy when it returns.
+        let steps = busy.steps_lasting(&gpu, Duration::from_millis(200));
+        let (owner, weak, releases) = recycling_owner();
+        let input = gpu.input(
+            DType::F32,
+            ExternalAccess::ReadOnly,
+            &f32_bytes(&FLOAT_INPUT),
+            FLOAT_INPUT.len(),
+        );
+        let adopted = gpu
+            .context
+            .adopt_f32(typed_descriptor(
+                &gpu.context,
+                input.buffer.clone(),
+                input.view.clone(),
+                owner,
+            ))
+            .unwrap();
+        let expected = FLOAT_INPUT.map(|value| value * 2.0);
+        // Compile the kernel first, so the release only submits it.
+        assert_eq!(
+            adopted
+                .clone()
+                .mul_scalar(2.0)
+                .into_data()
+                .iter::<f32>()
+                .collect::<Vec<_>>(),
+            expected
+        );
+
+        busy.submit(&gpu, steps);
+        let doubled = adopted.mul_scalar(2.0);
+        let release = gpu.context.release_unused_external_buffers().unwrap();
+        let status = gpu.device.poll(wgpu::PollType::Poll).unwrap();
+        assert!(
+            !status.is_queue_empty(),
+            "the release waited for the queue to empty"
+        );
+        assert_eq!(
+            release,
+            ExternalBufferRelease::Released {
+                released: 1,
+                remaining: 0
+            }
+        );
+        assert!(weak.upgrade().is_none());
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+
+        let reused = [0.0_f32; FLOAT_INPUT.len()];
+        gpu.queue
+            .write_buffer(&input.buffer, input.view.offset, &f32_bytes(&reused));
+        gpu.queue.submit([]);
+        assert_eq!(
+            doubled.into_data().iter::<f32>().collect::<Vec<_>>(),
+            expected,
+            "Tynx's read ran before the owner's later write on the same queue"
+        );
+        let start = usize::try_from(input.view.offset).unwrap();
+        let mut contents = input.contents.clone();
+        contents[start..start + reused.len() * 4].copy_from_slice(&f32_bytes(&reused));
+        assert_eq!(gpu.read(&input.buffer), contents);
+
+        busy.submit(&gpu, steps);
+        gpu.context.reclaim_unused_external_buffers().unwrap();
+        let status = gpu.device.poll(wgpu::PollType::Poll).unwrap();
+        assert!(
+            status.is_queue_empty(),
+            "the blocking reclaim waits for the device"
+        );
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+    }
+
+    /// While a CubeCL stream records a graph, the non-waiting release is deferred rather than
+    /// failed and hands nothing back. A call after the recording seals releases the adoption.
+    #[test]
+    fn defers_the_release_while_a_stream_records_a_graph() {
+        let Some(gpu) = Executing::new("external WGPU deferred release test") else {
+            return;
+        };
+        let (owner, weak, releases) = recycling_owner();
+        let input = gpu.input(
+            DType::F32,
+            ExternalAccess::ReadOnly,
+            &f32_bytes(&FLOAT_INPUT),
+            FLOAT_INPUT.len(),
+        );
+        drop(
+            gpu.context
+                .adopt_f32(typed_descriptor(
+                    &gpu.context,
+                    input.buffer.clone(),
+                    input.view.clone(),
+                    owner,
+                ))
+                .unwrap(),
+        );
+
+        let context = &gpu.context;
+        thread::scope(|scope| {
+            let (recording, recording_started) = mpsc::channel();
+            let (seal, sealed) = mpsc::channel::<()>();
+            // Its own thread, so the recording is on a CubeCL stream of its own.
+            let recorder = scope.spawn(move || {
+                let client = runtime_client(&context.runtime_device);
+                client.graph_prepare().unwrap();
+                client.start_capture().unwrap();
+                recording.send(()).unwrap();
+                sealed.recv().unwrap();
+                client.stop_capture()
+            });
+            recording_started.recv().unwrap();
+            assert_eq!(
+                context.release_unused_external_buffers().unwrap(),
+                ExternalBufferRelease::Deferred
+            );
+            assert!(
+                weak.upgrade().is_some(),
+                "a deferred release hands nothing back"
+            );
+            seal.send(()).unwrap();
+            drop(recorder.join().unwrap().unwrap());
+        });
+
+        assert_eq!(
+            gpu.context.release_unused_external_buffers().unwrap(),
+            ExternalBufferRelease::Released {
+                released: 1,
+                remaining: 0
+            }
+        );
+        assert!(weak.upgrade().is_none());
         assert_eq!(releases.load(Ordering::SeqCst), 1);
         assert_eq!(gpu.read(&input.buffer), input.contents);
     }
