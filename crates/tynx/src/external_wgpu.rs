@@ -422,16 +422,17 @@ impl ExternalWgpuContext {
 
     /// Release external allocations whose Tynx handles and queued bindings are no longer live.
     ///
-    /// CubeCL deliberately keeps external registrations out of its reusable allocation pools and
-    /// releases one only at a memory cleanup once no handle reaches it, so this is the call that
-    /// returns adopted buffers to their owners. Calling it at an engine
-    /// transaction boundary lets the external owner recycle completed slots. Each owner is
-    /// released exactly once. This is the only context operation intentionally allowed after
-    /// retirement. Live tensors and autodiff tapes remain retained. So does a tensor dropped on
-    /// another thread while its drop is still queued on that thread's fusion stream, and host
-    /// data read from an adopted tensor with no kernel in between (`into_data` of the tensor
-    /// itself or of a view), which Burn copies from the buffer lazily until the data is dropped.
-    /// A later reclaim releases them.
+    /// CubeCL keeps external registrations out of its reusable allocation pools and hands one
+    /// back only when asked, once no handle reaches it, so this is the call that returns adopted
+    /// buffers to their owners. It releases those registrations and nothing else: CubeCL's own
+    /// pools and caches keep their memory, so the work after a reclaim does not allocate again,
+    /// and a host may reclaim every frame. Calling it at an engine transaction boundary lets the
+    /// external owner recycle completed slots. Each owner is released exactly once. This is the
+    /// only context operation intentionally allowed after retirement. Live tensors and autodiff
+    /// tapes remain retained. So does a tensor dropped on another thread while its drop is still
+    /// queued on that thread's fusion stream, and host data read from an adopted tensor with no
+    /// kernel in between (`into_data` of the tensor itself or of a view), which Burn copies from
+    /// the buffer lazily until the data is dropped. A later reclaim releases them.
     /// If the adapter is actually lost, synchronization may return a visible device error; the
     /// integration must still drop the old context after dropping its tensors and tapes.
     ///
@@ -439,11 +440,11 @@ impl ExternalWgpuContext {
     /// [`Self::reclaim_unused_external_buffers_async`].
     pub fn reclaim_unused_external_buffers(&self) -> Result<()> {
         // Complete queued bindings before asking CubeCL which external registrations are unused.
-        // Cleaning first leaves the just-submitted binding live until an unrelated later cleanup.
+        // Releasing first leaves the just-submitted binding live until a later reclaim.
         crate::synchronize(&self.device)?;
         self.release_unused_registrations()?;
-        // Process the allocator release queued by cleanup so external owners observe reclamation
-        // before this explicit transaction boundary returns.
+        // CubeCL submits the work other threads queued on a buffer before handing it back. Wait
+        // for that work too, so owners get back buffers that no Tynx work still uses.
         crate::synchronize(&self.device)
     }
 
@@ -461,12 +462,13 @@ impl ExternalWgpuContext {
     /// Forget the registrations no tensor reaches, then hand their buffers back.
     ///
     /// The caller has synchronized, which also processed the drops of fused tensors, so a
-    /// registration that no tensor reaches is now held only by CubeCL's memory pool.
+    /// registration that no tensor reaches is now held only by CubeCL's memory pool. CubeCL's
+    /// release hands back those registrations alone and leaves its other memory as it is.
     fn release_unused_registrations(&self) -> Result<()> {
         self.registrations.release_unused();
         runtime_client(&self.runtime_device)
-            .memory_cleanup()
-            .map_err(|error| external_error(format!("CubeCL memory cleanup failed: {error}")))
+            .release_unused_external()
+            .map_err(|error| external_error(format!("CubeCL external release failed: {error}")))
     }
 
     /// Run the operations fusion has queued on this thread's stream, including tensor drops, and
@@ -1005,6 +1007,7 @@ mod tests {
     };
 
     use burn::backend::Wgpu;
+    use cubecl_runtime::memory_management::MemoryScope;
 
     use super::*;
     use crate::{
@@ -2492,6 +2495,92 @@ mod tests {
         assert_eq!(releases.load(Ordering::SeqCst), 1);
         assert_eq!(gpu.context.registrations.len(), 0);
         pollster::block_on(gpu.context.reclaim_unused_external_buffers_async()).unwrap();
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+        assert_eq!(gpu.read(&input.buffer), input.contents);
+    }
+
+    /// The bytes CubeCL reserves for its own allocations on the context's device: every pool but
+    /// the external one, on every stream.
+    fn managed_bytes_reserved(context: &ExternalWgpuContext) -> u64 {
+        let report = runtime_client(&context.runtime_device).memory_report(MemoryScope::Device);
+        report
+            .streams
+            .iter()
+            .flat_map(|stream| {
+                let pools = &stream.pools;
+                pools
+                    .dynamic
+                    .iter()
+                    .chain([&pools.persistent, &pools.dedicated])
+            })
+            .map(|pool| pool.usage.bytes_reserved)
+            .sum()
+    }
+
+    /// A reclaim hands back the adoptions no tensor reaches and nothing else. CubeCL keeps its own
+    /// pages, even one no tensor uses any more, so the next frame does not allocate its working
+    /// set again, and each owner is released once.
+    #[test]
+    fn reclaims_unused_adoptions_and_keeps_managed_memory() {
+        let Some(gpu) = Executing::new("external WGPU reclaim memory test") else {
+            return;
+        };
+        let device = gpu.context.device();
+        let (owner, weak, releases) = recycling_owner();
+        let input = gpu.input(
+            DType::F32,
+            ExternalAccess::ReadOnly,
+            &f32_bytes(&FLOAT_INPUT),
+            FLOAT_INPUT.len(),
+        );
+        let adopted = gpu
+            .context
+            .adopt_f32(typed_descriptor(
+                &gpu.context,
+                input.buffer.clone(),
+                input.view.clone(),
+                owner,
+            ))
+            .unwrap();
+        // A managed tensor computed from the adoption, which outlives it.
+        let doubled = adopted.mul_scalar(2.0);
+        let expected = FLOAT_INPUT.map(|value| value * 2.0);
+        assert_eq!(
+            doubled
+                .clone()
+                .into_data()
+                .iter::<f32>()
+                .collect::<Vec<_>>(),
+            expected
+        );
+        // A large tensor no tensor uses after this frame, which leaves its page free.
+        let scratch = ordinary_float(&vec![1.0; 1 << 22], DType::F32, &device);
+        assert_eq!(
+            scratch
+                .sum_dims(&[0])
+                .into_data()
+                .iter::<f32>()
+                .collect::<Vec<_>>(),
+            [4_194_304.0]
+        );
+        crate::synchronize(&device).unwrap();
+        let reserved = managed_bytes_reserved(&gpu.context);
+
+        gpu.context.reclaim_unused_external_buffers().unwrap();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+        assert_eq!(gpu.context.registrations.len(), 0);
+        assert_eq!(
+            managed_bytes_reserved(&gpu.context),
+            reserved,
+            "CubeCL kept its own pages"
+        );
+        assert_eq!(
+            doubled.into_data().iter::<f32>().collect::<Vec<_>>(),
+            expected
+        );
+
+        gpu.context.reclaim_unused_external_buffers().unwrap();
         assert_eq!(releases.load(Ordering::SeqCst), 1);
         assert_eq!(gpu.read(&input.buffer), input.contents);
     }
