@@ -13,7 +13,13 @@ the tree of the `feat/external-wgpu-buffers-0.11` branch of
 ```
 
 Tynx builds do not apply these files. The workspace `[patch.crates-io]` table
-points every CubeCL crate at that commit. To work on the change locally,
+points every CubeCL crate at that commit. Cargo ignores the patch table of a
+dependency, so a workspace that builds Tynx as a dependency must point CubeCL
+at this branch itself, at `5fb24d94` or later. That commit is the only thing
+that keeps operations from writing their outputs into adopted engine buffers.
+Tynx names `ManagedMemoryDescriptor::is_external`, which the same commit added,
+so it fails to compile against an earlier fork revision instead of letting
+operations write engine storage. To work on the change locally,
 recreate the branch and point the table at the checkout with path entries:
 
 ```console

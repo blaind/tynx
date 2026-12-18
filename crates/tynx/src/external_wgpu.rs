@@ -22,7 +22,9 @@ use cubecl::{
         WgpuSetup,
     },
 };
-use cubecl_runtime::memory_management::{ManagedMemoryId, WeakMemoryBinding};
+use cubecl_runtime::memory_management::{
+    ManagedMemoryDescriptor, ManagedMemoryId, WeakMemoryBinding,
+};
 
 use crate::{
     AcquiredExternalTensorDescriptor, DType, Device, DeviceContextCapability, DynInt, DynTensor,
@@ -30,6 +32,11 @@ use crate::{
 };
 
 type FusedWgpu = Fusion<CubeBackend>;
+
+// Only CubeCL keeps operations from writing their outputs over adopted buffers: from fork commit
+// 5fb24d94 on, no external handle is `can_mut`. That commit also added `is_external`, so naming it
+// fails the build against an older fork, which a downstream `[patch.crates-io]` table can select.
+const _: fn(&ManagedMemoryDescriptor) -> bool = ManagedMemoryDescriptor::is_external;
 
 /// Half-precision support of every engine device a context registered.
 ///
