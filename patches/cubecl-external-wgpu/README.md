@@ -1,15 +1,16 @@
 # CubeCL external WGPU patch series
 
-These six patches are the reviewable source record for the CubeCL changes Tynx's
+These seven patches are the reviewable source record for the CubeCL changes Tynx's
 `external-wgpu` adapter needs: registering a buffer another wgpu user allocated
-as a CubeCL handle that operations never write their output over, and leaving
+as a CubeCL handle that operations never write their output over, releasing
+unused registrations without emptying CubeCL's own memory pools, and leaving
 the error and device-lost callbacks of a device CubeCL did not create to its
 owner. Applied in lexical order to CubeCL `v0.11.4` (`d092bd99`), they produce
 the tree of the `feat/external-wgpu-buffers-0.11` branch of
-[blaind/cubecl](https://github.com/blaind/cubecl) at `5fb24d94`:
+[blaind/cubecl](https://github.com/blaind/cubecl) at `68caa991`:
 
 ```text
-14eb9e3559770f9cac9863accfc69f7a56b906f4
+f2c38d376404e13264b5cab5803b3938f274f5fb
 ```
 
 Tynx builds do not apply these files. The workspace `[patch.crates-io]` table

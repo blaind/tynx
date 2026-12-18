@@ -1,7 +1,7 @@
 From 5fcd3db05c4af7ea58a6f1f068def96fef0a3d64 Mon Sep 17 00:00:00 2001
 From: Mika Vatanen <blaind@blaind.net>
 Date: Wed, 16 Dec 2026 19:13:40 +0200
-Subject: [PATCH 2/6] feat(wgpu): register externally owned wgpu buffers as
+Subject: [PATCH 2/7] feat(wgpu): register externally owned wgpu buffers as
  handles
 
 `WgpuResource::from_external_buffer` and
