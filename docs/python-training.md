@@ -46,8 +46,13 @@ fine-tuning, and a captured imported PPO update.
   dtype. `float16` supports arithmetic, comparisons, the float unary operations, reductions,
   extrema, `where`, views, and matmul on devices with half-precision kernels. `int32` supports
   `+`, `-`, `*`, negation, `abs`, comparisons, extrema, `where`, and views; its `sum` is `int64`.
-  Python scalars take the storage dtype, but a float scalar with `int32` raises `TypeError` where
-  PyTorch would promote, as does any mix of dtypes, such as `float16` with `float32`: convert
+  Other operations raise `TypeError`: `int32` has no `/`, `**`, `mean`, or float unary operations
+  such as `relu` and `clamp`, and neither dtype supports `sort`, `argsort`, `topk`, `cat`,
+  `stack`, `split`, `chunk`, `repeat`, `nonzero`, `gather`, `index_select`, or advanced indexing,
+  even with operands of its own dtype. Python scalars take the storage dtype, but `int32` raises
+  `TypeError` for a float scalar, where PyTorch would promote, and for a bool scalar, which
+  PyTorch treats as an integer, and `ValueError` for an integer outside the `int32` range instead
+  of wrapping it. Any mix of dtypes, such as `float16` with `float32`, raises `TypeError`: convert
   explicitly with `cast()` or `float()`/`long()`. Neither dtype carries gradients, and
   `tynx.compile` runs calls with such arguments eagerly (or raises under `fullgraph=True`).
 - Tensor ranks above six, full PyTorch advanced-indexing semantics, sparse tensors, distributed

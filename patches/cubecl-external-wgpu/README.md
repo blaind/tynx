@@ -44,6 +44,12 @@ a device loss through `cubecl::wgpu::report_device_lost` so CubeCL's sync points
 fail instead of waiting on a dead device. On wasm the engine's WebGPU device
 must enable `timestamp-query`: without it CubeCL times kernels on the host,
 which panics in a browser, so Tynx refuses the device at context creation.
+Bevy 0.20's default `WgpuSettings` (`WgpuSettingsPriority::Functionality`, no
+`disabled_features`) requests every feature the adapter offers, so a default
+Bevy app has it wherever the browser exposes it. A host on another priority,
+with the feature in `disabled_features`, or with its own feature list must
+request it, and a browser that does not expose `timestamp-query` cannot adopt
+engine buffers at all.
 
 The xtask verifies that every CubeCL crate resolves to that commit at 0.11.4
 and that the WGPU family has one released version identity. It does not apply
