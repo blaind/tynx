@@ -1,7 +1,7 @@
 //! Shared eager and ONNX GridSample execution.
 
 use burn::tensor::{
-    Device, Slice, Tensor, TensorData,
+    Bool, Device, Int, Slice, Tensor, TensorData,
     ops::{GridSampleOptions, GridSamplePaddingMode as BurnPaddingMode, InterpolateMode},
 };
 use onnx_ir::node::grid_sample::{
@@ -140,19 +140,18 @@ fn grid_sample_2d(
         ));
     }
 
-    if matches!(mode, GridSampleMode::Bicubic) {
-        return bicubic_grid_sample(input, grid, &padding_mode, align_corners, device);
-    }
-    let (mode, grid) = match mode {
-        GridSampleMode::Bilinear => (InterpolateMode::Bilinear, grid),
-        GridSampleMode::Nearest => (
-            InterpolateMode::Nearest,
-            nearest_ties_to_even_grid(grid, input_dims[2], input_dims[3], align_corners),
-        ),
-        GridSampleMode::Bicubic => {
-            return Err(TynxError::UnsupportedOp(
-                "grid_sample bicubic dispatch invariant".to_string(),
+    let mode = match mode {
+        GridSampleMode::Bilinear => InterpolateMode::Bilinear,
+        GridSampleMode::Nearest => {
+            return Ok(nearest_grid_sample(
+                input,
+                grid,
+                padding_mode,
+                align_corners,
             ));
+        }
+        GridSampleMode::Bicubic => {
+            return bicubic_grid_sample(input, grid, &padding_mode, align_corners, device);
         }
     };
     let padding_mode = match padding_mode {
@@ -507,49 +506,107 @@ fn cubic_weight(distance: f64) -> f64 {
     }
 }
 
-fn nearest_ties_to_even_grid(
+/// Gather the nearest input value for every grid point.
+///
+/// Burn's CubeCL backends implement only bilinear `grid_sample_2d`, so nearest sampling is a
+/// gather that every backend supports. Indices follow ONNX: round halfway coordinates to even,
+/// then resolve padding on the rounded index.
+fn nearest_grid_sample(
+    input: Tensor<4>,
     grid: Tensor<4>,
-    input_height: usize,
-    input_width: usize,
+    padding: GridSamplePaddingMode,
     align_corners: bool,
-) -> Tensor<4> {
-    let prefix = [Slice::full(), Slice::full(), Slice::full()];
-    let x = grid
-        .clone()
-        .slice([prefix[0], prefix[1], prefix[2], Slice::new(0, Some(1), 1)]);
-    let y = grid.slice([prefix[0], prefix[1], prefix[2], Slice::new(1, Some(2), 1)]);
-    Tensor::cat(
-        vec![
-            snap_coordinate(x, input_width, align_corners),
-            snap_coordinate(y, input_height, align_corners),
-        ],
-        3,
-    )
+) -> DynTensor {
+    let [batch, channels, height, width] = input.dims();
+    let [_, output_height, output_width, _] = grid.dims();
+    let points = output_height * output_width;
+    let coordinate = |axis: usize| {
+        grid.clone()
+            .slice([
+                Slice::full(),
+                Slice::full(),
+                Slice::full(),
+                Slice::new(axis as isize, Some(axis as isize + 1), 1),
+            ])
+            .reshape([batch, 1, points])
+    };
+    let (x, x_inside) = nearest_index(coordinate(0), width, padding, align_corners);
+    let (y, y_inside) = nearest_index(coordinate(1), height, padding, align_corners);
+
+    let index = y
+        .mul_scalar(width as i64)
+        .add(x)
+        .expand([batch, channels, points]);
+    let mut output = input
+        .reshape([batch, channels, height * width])
+        .gather(2, index);
+    if let (Some(x_inside), Some(y_inside)) = (x_inside, y_inside) {
+        let outside = x_inside
+            .bool_and(y_inside)
+            .bool_not()
+            .expand([batch, channels, points]);
+        output = output.mask_fill(outside, 0.0);
+    }
+    DynTensor::R4(output.reshape([batch, channels, output_height, output_width]))
 }
 
-fn snap_coordinate(coordinate: Tensor<4>, size: usize, align_corners: bool) -> Tensor<4> {
-    if align_corners {
-        if size == 1 {
-            return coordinate.mul_scalar(0.0);
-        }
-        let scale = (size - 1) as f64 / 2.0;
-        coordinate
-            .add_scalar(1.0)
-            .mul_scalar(scale)
-            .round()
-            .mul_scalar(2.0 / (size - 1) as f64)
-            .sub_scalar(1.0)
+/// Map normalized coordinates to in-bounds source indices of an axis with `size` samples.
+///
+/// Zero padding also returns which rounded indices lie inside the input.
+fn nearest_index(
+    coordinate: Tensor<3>,
+    size: usize,
+    padding: GridSamplePaddingMode,
+    align_corners: bool,
+) -> (Tensor<3, Int>, Option<Tensor<3, Bool>>) {
+    let last = (size - 1) as f64;
+    let position = if align_corners {
+        coordinate.add_scalar(1.0).mul_scalar(last / 2.0)
     } else {
-        let size = size as f64;
         coordinate
             .add_scalar(1.0)
-            .mul_scalar(size / 2.0)
+            .mul_scalar(size as f64 / 2.0)
             .sub_scalar(0.5)
-            .round()
-            .add_scalar(0.5)
-            .mul_scalar(2.0 / size)
-            .sub_scalar(1.0)
     }
+    .round();
+    let inside = matches!(padding, GridSamplePaddingMode::Zeros).then(|| {
+        position
+            .clone()
+            .greater_equal_elem(0.0)
+            .bool_and(position.clone().lower_equal_elem(last))
+    });
+    let position = match padding {
+        GridSamplePaddingMode::Zeros | GridSamplePaddingMode::Border => position,
+        GridSamplePaddingMode::Reflection => reflect_position(position, size, align_corners),
+    };
+    // Clamping again after the conversion keeps NaN coordinates inside the gather.
+    let index = position
+        .clamp(0.0, last)
+        .floor()
+        .int()
+        .clamp(0, size as i64 - 1);
+    (index, inside)
+}
+
+/// Tensor form of [`padded_index`]'s reflection for rounded positions.
+fn reflect_position(position: Tensor<3>, size: usize, align_corners: bool) -> Tensor<3> {
+    let (low, high) = if align_corners {
+        (0.0, (size - 1) as f64)
+    } else {
+        (-0.5, size as f64 - 0.5)
+    };
+    let span = high - low;
+    if span == 0.0 {
+        return position.zeros_like();
+    }
+    let distance = position.sub_scalar(low).abs();
+    let flips = distance.clone().div_scalar(span).floor();
+    let remainder = distance - flips.clone().mul_scalar(span);
+    let odd = flips.remainder_scalar(2.0).equal_elem(1.0);
+    remainder
+        .clone()
+        .add_scalar(low)
+        .mask_where(odd, remainder.neg().add_scalar(high))
 }
 
 #[cfg(test)]
@@ -654,6 +711,87 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(output, [1.0]);
+    }
+
+    #[test]
+    fn nearest_padding_matches_the_reference_on_the_default_device() {
+        const HEIGHT: usize = 3;
+        const WIDTH: usize = 4;
+        // Every denormalized position is exact in f32, including the halfway ones.
+        const X: [f64; 12] = [
+            -2.75, -1.75, -1.25, -1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0, 1.25, 2.75,
+        ];
+        const Y: [f64; 12] = [
+            1.0, 2.75, -1.0, 0.5, -2.75, 1.25, -0.25, 0.0, -1.25, 1.75, 0.25, -1.75,
+        ];
+        let device = Device::default();
+        let input = (1..=HEIGHT * WIDTH)
+            .map(|value| value as f64)
+            .collect::<Vec<_>>();
+        let grid = X
+            .iter()
+            .zip(Y)
+            .flat_map(|(x, y)| [*x as f32, y as f32])
+            .collect::<Vec<_>>();
+
+        for padding in [
+            GridSamplePaddingMode::Zeros,
+            GridSamplePaddingMode::Border,
+            GridSamplePaddingMode::Reflection,
+        ] {
+            for align_corners in [false, true] {
+                let expected = X
+                    .iter()
+                    .zip(Y)
+                    .map(|(x, y)| {
+                        let x = denormalize(*x, WIDTH, align_corners).round_ties_even();
+                        let y = denormalize(y, HEIGHT, align_corners).round_ties_even();
+                        sample_value(
+                            &input,
+                            0,
+                            0,
+                            y as i64,
+                            x as i64,
+                            [1, HEIGHT, WIDTH],
+                            &padding,
+                            align_corners,
+                        ) as f32
+                    })
+                    .collect::<Vec<_>>();
+                let input = DynTensor::from_data(
+                    TensorData::new(
+                        input.iter().map(|value| *value as f32).collect(),
+                        [1, 1, HEIGHT, WIDTH],
+                    ),
+                    4,
+                    &device,
+                )
+                .unwrap();
+                let grid = DynTensor::from_data(
+                    TensorData::new(grid.clone(), [1, 1, X.len(), 2]),
+                    4,
+                    &device,
+                )
+                .unwrap();
+
+                let output = grid_sample_values(
+                    input,
+                    grid,
+                    GridSampleMode::Nearest,
+                    padding,
+                    align_corners,
+                )
+                .unwrap()
+                .into_data()
+                .iter::<f32>()
+                .collect::<Vec<_>>();
+
+                assert_eq!(
+                    output, expected,
+                    "{padding:?}, align_corners={align_corners}"
+                );
+            }
+        }
     }
 
     #[test]
