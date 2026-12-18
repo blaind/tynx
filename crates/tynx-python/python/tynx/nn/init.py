@@ -1,4 +1,7 @@
-"""Native-RNG parameter initialization helpers."""
+"""Native-RNG parameter initialization helpers.
+
+Values are drawn and scaled in float32; float16 state receives them rounded once.
+"""
 
 import math as _math
 from typing import Literal as _Literal
@@ -7,12 +10,13 @@ from typing import Optional as _Optional
 from .._tynx import Tensor, full, rand, randn, where
 
 _FanMode = _Literal["fan_in", "fan_out"]
+_StateDType = _Literal["float32", "float16"]
 
 
 def constant_(tensor: Tensor, value: float) -> Tensor:
     """Fill a stable Parameter or Buffer with one value."""
-    _require_float_tensor(tensor)
-    tensor.copy_(full(tensor.shape, value, device=tensor.device))
+    dtype = _state_dtype(tensor)
+    tensor.copy_(full(tensor.shape, value, dtype=dtype, device=tensor.device))
     return tensor
 
 
@@ -28,19 +32,19 @@ def ones_(tensor: Tensor) -> Tensor:
 
 def uniform_(tensor: Tensor, a: float = 0.0, b: float = 1.0) -> Tensor:
     """Fill a stable Parameter or Buffer from a uniform distribution."""
-    _require_float_tensor(tensor)
+    dtype = _state_dtype(tensor)
     if a > b:
         raise ValueError(f"uniform_ requires a <= b, got {a} > {b}")
-    tensor.copy_(rand(tensor.shape, device=tensor.device) * (b - a) + a)
+    tensor.copy_(_as_dtype(rand(tensor.shape, device=tensor.device) * (b - a) + a, dtype))
     return tensor
 
 
 def normal_(tensor: Tensor, mean: float = 0.0, std: float = 1.0) -> Tensor:
     """Fill a stable Parameter or Buffer from a normal distribution."""
-    _require_float_tensor(tensor)
+    dtype = _state_dtype(tensor)
     if std < 0:
         raise ValueError(f"normal_ requires std >= 0, got {std}")
-    tensor.copy_(randn(tensor.shape, device=tensor.device) * std + mean)
+    tensor.copy_(_as_dtype(randn(tensor.shape, device=tensor.device) * std + mean, dtype))
     return tensor
 
 
@@ -52,7 +56,7 @@ def trunc_normal_(
     b: float = 2.0,
 ) -> Tensor:
     """Fill from a normal distribution truncated to the inclusive interval ``[a, b]``."""
-    _require_float_tensor(tensor)
+    dtype = _state_dtype(tensor)
     if not all(_math.isfinite(value) for value in (mean, std)):
         raise ValueError("trunc_normal_ mean and std must be finite")
     if std <= 0:
@@ -72,7 +76,7 @@ def trunc_normal_(
     for _ in range(rounds - 1):
         invalid = (samples < a) | (samples > b)
         samples = where(invalid, draw(), samples)
-    tensor.copy_(samples.clamp(a, b))
+    tensor.copy_(_as_dtype(samples.clamp(a, b), dtype))
     return tensor
 
 
@@ -161,9 +165,14 @@ def _calculate_correct_fan(tensor: Tensor, mode: _FanMode) -> int:
     return fan_in if mode == "fan_in" else fan_out
 
 
-def _require_float_tensor(tensor: Tensor) -> None:
-    if tensor.dtype != "float32":
-        raise TypeError(f"initialization requires a float32 tensor, got {tensor.dtype}")
+def _state_dtype(tensor: Tensor) -> _StateDType:
+    if tensor.dtype not in ("float32", "float16"):
+        raise TypeError(f"initialization requires a float32 or float16 tensor, got {tensor.dtype}")
+    return tensor.dtype
+
+
+def _as_dtype(value: Tensor, dtype: _StateDType) -> Tensor:
+    return value if dtype == "float32" else value.cast(dtype)
 
 
 def _normal_cdf(value: float) -> float:

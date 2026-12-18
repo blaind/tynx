@@ -37,8 +37,9 @@ use pyo3::{
 };
 use reduction::ReductionSpec;
 use storage::IntArithmetic;
+pub(crate) use storage::{ensure_half_device, float16_autograd};
 use tynx_capture::{BinaryOp, UnaryOp};
-use tynx_core::{Device, DynInt, DynTensor, Gradients, Slice, TensorData, Value};
+use tynx_core::{DType, Device, DynInt, DynTensor, Gradients, Slice, TensorData, Value};
 use tynx_train::ParameterSlot;
 
 use crate::{
@@ -144,7 +145,7 @@ impl TensorSource {
     fn value(&self) -> TensorValue {
         match self {
             Self::Owned(value) => value.as_ref().clone(),
-            Self::Parameter(slot) => TensorValue::Float(slot.value()),
+            Self::Parameter(slot) => TensorValue::from_float(slot.value()),
         }
     }
 
@@ -152,9 +153,20 @@ impl TensorSource {
         match self {
             Self::Owned(value) if tracking => value.as_ref().clone().float(operation),
             Self::Owned(value) => value.as_ref().clone().detach().float(operation),
-            Self::Parameter(slot) if tracking => Ok(slot.read()),
-            Self::Parameter(slot) => Ok(slot.value()),
+            Self::Parameter(slot) => {
+                let value = if tracking { slot.read() } else { slot.value() };
+                if value.dtype() == DType::F32 {
+                    Ok(value)
+                } else {
+                    TensorValue::from_float(value).float(operation)
+                }
+            }
         }
+    }
+
+    /// Whether a Parameter or Buffer currently holds float16 state, which never tracks gradients.
+    fn holds_float16_state(&self) -> bool {
+        matches!(self, Self::Parameter(slot) if slot.value().dtype() == DType::F16)
     }
 }
 
@@ -403,7 +415,16 @@ impl PyTensor {
     }
 
     pub(crate) fn from_parameter(slot: ParameterSlot) -> Self {
-        let targets = if slot.contract().trainable() {
+        let trainable = slot.contract().trainable();
+        Self::from_parameter_requiring_grad(slot, trainable)
+    }
+
+    /// Wrap a slot, recording whether its Python Parameter requires gradients.
+    ///
+    /// A float16 Parameter keeps this request while its slot is not trainable, so converting it
+    /// back to float32 restores gradient tracking.
+    pub(crate) fn from_parameter_requiring_grad(slot: ParameterSlot, requires_grad: bool) -> Self {
+        let targets = if requires_grad {
             vec![GradTarget::Parameter {
                 slot: slot.clone(),
                 generation: None,
@@ -853,13 +874,18 @@ impl PyTensor {
         }
     }
 
+    /// Parse Parameter or Buffer data as float32, or float16 from a float16 source.
     pub(crate) fn tensor_from_python(data: &Bound<'_, PyAny>) -> PyResult<DynTensor> {
         if let Ok(tensor) = data.extract::<PyRef<'_, Self>>() {
             tensor.require_owner_thread()?;
-            return tensor.detached_float_value("Parameter/Buffer construction");
+            return tensor
+                .source
+                .value()
+                .detach()
+                .state_float("Parameter/Buffer construction");
         }
         let device = Device::autodiff(tynx_core::default_device());
-        TensorValue::float_from_python(data, &device)
+        TensorValue::state_from_python(data, &device)
     }
 
     pub(crate) fn parameter_name(&self) -> Option<String> {
@@ -1050,7 +1076,12 @@ impl PyTensor {
 
     pub(crate) fn tracks_gradients(&self) -> PyResult<bool> {
         self.require_owner_thread()?;
-        Ok(!self.targets.is_empty())
+        Ok(self.requires_grad())
+    }
+
+    /// Whether this Parameter or Buffer asks for gradients whenever it holds float32 state.
+    pub(crate) fn requests_gradients(&self) -> bool {
+        !self.targets.is_empty()
     }
 }
 
@@ -1103,7 +1134,7 @@ impl PyTensor {
                 (value, bounds, None)
             };
         if requires_grad {
-            return Ok(Self::from_leaf(value.float("requires_grad=True")?));
+            return Ok(Self::from_leaf(value.gradient_input("requires_grad=True")?));
         }
         let mut output = Self::from_value_with_int_bounds(value, bounds);
         if inherited_bounds.is_some() {
@@ -1277,9 +1308,11 @@ impl PyTensor {
     }
 
     /// Whether this tensor participates in an autodiff graph.
+    ///
+    /// A float16 Parameter reports `False`; it tracks gradients again once converted to float32.
     #[getter]
     fn requires_grad(&self) -> bool {
-        !self.targets.is_empty()
+        !self.targets.is_empty() && !self.source.holds_float16_state()
     }
 
     /// Whether this tensor is a leaf in the current autodiff graph.
@@ -1348,6 +1381,11 @@ impl PyTensor {
         self.cast("float32")
     }
 
+    /// Cast to float16, like `cast("float16")`.
+    fn half(&self) -> PyResult<Self> {
+        self.cast("float16")
+    }
+
     /// Cast to int64, like `cast("int64")`.
     fn long(&self) -> PyResult<Self> {
         self.cast("int64")
@@ -1401,6 +1439,11 @@ impl PyTensor {
             )));
         }
         let tracking = is_grad_enabled();
+        if dtype == "float16" && tracking && self.requires_grad() {
+            return Err(storage::float16_autograd(
+                "casting a Tensor that requires grad to float16",
+            ));
+        }
         if matches!(current, TensorValue::Float(_)) && dtype == "float32" {
             let output = self
                 .operation_input(tracking, "Tensor.to")?
@@ -1429,7 +1472,21 @@ impl PyTensor {
         let slot = self.parameter_slot()?.ok_or_else(|| {
             PyTypeError::new_err("copy_ target must be a stable Parameter or Buffer")
         })?;
-        let value = source.source.value().detach().float("copy_")?;
+        let value = source.source.value().detach();
+        let value = if slot.value().dtype() == DType::F16 {
+            match value {
+                TensorValue::Storage(StorageValue::Float16(value)) => value,
+                other => {
+                    return Err(PyTypeError::new_err(format!(
+                        "copy_ into float16 state requires a float16 Tensor, got {}; convert it \
+                         with .cast(\"float16\")",
+                        other.dtype_name()
+                    )));
+                }
+            }
+        } else {
+            value.float("copy_")?
+        };
         slot.replace_value(value).map_err(to_python_error)
     }
 
@@ -1453,6 +1510,12 @@ impl PyTensor {
         self.require_owner_thread()?;
         if let Some(gradient) = gradient.as_deref() {
             gradient.require_owner_thread()?;
+        }
+        if matches!(
+            self.source.value(),
+            TensorValue::Storage(StorageValue::Float16(_))
+        ) {
+            return Err(storage::float16_autograd("backward()"));
         }
         if gradient.is_some() {
             self.capture_unsupported("backward with an explicit gradient")?;

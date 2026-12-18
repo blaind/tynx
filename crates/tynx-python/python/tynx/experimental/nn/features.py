@@ -5,8 +5,9 @@ import math
 from ..._tynx import Tensor, cat
 from ...nn.modules.module import Module
 
-# With more bands, float32 rounds the highest band of a unit input by over 1/8 radian.
+# With more bands, the highest band of a unit input rounds by over 1/8 radian.
 _MAX_FREQUENCIES = 20
+_MAX_FLOAT16_FREQUENCIES = 7
 
 
 class FourierFeatures(Module):
@@ -14,7 +15,8 @@ class FourierFeatures(Module):
 
     This is the deterministic NeRF-style positional encoding: band ``k`` appends
     ``sin(2**k * pi * x)`` and then ``cos(2**k * pi * x)``, after the input when
-    ``include_input`` is true. ``num_frequencies`` counts the bands, at most 20.
+    ``include_input`` is true. ``num_frequencies`` counts the bands, at most 20, or at most 7
+    for float16 input, which computes in float16.
     """
 
     def __init__(
@@ -38,8 +40,16 @@ class FourierFeatures(Module):
         self.out_features = self.in_features * (2 * self.num_frequencies + int(self.include_input))
 
     def forward(self, input: Tensor) -> Tensor:
-        if input.dtype != "float32":
-            raise TypeError(f"FourierFeatures requires a float32 Tensor, got {input.dtype}")
+        if input.dtype not in ("float32", "float16"):
+            raise TypeError(
+                f"FourierFeatures requires a float32 or float16 Tensor, got {input.dtype}"
+            )
+        if input.dtype == "float16" and self.num_frequencies > _MAX_FLOAT16_FREQUENCIES:
+            raise ValueError(
+                f"float16 FourierFeatures supports at most {_MAX_FLOAT16_FREQUENCIES} "
+                f"num_frequencies, got {self.num_frequencies}: float16 cannot resolve the phase "
+                "of higher bands; use float32 input"
+            )
         if not input.shape or input.shape[-1] != self.in_features:
             raise ValueError(
                 "FourierFeatures expected final dimension "

@@ -1,4 +1,4 @@
-//! Same-dtype computation on adopted float16 and int32 storage.
+//! Same-dtype computation on float16 and int32 tensors.
 //!
 //! Burn panics when one kernel mixes element types, so these values only ever meet operands of
 //! their own dtype. Every entry point that accepts them checks its operands here before any
@@ -10,21 +10,35 @@ use pyo3::{
     types::{PyAny, PyBool, PyFloat},
 };
 use tynx_capture::BinaryOp;
-use tynx_core::{DType, DynInt, DynTensor, supports_dtype};
+use tynx_core::{DType, Device, DynInt, DynTensor, supports_dtype};
 
 use super::data::TensorValue;
 use crate::to_python_error;
 
-/// Return `value` if its device can run float16 kernels.
-pub(super) fn half(value: DynTensor) -> PyResult<DynTensor> {
-    let device = value.device();
-    if supports_dtype(&device, DType::F16) {
-        return Ok(value);
+/// Refuse float16 work on a device that cannot run half-precision kernels.
+pub(crate) fn ensure_half_device(device: &Device) -> PyResult<()> {
+    if supports_dtype(device, DType::F16) {
+        return Ok(());
     }
     Err(PyTypeError::new_err(format!(
         "float16 Tensor operations need a device with half-precision kernels, and {device:?} has \
          none (a WGPU device created without SHADER_F16, or a backend without f16 arithmetic)"
     )))
+}
+
+/// Return `value` if its device can run float16 kernels.
+pub(super) fn half(value: DynTensor) -> PyResult<DynTensor> {
+    ensure_half_device(&value.device())?;
+    Ok(value)
+}
+
+/// The error for gradient work on float16, which inference supports but training does not yet.
+pub(crate) fn float16_autograd(operation: &str) -> PyErr {
+    PyTypeError::new_err(format!(
+        "{operation} is not supported for float16: float16 Tensors and Parameters run eager \
+         inference only and do not carry gradients yet; train in float32 and convert with \
+         .half() for inference"
+    ))
 }
 
 /// The error for operands of different dtypes, raised before any kernel sees them.

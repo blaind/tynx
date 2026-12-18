@@ -25,9 +25,11 @@ TensorData = (
     | NumPyArray
 )
 # The dtypes tensors compute in: every dtype= parameter, cast() and to() accept these.
-TensorDType = Literal["float32", "int64", "bool"]
-# Adopted external storage keeps these until an explicit cast() to a TensorDType.
-StorageDType = Literal["float16", "int32"]
+TensorDType = Literal["float32", "float16", "int64", "bool"]
+# The floating-point dtypes; float16 runs eager inference only, without gradients or capture.
+FloatDType = Literal["float32", "float16"]
+# Adopted external storage keeps this until an explicit cast() to a TensorDType.
+StorageDType = Literal["int32"]
 # Everything Tensor.dtype can report.
 ReportedDType = TensorDType | StorageDType
 ReductionDim = int | tuple[int, ...]
@@ -164,14 +166,14 @@ def ones(
 def rand(
     shape: Shape,
     *,
-    dtype: Literal["float32"] = "float32",
+    dtype: FloatDType = "float32",
     device: Device | None = None,
     requires_grad: bool = False,
 ) -> Tensor: ...
 @overload
 def rand(
     *shape: int,
-    dtype: Literal["float32"] = "float32",
+    dtype: FloatDType = "float32",
     device: Device | None = None,
     requires_grad: bool = False,
 ) -> Tensor: ...
@@ -179,14 +181,14 @@ def rand(
 def randn(
     shape: Shape,
     *,
-    dtype: Literal["float32"] = "float32",
+    dtype: FloatDType = "float32",
     device: Device | None = None,
     requires_grad: bool = False,
 ) -> Tensor: ...
 @overload
 def randn(
     *shape: int,
-    dtype: Literal["float32"] = "float32",
+    dtype: FloatDType = "float32",
     device: Device | None = None,
     requires_grad: bool = False,
 ) -> Tensor: ...
@@ -204,7 +206,7 @@ def arange(
     end: int | None = None,
     step: int = 1,
     *,
-    dtype: Literal["float32", "int64"] | None = None,
+    dtype: Literal["float32", "float16", "int64"] | None = None,
     device: Device | None = None,
     requires_grad: bool = False,
 ) -> Tensor: ...
@@ -249,14 +251,14 @@ def ones_like(
 def rand_like(
     input: Tensor,
     *,
-    dtype: Literal["float32"] | None = None,
+    dtype: FloatDType | None = None,
     device: Device | None = None,
     requires_grad: bool = False,
 ) -> Tensor: ...
 def randn_like(
     input: Tensor,
     *,
-    dtype: Literal["float32"] | None = None,
+    dtype: FloatDType | None = None,
     device: Device | None = None,
     requires_grad: bool = False,
 ) -> Tensor: ...
@@ -269,6 +271,7 @@ def clip_grad_norm_(
     parameters: Iterable[Parameter], max_norm: float, norm_type: float = 2.0
 ) -> Tensor: ...
 def clip_grad_value_(parameters: Iterable[Parameter], clip_value: float) -> None: ...
+def _cast_state(tensors: Sequence[Tensor], dtype: str) -> None: ...
 
 class _CaptureSession:
     def __init__(self, *, fullgraph: bool = False) -> None: ...
@@ -293,10 +296,11 @@ class Device:
     def __eq__(self, other: object) -> bool: ...
 
 class Tensor:
-    """A typed tensor computing in float32, int64, or bool.
+    """A typed tensor computing in float32, float16, int64, or bool.
 
-    Adopted external float16 or int32 storage computes only with operands of its own dtype and
-    Python scalars, never requires gradients, and is cast explicitly to mix with other dtypes.
+    float16 and adopted external int32 storage compute only with operands of their own dtype and
+    Python scalars, never require gradients, and are cast explicitly to mix with other dtypes.
+    float16 needs a device with half-precision kernels.
     """
 
     def __init__(
@@ -307,7 +311,10 @@ class Tensor:
         device: Device | None = None,
         requires_grad: builtins.bool = False,
     ) -> None:
-        """Construct a tensor, normalizing NumPy float64/int32 to float32/int64."""
+        """Construct a tensor, normalizing NumPy float64/int32 to float32/int64.
+
+        NumPy float16 input stays float16.
+        """
         ...
     @property
     def shape(self) -> tuple[int, ...]: ...
@@ -332,6 +339,13 @@ class Tensor:
     def cast(self, dtype: TensorDType) -> Tensor: ...
     def float(self) -> Tensor:
         """Return ``cast("float32")``, keeping the gradient path of a float32 tensor."""
+        ...
+    def half(self) -> Tensor:
+        """Return ``cast("float16")``.
+
+        float16 carries no gradients, so a tensor that requires grad must be detached or cast
+        under ``no_grad()``.
+        """
         ...
     def long(self) -> Tensor:
         """Return ``cast("int64")``."""
@@ -459,6 +473,8 @@ class Tensor:
     def __invert__(self) -> Tensor: ...
 
 class Parameter(Tensor):
+    """A Tensor with stable identity that requires gradients while it holds float32."""
+
     def __init__(self, data: TensorData | Tensor, *, name: str | None = None) -> None: ...
     @property
     def name(self) -> str | None: ...
