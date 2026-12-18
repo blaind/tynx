@@ -582,3 +582,46 @@ def test_accelerated_float16_inference_matches_float64_reference() -> None:
     model.float()
     assert hidden.weight.dtype == "float32"
     assert hidden.weight.requires_grad
+
+
+def test_accelerated_fused_linear_silu_matches_reference_and_keeps_operands() -> None:
+    device = _accelerated_device()
+    tynx.manual_seed(37)
+    first = tynx.nn.Linear(4, 4)
+    second = tynx.nn.Linear(4, 4, bias=False)
+    model = tynx.nn.Sequential(first, tynx.nn.SiLU(), second, tynx.nn.SiLU())
+    # The transposed weight, dropped inside the fused kernel, has the same shape as its output.
+    input = tynx.rand(4, 4, device=device)
+    batched = tynx.rand(2, 3, 4, device=device)
+    weights = [cast(list[list[float]], layer.weight.tolist()) for layer in (first, second)]
+    bias = cast(list[float], cast(tynx.Tensor, first.bias).tolist())
+    rows = cast(list[list[float]], input.tolist())
+    batched_rows = cast(list[list[list[float]]], batched.tolist())
+
+    def silu(value: float) -> float:
+        return value / (1.0 + math.exp(-value))
+
+    def reference(row: list[float]) -> list[float]:
+        hidden = [
+            silu(sum(w * x for w, x in zip(weight, row)) + b) for weight, b in zip(weights[0], bias)
+        ]
+        return [silu(sum(w * x for w, x in zip(weight, hidden))) for weight in weights[1]]
+
+    with tynx.no_grad():
+        # The first call explores the fusion; later calls replay the cached plan.
+        results = [cast(list[list[float]], model(input).tolist()) for _ in range(3)]
+        batched_result = model(batched)
+    tynx.synchronize(device)
+
+    expected = [reference(row) for row in rows]
+    for result in results:
+        assert [value for row in result for value in row] == pytest.approx(
+            [value for row in expected for value in row], abs=1e-5
+        )
+    assert batched_result.shape == (2, 3, 4)
+    assert cast(list[list[list[float]]], batched_result.tolist()) == [
+        [pytest.approx(reference(row), abs=1e-5) for row in block] for block in batched_rows
+    ]
+    assert input.tolist() == rows
+    assert [layer.weight.tolist() for layer in (first, second)] == weights
+    assert cast(tynx.Tensor, first.bias).tolist() == bias

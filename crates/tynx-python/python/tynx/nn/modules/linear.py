@@ -51,7 +51,9 @@ class Linear(Module):
             )
         leading_shape = input.shape[:-1]
         flattened = input.reshape(-1, self.in_features)
-        output = flattened @ self.weight.transpose(0, 1)
+        # Dropped at return: a drop right after the matmul would stop Burn fusing the bias into it.
+        weight = self.weight.transpose(0, 1)
+        output = flattened @ weight
         if self.bias is not None:
             output = output + self.bias
         return output.reshape([*leading_shape, self.out_features])
