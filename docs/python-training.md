@@ -56,10 +56,11 @@ fine-tuning, and a captured imported PPO update.
   keeping its identity, and `float()` restores the gradients a parameter requested. `nn.init`
   draws in `float32` and rounds once into `float16` state. `Linear` requires its input and weight
   to share one dtype.
-- `tynx.compile` does not capture `float16`: calls with `float16` arguments run eagerly with a
-  `RuntimeWarning`, reads of `float16` parameter or buffer state inside a trace fall back the same
-  way, and `fullgraph=True` raises instead. Converting a module with `half()` or `float()`
-  invalidates graphs already captured from its parameters.
+- `tynx.compile` does not capture `float16`: calls with `float16` arguments, and traces that read
+  `float16` parameter or buffer state, run eagerly, and `fullgraph=True` raises instead. Only those
+  calls fall back: graphs captured for other calls stay cached, and the function warns once with a
+  `RuntimeWarning`. Converting a module with `half()` or `float()` invalidates graphs already
+  captured from its parameters, so after `float()` the next call captures a new graph.
 - Adopted external `int32` storage computes only with `int32` operands: `+`, `-`, `*`, negation,
   `abs`, comparisons, extrema, `where`, and views; its `sum` is `int64`. A float scalar or any
   other dtype raises `TypeError`; convert explicitly with `cast()` or `long()`. It carries no
@@ -101,8 +102,9 @@ parameter structure. Ordinary parameter value updates do not cause recompilation
 Python values reachable only through closures, globals, or arbitrary object attributes are frozen
 at trace time. Pass changing values as Tensor arguments, or expose call arguments through
 `static_argnames`. Unsupported behavior falls back for the whole function by default;
-`fullgraph=True` raises instead. Failed traces are torn down and do not poison compatible cached
-graphs.
+`fullgraph=True` raises instead. The exception is a dtype that capture cannot hold, `float16` or
+`int32` arguments and `float16` parameter or buffer state: only the calls that use it run eagerly.
+Failed traces are torn down and do not poison compatible cached graphs.
 
 This resembles tinygrad's explicit `TinyJit` usage more than PyTorch's transparent compiler, but
 ordinary Tynx execution is eager rather than a user-visible lazy schedule. Capture is optional and

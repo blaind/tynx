@@ -419,6 +419,67 @@ def test_compile_runs_float16_eagerly_and_fullgraph_refuses_it() -> None:
         tynx.compile(closes_over_state, fullgraph=True)(tynx.ones(2))
 
 
+def test_compile_captures_float32_calls_again_after_float() -> None:
+    tynx.manual_seed(5)
+    model = _Mlp()
+    input = tynx.rand(8, 4)
+    step = tynx.compile(model.forward)
+    step(input)
+    assert step.compile_count == 1
+
+    model.half()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        halves = [step(input.half()) for _ in range(2)]
+    assert [output.dtype for output in halves] == ["float16", "float16"]
+    assert step.fallback_count == 2
+    assert step.last_fallback_reason == "float16 Tensor argument 'input'"
+    assert [warning.category for warning in caught] == [RuntimeWarning]
+
+    model.float()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        step(input)
+        output = step(input)
+    assert step.compile_count == 2
+    assert step.invalidation_count == 1
+    assert step.replay_count == 1
+    assert step.fallback_count == 2
+    np.testing.assert_allclose(_array(output), _array(model(input)), rtol=1e-5, atol=1e-5)
+    output.sum().backward()
+    assert model.hidden.weight.grad is not None
+
+
+def test_compile_keeps_float32_graphs_through_float16_calls_and_state() -> None:
+    layer = tynx.nn.Linear(2, 2)
+
+    def scaled(x: tynx.Tensor) -> tuple[tynx.Tensor, tynx.Tensor]:
+        return x * 2, layer.weight.reshape(-1)
+
+    compiled = tynx.compile(scaled)
+    floats = tynx.Tensor([1.0, 2.0])
+    compiled(floats)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        doubled, _ = compiled(floats.half())
+        compiled(floats)
+        layer.half()
+        _, weights = compiled(floats)
+    assert (doubled.dtype, doubled.tolist()) == ("float16", [2.0, 4.0])
+    assert weights.dtype == "float16"
+    assert compiled.replay_count == 1
+    assert compiled.fallback_count == 2
+    assert compiled.last_fallback_reason == "float16 Parameter or Buffer state"
+    assert [warning.category for warning in caught] == [RuntimeWarning]
+
+    layer.float()
+    compiled(floats)
+    compiled(floats)
+    assert compiled.compile_count == 2
+    assert compiled.replay_count == 2
+    assert compiled.graph_count == 1
+
+
 def test_compiled_float32_graph_is_invalidated_by_half() -> None:
     layer = tynx.nn.Linear(2, 2)
     compiled = tynx.compile(layer.forward)
