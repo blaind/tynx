@@ -170,6 +170,13 @@ def relu(input: Tensor, inplace: bool = False) -> Tensor:
     return input.relu()
 
 
+def silu(input: Tensor, inplace: bool = False) -> Tensor:
+    """Apply the sigmoid linear unit, ``input * sigmoid(input)``, elementwise."""
+    if _bool(inplace, "inplace"):
+        raise NotImplementedError("silu inplace=True is not supported")
+    return input * input.sigmoid()
+
+
 def mse_loss(input: Tensor, target: Tensor, reduction: _Reduction = "mean") -> Tensor:
     """Return elementwise, mean, or summed squared error for exactly matching shapes."""
     _require_same_shape(input, target, "mse_loss")
@@ -242,4 +249,5 @@ __all__ = [
     "max_pool2d",
     "mse_loss",
     "relu",
+    "silu",
 ]

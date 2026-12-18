@@ -1433,6 +1433,8 @@ def test_tensor_unary_activations_and_math() -> None:
         [1.0 / (1.0 + math.e), 0.5, math.e / (1.0 + math.e)]
     )
     assert signed.tanh().tolist() == pytest.approx([-math.tanh(1.0), 0.0, math.tanh(1.0)])
+    assert signed.sin().tolist() == pytest.approx([-math.sin(1.0), 0.0, math.sin(1.0)])
+    assert signed.cos().tolist() == pytest.approx([math.cos(1.0), 1.0, math.cos(1.0)])
     assert positive.exp().tolist() == pytest.approx([math.e, math.exp(4.0)])
     assert positive.log().tolist() == pytest.approx([0.0, math.log(4.0)])
     assert positive.sqrt().tolist() == pytest.approx([1.0, 2.0])
@@ -1444,6 +1446,8 @@ def test_tensor_unary_activations_and_math() -> None:
         (lambda value: value.relu(), 2.0),
         (lambda value: value.sigmoid(), 0.5),
         (lambda value: value.tanh(), 0.5),
+        (lambda value: value.sin(), 0.5),
+        (lambda value: value.cos(), 0.5),
         (lambda value: value.exp(), 0.5),
         (lambda value: value.log(), 2.0),
         (lambda value: value.sqrt(), 4.0),
