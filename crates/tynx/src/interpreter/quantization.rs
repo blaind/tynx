@@ -7,7 +7,7 @@ use onnx_ir::node::{
 };
 
 use super::{Env, matrix, resolve};
-use crate::{DynInt, DynTensor, Result, TynxError, Value};
+use crate::{DynInt, DynTensor, Result, TynxError, Value, tensor::ensure_dtype_supported};
 
 pub(super) fn dequantize_linear(
     node: &DequantizeLinearNode,
@@ -116,6 +116,7 @@ fn quantize(
     axis: Option<i64>,
     dtype: DType,
 ) -> Result<DynInt> {
+    ensure_dtype_supported(dtype, &input.device())?;
     let rank = input.rank();
     let calculation_dtype = input.dtype();
     let mut output = match scale {
@@ -205,54 +206,88 @@ mod tests {
     use onnx_ir::node::qlinear_matmul::QLinearMatMulNodeBuilder;
 
     use super::*;
-    use crate::Scalar;
+    use crate::{
+        Scalar,
+        tensor::device_support::{assert_unsupported_dtype, test_devices},
+    };
 
     #[test]
     fn quantizes_with_ties_to_even_and_saturation() {
-        let device = Device::default();
-        let input = DynTensor::from_data(
-            TensorData::new(vec![-1000.0_f32, 0.5, 1.5, 1000.0], [4]),
-            1,
-            &device,
-        )
-        .unwrap();
+        for device in test_devices() {
+            let input = DynTensor::from_data(
+                TensorData::new(vec![-1000.0_f32, 0.5, 1.5, 1000.0], [4]),
+                1,
+                &device,
+            )
+            .unwrap();
 
-        let output = quantize(
-            input,
-            Value::Scalar(Scalar::F64(1.0)),
-            None,
-            None,
-            DType::U8,
-        )
-        .unwrap();
+            let output = quantize(
+                input,
+                Value::Scalar(Scalar::F64(1.0)),
+                None,
+                None,
+                DType::U8,
+            );
+            if !device.supports_dtype(DType::U8) {
+                assert_unsupported_dtype(output.unwrap_err(), DType::U8);
+                continue;
+            }
+            let output = output.unwrap();
 
-        assert_eq!(
-            output.into_data().iter::<u64>().collect::<Vec<_>>(),
-            [0, 0, 2, 255]
-        );
+            assert_eq!(output.dtype(), DType::U8);
+            assert_eq!(
+                output.into_data().iter::<u64>().collect::<Vec<_>>(),
+                [0, 0, 2, 255]
+            );
+        }
     }
 
     #[test]
     fn rounds_before_adding_the_zero_point() {
-        let device = Device::default();
-        let input = DynTensor::from_data(TensorData::new(vec![0.5_f32], [1]), 1, &device).unwrap();
+        for device in test_devices() {
+            let input =
+                DynTensor::from_data(TensorData::new(vec![0.5_f32], [1]), 1, &device).unwrap();
 
-        let output = quantize(
-            input,
-            Value::Scalar(Scalar::F64((5.0_f32 / 255.0_f32) as f64)),
-            Some(Value::Scalar(Scalar::U64(153))),
-            None,
-            DType::U8,
-        )
-        .unwrap();
+            let output = quantize(
+                input,
+                Value::Scalar(Scalar::F64((5.0_f32 / 255.0_f32) as f64)),
+                Some(Value::Scalar(Scalar::U64(153))),
+                None,
+                DType::U8,
+            );
+            if !device.supports_dtype(DType::U8) {
+                assert_unsupported_dtype(output.unwrap_err(), DType::U8);
+                continue;
+            }
 
-        assert_eq!(output.into_data().iter::<u64>().collect::<Vec<_>>(), [179]);
+            assert_eq!(
+                output
+                    .unwrap()
+                    .into_data()
+                    .iter::<u64>()
+                    .collect::<Vec<_>>(),
+                [179]
+            );
+        }
     }
 
     #[test]
     fn qlinear_matmul_saturates_the_requantized_product() {
-        // Only the flex backend materializes int8 tensors.
-        let device = Device::flex();
+        for device in test_devices() {
+            if !device.supports_dtype(DType::I8) {
+                let upload = Value::from_tensor_data(
+                    TensorData::new(vec![100_i8, -100], [2, 1]),
+                    2,
+                    &device,
+                );
+                assert_unsupported_dtype(upload.unwrap_err(), DType::I8);
+                continue;
+            }
+            assert_saturates_the_requantized_product(&device);
+        }
+    }
+
+    fn assert_saturates_the_requantized_product(device: &Device) {
         let node = QLinearMatMulNodeBuilder::new("qlinear_matmul")
             .input_tensor("a", 2, DType::I8)
             .input_scalar("a_scale", DType::F32)
@@ -267,12 +302,12 @@ mod tests {
         let mut env = Env::new();
         env.insert(
             "a".into(),
-            Value::from_tensor_data(TensorData::new(vec![100_i8, -100], [2, 1]), 2, &device)
+            Value::from_tensor_data(TensorData::new(vec![100_i8, -100], [2, 1]), 2, device)
                 .unwrap(),
         );
         env.insert(
             "b".into(),
-            Value::from_tensor_data(TensorData::new(vec![100_i8, 1], [1, 2]), 2, &device).unwrap(),
+            Value::from_tensor_data(TensorData::new(vec![100_i8, 1], [1, 2]), 2, device).unwrap(),
         );
         for name in ["a_scale", "b_scale", "y_scale"] {
             env.insert(name.into(), Value::Scalar(Scalar::F64(1.0)));
@@ -281,7 +316,7 @@ mod tests {
             env.insert(name.into(), Value::Scalar(Scalar::I64(0)));
         }
 
-        let output = qlinear_matmul(&node, &env, &device)
+        let output = qlinear_matmul(&node, &env, device)
             .unwrap()
             .pop()
             .unwrap()

@@ -30,6 +30,22 @@ fn rank_overflow(rank: usize) -> TynxError {
     }
 }
 
+/// Refuse a narrow integer dtype that the device cannot store.
+///
+/// Device support for 8- and 16-bit integers varies: WGSL has no 8-bit integer type, for
+/// example. Burn accepts such a dtype anyway and queues kernels that fail to compile, which only
+/// surfaces when the data is read.
+pub(crate) fn ensure_dtype_supported(dtype: DType, device: &Device) -> Result<()> {
+    if matches!(dtype, DType::I8 | DType::I16 | DType::U8 | DType::U16)
+        && !device.supports_dtype(dtype)
+    {
+        return Err(TynxError::UnsupportedOp(format!(
+            "tensor dtype {dtype:?} is not supported on device {device:?}; refusing to substitute invalid device data"
+        )));
+    }
+    Ok(())
+}
+
 fn ensure_same_device(operation: &str, left: &Device, right: &Device) -> Result<()> {
     if left.clone().inner() == right.clone().inner() {
         return Ok(());
@@ -2335,6 +2351,7 @@ impl DynTensor {
 impl DynInt {
     /// Create an uninitialized integer tensor with an explicit shape and dtype.
     pub fn empty(dims: &[usize], device: &Device, dtype: DType) -> Result<Self> {
+        ensure_dtype_supported(dtype, device)?;
         Ok(match dims {
             [d0] => Self::R1(Tensor::<1, Int>::empty([*d0], (device, dtype))),
             [d0, d1] => Self::R2(Tensor::<2, Int>::empty([*d0, *d1], (device, dtype))),
@@ -2362,6 +2379,7 @@ impl DynInt {
         device: &Device,
         dtype: DType,
     ) -> Result<Self> {
+        ensure_dtype_supported(dtype, device)?;
         Ok(match dims {
             [d0] => Self::R1(Tensor::<1, Int>::random(
                 [*d0],
@@ -2399,6 +2417,7 @@ impl DynInt {
 
     /// Create a rank-one integer range with a nonzero signed step.
     pub fn arange(start: i64, end: i64, step: i64, device: &Device, dtype: DType) -> Result<Self> {
+        ensure_dtype_supported(dtype, device)?;
         if step == 0 {
             return Err(TynxError::Shape("arange step must be nonzero".to_string()));
         }
@@ -2420,6 +2439,7 @@ impl DynInt {
 
     /// Create an integer tensor filled with one value and an explicit dtype.
     pub fn full(dims: &[usize], value: i64, device: &Device, dtype: DType) -> Result<Self> {
+        ensure_dtype_supported(dtype, device)?;
         Ok(match dims {
             [d0] => Self::R1(Tensor::<1, Int>::full([*d0], value, (device, dtype))),
             [d0, d1] => Self::R2(Tensor::<2, Int>::full([*d0, *d1], value, (device, dtype))),
@@ -3490,11 +3510,72 @@ impl DynBool {
     }
 }
 
+/// Test helpers for dtypes whose support varies by device.
+#[cfg(test)]
+pub(crate) mod device_support {
+    use burn::tensor::{DType, Device};
+
+    use crate::TynxError;
+
+    /// Flex, plus the default device when it is a different one.
+    pub(crate) fn test_devices() -> Vec<Device> {
+        let flex = Device::flex();
+        let default = Device::default();
+        if default == flex {
+            vec![flex]
+        } else {
+            vec![flex, default]
+        }
+    }
+
+    /// Assert that `error` refuses `dtype` because the device cannot store it.
+    pub(crate) fn assert_unsupported_dtype(error: TynxError, dtype: DType) {
+        let expected = format!("tensor dtype {dtype:?} is not supported on device");
+        assert!(
+            matches!(&error, TynxError::UnsupportedOp(message) if message.starts_with(&expected)),
+            "expected the {dtype:?} refusal, got {error:?}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use burn::tensor::Device;
 
-    use super::*;
+    use super::{
+        device_support::{assert_unsupported_dtype, test_devices},
+        *,
+    };
+
+    #[cfg(all(feature = "wgpu", not(feature = "vulkan")))]
+    #[test]
+    fn wgsl_devices_cannot_store_8_bit_integers() {
+        // Keeps the refusal branches of the narrow integer tests exercised on WGSL.
+        let device = Device::default();
+
+        assert!(!device.supports_dtype(DType::I8));
+        assert!(!device.supports_dtype(DType::U8));
+    }
+
+    #[test]
+    fn creates_narrow_integer_tensors_only_on_devices_that_store_them() {
+        for device in test_devices() {
+            for dtype in [DType::I8, DType::I16, DType::U8, DType::U16] {
+                let created = DynInt::full(&[2], 7, &device, dtype);
+                if !device.supports_dtype(dtype) {
+                    assert_unsupported_dtype(created.unwrap_err(), dtype);
+                    continue;
+                }
+                let created = created.unwrap();
+
+                assert_eq!(created.dtype(), dtype);
+                assert_eq!(
+                    created.into_data().iter::<i64>().collect::<Vec<_>>(),
+                    [7, 7]
+                );
+            }
+        }
+    }
 
     #[test]
     fn reports_runtime_metadata() {

@@ -855,14 +855,28 @@ mod tests {
 
     #[test]
     fn preserves_integer_input_dtypes() {
-        let device = Device::default();
+        let mut devices = vec![Device::flex()];
+        if Device::default() != Device::flex() {
+            devices.push(Device::default());
+        }
         let reference = Reference::U8(vec![255], vec![1]);
-        let actual = reference.to_value(&device).unwrap();
-        let widened =
-            Value::from_tensor_data(TensorData::new(vec![255_i64], [1]), 1, &device).unwrap();
+        for device in devices {
+            let actual = reference.to_value(&device);
+            if !device.supports_dtype(DType::U8) {
+                // The reference is refused, not widened into a passing comparison.
+                let error = actual.unwrap_err();
+                assert!(
+                    error.starts_with("unsupported operator: tensor dtype U8 is not supported"),
+                    "{error}"
+                );
+                continue;
+            }
+            let widened =
+                Value::from_tensor_data(TensorData::new(vec![255_i64], [1]), 1, &device).unwrap();
 
-        assert!(compare_value(&reference, &actual).is_ok());
-        assert!(compare_value(&reference, &widened).is_err());
+            assert!(compare_value(&reference, &actual.unwrap()).is_ok());
+            assert!(compare_value(&reference, &widened).is_err());
+        }
     }
 
     #[test]

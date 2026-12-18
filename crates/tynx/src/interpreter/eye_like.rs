@@ -4,7 +4,7 @@ use burn::tensor::{Bool, Device, Tensor};
 use onnx_ir::{DType, node::eye_like::EyeLikeNode};
 
 use super::{Env, resolve, shape};
-use crate::{DynBool, Result, TynxError, Value};
+use crate::{DynBool, Result, TynxError, Value, tensor::ensure_dtype_supported};
 
 pub(super) fn eye_like(node: &EyeLikeNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let input = resolve::first(env, &node.name, &node.inputs, device)?;
@@ -23,6 +23,7 @@ pub(super) fn eye_like(node: &EyeLikeNode, env: &Env, device: &Device) -> Result
     let output = if output_dtype.is_float() {
         Value::Tensor(mask.to_float(output_dtype))
     } else if output_dtype.is_int() || output_dtype.is_uint() {
+        ensure_dtype_supported(output_dtype, device)?;
         Value::Int(mask.to_int(output_dtype))
     } else if output_dtype.is_bool() {
         Value::Bool(mask)
@@ -54,6 +55,40 @@ mod tests {
     };
 
     use super::*;
+    use crate::tensor::device_support::{assert_unsupported_dtype, test_devices};
+
+    #[test]
+    fn creates_a_narrow_integer_diagonal_only_on_devices_that_store_it() {
+        let node = EyeLikeNodeBuilder::new("eye_like")
+            .input_tensor("x", 2, DType::F32)
+            .output_tensor("y", 2, DType::U8)
+            .config(EyeLikeConfig {
+                dtype: Some(DType::U8),
+                k: 0,
+            })
+            .build();
+        for device in test_devices() {
+            let mut env = Env::new();
+            env.insert(
+                "x".into(),
+                Value::from_tensor_data(TensorData::new(vec![0.0_f32; 4], [2, 2]), 2, &device)
+                    .unwrap(),
+            );
+
+            let output = eye_like(&node, &env, &device);
+            if !device.supports_dtype(DType::U8) {
+                assert_unsupported_dtype(output.unwrap_err(), DType::U8);
+                continue;
+            }
+            let output = output.unwrap().pop().unwrap().into_int().unwrap();
+
+            assert_eq!(output.dtype(), DType::U8);
+            assert_eq!(
+                output.into_data().iter::<i64>().collect::<Vec<_>>(),
+                [1, 0, 0, 1]
+            );
+        }
+    }
 
     #[test]
     fn creates_an_offset_integer_diagonal() {

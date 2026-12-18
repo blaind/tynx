@@ -349,6 +349,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::tensor::device_support::{assert_unsupported_dtype, test_devices};
 
     #[test]
     fn executes_linear_with_transposed_weight_and_bias() {
@@ -510,31 +511,37 @@ mod tests {
             .input_tensor("b_zero", 1, DType::U8)
             .output_tensor("y", 2, DType::I32)
             .build();
-        let device = Device::default();
-        let mut env = Env::new();
-        for (name, values, dims, rank) in [
-            ("a", vec![2_u8, 3, 4, 5], vec![2, 2], 2),
-            ("b", vec![6_u8, 7, 8, 9], vec![2, 2], 2),
-            ("a_zero", vec![1_u8, 2], vec![2], 1),
-            ("b_zero", vec![3_u8, 4], vec![2], 1),
-        ] {
-            env.insert(
-                name.into(),
-                Value::from_tensor_data(TensorData::new(values, dims), rank, &device).unwrap(),
-            );
+        for device in test_devices() {
+            let mut env = Env::new();
+            for (name, values, dims, rank) in [
+                ("a", vec![2_u8, 3, 4, 5], vec![2, 2], 2),
+                ("b", vec![6_u8, 7, 8, 9], vec![2, 2], 2),
+                ("a_zero", vec![1_u8, 2], vec![2], 1),
+                ("b_zero", vec![3_u8, 4], vec![2], 1),
+            ] {
+                let value = Value::from_tensor_data(TensorData::new(values, dims), rank, &device);
+                if !device.supports_dtype(DType::U8) {
+                    assert_unsupported_dtype(value.unwrap_err(), DType::U8);
+                    continue;
+                }
+                env.insert(name.into(), value.unwrap());
+            }
+            if !device.supports_dtype(DType::U8) {
+                continue;
+            }
+
+            let output = matmul_integer(&node, &env, &device)
+                .unwrap()
+                .pop()
+                .unwrap()
+                .into_int()
+                .unwrap()
+                .into_data()
+                .iter::<i32>()
+                .collect::<Vec<_>>();
+
+            assert_eq!(output, [13, 13, 21, 21]);
         }
-
-        let output = matmul_integer(&node, &env, &device)
-            .unwrap()
-            .pop()
-            .unwrap()
-            .into_int()
-            .unwrap()
-            .into_data()
-            .iter::<i32>()
-            .collect::<Vec<_>>();
-
-        assert_eq!(output, [13, 13, 21, 21]);
     }
 
     #[test]

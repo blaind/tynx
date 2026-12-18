@@ -7,7 +7,7 @@ use onnx_ir::{
 };
 
 use super::{Env, resolve};
-use crate::{Result, Scalar, TynxError, Value};
+use crate::{Result, Scalar, TynxError, Value, tensor::ensure_dtype_supported};
 
 pub(super) fn cast(node: &CastNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     cast_input(&node.name, &node.inputs, node.config.to, env, device)
@@ -44,6 +44,9 @@ pub(super) fn cast_value(input: Value, target: DType, device: &Device) -> Result
     }
 
     if target.is_int() || target.is_uint() {
+        if let Some(device) = input.device() {
+            ensure_dtype_supported(target, &device)?;
+        }
         return Ok(match input {
             Value::Tensor(tensor) => Value::Int(tensor.to_int(target)),
             Value::Int(tensor) => Value::Int(tensor.cast(target)),
@@ -87,7 +90,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::DynTensor;
+    use crate::{
+        DynTensor,
+        tensor::device_support::{assert_unsupported_dtype, test_devices},
+    };
 
     #[test]
     fn casts_float_tensor_to_explicit_integer_dtype() {
@@ -96,28 +102,34 @@ mod tests {
             .output_tensor("y", 1, DType::I16)
             .config(CastConfig::new(DType::I16))
             .build();
-        let mut env = Env::new();
-        env.insert(
-            "x".into(),
-            Value::Tensor(
-                DynTensor::from_data(
-                    TensorData::new(vec![-2.8_f32, 0.0, 3.9], [3]),
-                    1,
-                    &Device::default(),
-                )
-                .unwrap(),
-            ),
-        );
+        for device in test_devices() {
+            let mut env = Env::new();
+            env.insert(
+                "x".into(),
+                Value::Tensor(
+                    DynTensor::from_data(
+                        TensorData::new(vec![-2.8_f32, 0.0, 3.9], [3]),
+                        1,
+                        &device,
+                    )
+                    .unwrap(),
+                ),
+            );
 
-        let output = cast(&node, &env, &Device::default()).unwrap();
-        let Value::Int(output) = output.into_iter().next().unwrap() else {
-            panic!("expected integer tensor output");
-        };
-        assert_eq!(output.dtype(), DType::I16);
-        assert_eq!(
-            output.into_data().iter::<i64>().collect::<Vec<_>>(),
-            [-2, 0, 3]
-        );
+            let output = cast(&node, &env, &device);
+            if !device.supports_dtype(DType::I16) {
+                assert_unsupported_dtype(output.unwrap_err(), DType::I16);
+                continue;
+            }
+            let Value::Int(output) = output.unwrap().into_iter().next().unwrap() else {
+                panic!("expected integer tensor output");
+            };
+            assert_eq!(output.dtype(), DType::I16);
+            assert_eq!(
+                output.into_data().iter::<i64>().collect::<Vec<_>>(),
+                [-2, 0, 3]
+            );
+        }
     }
 
     #[test]
