@@ -319,6 +319,35 @@ def test_compile_replay_preserves_input_and_parameter_gradients() -> None:
     assert weight.grad.tolist() == [[4.0], [-2.0]]
 
 
+def test_same_dtype_casts_are_captured_as_the_tensor_itself() -> None:
+    weight = tynx.Parameter([[2.0], [-1.0]], name="weight")
+
+    @tynx.compile(fullgraph=True)
+    def plain(input: tynx.Tensor) -> tynx.Tensor:
+        return input @ weight
+
+    @tynx.compile(fullgraph=True)
+    def cast(input: tynx.Tensor) -> tynx.Tensor:
+        return input.float() @ weight.float().to(dtype="float32")
+
+    plain(tynx.Tensor([[0.0, 0.0]], requires_grad=True))
+    input = tynx.Tensor([[1.0, 3.0]], requires_grad=True)
+    cast(input).sum().backward()
+    replayed = cast(tynx.Tensor([[4.0, -2.0]]))
+
+    assert replayed.tolist() == [[10.0]]
+    assert input.grad is not None
+    assert input.grad.tolist() == [[2.0, -1.0]]
+    assert weight.grad is not None
+    assert weight.grad.tolist() == [[1.0], [3.0]]
+    assert (cast.compile_count, cast.fallback_count, cast.replay_count) == (1, 0, 1)
+    assert cast.node_counts == plain.node_counts
+
+    converting = tynx.compile(lambda input: input.long(), fullgraph=True)
+    with pytest.raises(RuntimeError, match=r"cannot capture Tensor\.to\(\)/cast\(\)"):
+        converting(tynx.Tensor([1.0]))
+
+
 def test_compatible_optimizer_updates_do_not_recompile() -> None:
     weight = tynx.Parameter([[1.0]], name="weight")
     optimizer = tynx.optim.SGD([weight], lr=0.1)
