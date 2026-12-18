@@ -4,7 +4,7 @@ use burn::tensor::{DType, Device, TensorData};
 
 use crate::{
     error::{Result, TynxError},
-    tensor::{DynBool, DynInt, DynTensor},
+    tensor::{DynBool, DynInt, DynTensor, ensure_dtype_supported},
 };
 
 /// A host-side scalar value.
@@ -66,11 +66,7 @@ impl Value {
             return Ok(Self::Scalar(scalar_from_tensor_data(&data)?));
         }
 
-        if is_narrow_integer(dtype) && !is_flex_device(device) {
-            return Err(TynxError::UnsupportedOp(format!(
-                "tensor dtype {dtype:?} is not supported on device {device:?}; refusing to substitute invalid device data"
-            )));
-        }
+        ensure_dtype_supported(dtype, device)?;
 
         Ok(match dtype {
             DType::Bool(_) => Self::Bool(DynBool::from_data(data, rank, device)?),
@@ -138,22 +134,6 @@ fn is_integer(dtype: DType) -> bool {
     dtype.is_int() || dtype.is_uint()
 }
 
-fn is_narrow_integer(dtype: DType) -> bool {
-    matches!(dtype, DType::I8 | DType::I16 | DType::U8 | DType::U16)
-}
-
-fn is_flex_device(device: &Device) -> bool {
-    #[cfg(feature = "flex")]
-    {
-        *device == Device::flex()
-    }
-    #[cfg(not(feature = "flex"))]
-    {
-        let _ = device;
-        false
-    }
-}
-
 fn scalar_from_tensor_data(data: &TensorData) -> Result<Scalar> {
     let empty = || TynxError::Shape("empty rank-0 tensor".to_string());
 
@@ -174,6 +154,7 @@ mod tests {
     use burn::tensor::Device;
 
     use super::*;
+    use crate::tensor::device_support::{assert_unsupported_dtype, test_devices};
 
     #[test]
     fn converts_scalars_to_f64() {
@@ -242,20 +223,38 @@ mod tests {
         assert!(matches!(unsigned, Value::Scalar(Scalar::U64(u64::MAX))));
     }
 
-    #[cfg(feature = "vulkan")]
     #[test]
-    fn rejects_narrow_integer_uploads_on_wgpu_devices() {
-        let device = Device::vulkan(burn::tensor::DeviceKind::DefaultDevice);
+    fn uploads_narrow_integers_only_to_devices_that_store_them() {
+        for device in test_devices() {
+            let scalar = Value::from_tensor_data(
+                TensorData::new(vec![1_i8], Vec::<usize>::new()),
+                0,
+                &device,
+            )
+            .unwrap();
+            assert!(matches!(scalar, Value::Scalar(Scalar::I64(1))));
 
-        let scalar =
-            Value::from_tensor_data(TensorData::new(vec![1_i8], Vec::<usize>::new()), 0, &device)
-                .unwrap();
+            for data in [
+                TensorData::new(vec![1_i8, -2, i8::MIN], [3]),
+                TensorData::new(vec![-300_i16, 2, i16::MAX], [3]),
+                TensorData::new(vec![0_u8, 128, u8::MAX], [3]),
+                TensorData::new(vec![0_u16, 2, u16::MAX], [3]),
+            ] {
+                let dtype = data.dtype();
+                let expected = data.iter::<i64>().collect::<Vec<_>>();
+                let uploaded = Value::from_tensor_data(data, 1, &device);
+                if !device.supports_dtype(dtype) {
+                    assert_unsupported_dtype(uploaded.unwrap_err(), dtype);
+                    continue;
+                }
+                let uploaded = uploaded.unwrap().into_int().unwrap();
 
-        let error =
-            Value::from_tensor_data(TensorData::new(vec![1_i8, -2], [2]), 1, &device).unwrap_err();
-
-        assert!(matches!(scalar, Value::Scalar(Scalar::I64(1))));
-        assert!(error.to_string().contains("dtype I8 is not supported"));
-        assert!(error.to_string().contains("refusing to substitute"));
+                assert_eq!(uploaded.dtype(), dtype);
+                assert_eq!(
+                    uploaded.into_data().iter::<i64>().collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
     }
 }
