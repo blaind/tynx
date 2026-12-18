@@ -196,6 +196,40 @@ fn replays_embedding_with_repeated_indices_and_current_weight() {
 }
 
 #[test]
+fn replay_keeps_each_value_until_its_last_read() {
+    let device = Device::default();
+    let input = tensor(&[1.0, -2.0, 3.0, -4.0], [2, 2], &device);
+    let mut builder = GraphBuilder::new();
+    let x = builder.input(&input);
+    let doubled = builder.binary(BinaryOp::Add, x, x).unwrap();
+    // The last read of `doubled` would be this node, but a later node reads it again.
+    let squared = builder
+        .binary(BinaryOp::Multiply, doubled, doubled)
+        .unwrap();
+    builder.unary(UnaryOp::Relu, squared).unwrap();
+    let halves = builder.split(squared, vec![1, 1], 0).unwrap();
+    let late = builder.binary(BinaryOp::Add, halves[1], doubled).unwrap();
+    let first = builder.unary(UnaryOp::Negate, halves[0]).unwrap();
+    // An output that later nodes also read must survive their reads.
+    let graph = builder.finish(vec![first, late, squared, x]).unwrap();
+
+    for _ in 0..2 {
+        let outputs = graph.run(std::slice::from_ref(&input), false).unwrap();
+        let outputs = outputs.into_iter().map(values).collect::<Vec<_>>();
+        assert_eq!(
+            outputs,
+            [
+                vec![-4.0, -16.0],
+                vec![38.0, 60.0, 42.0, 56.0],
+                vec![4.0, 16.0, 36.0, 64.0],
+                vec![1.0, -2.0, 3.0, -4.0],
+            ]
+        );
+    }
+    assert_eq!(values(input), [1.0, -2.0, 3.0, -4.0]);
+}
+
+#[test]
 fn exact_input_signature_rejects_shape_changes() {
     let device = Device::autodiff(Device::default());
     let input = tensor(&[1.0, 2.0, 3.0, 4.0], [2, 2], &device);

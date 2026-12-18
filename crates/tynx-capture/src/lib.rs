@@ -326,6 +326,8 @@ enum Node {
 enum NodeValue {
     Tensor(Box<Value>),
     Outputs(Vec<Value>),
+    /// Dropped after its last read, so the operation reading it last holds its only handle.
+    Released,
 }
 
 #[derive(Debug, Clone)]
@@ -610,12 +612,14 @@ impl GraphBuilder {
             .iter()
             .map(|output| differentiable[output.index()])
             .collect();
+        let releases = release_schedule(&self.nodes, &self.effects, &outputs);
         Ok(Graph {
             nodes: self.nodes,
             input_signatures: self.input_signatures,
             outputs,
             output_differentiability,
             effects: self.effects,
+            releases,
         })
     }
 
@@ -641,6 +645,60 @@ impl GraphBuilder {
             effect,
         });
     }
+}
+
+/// The values each node reads, in the order replay passes them to its operation.
+fn node_reads(node: &Node) -> Vec<ValueId> {
+    match node {
+        Node::Input(_) | Node::Parameter(_) => Vec::new(),
+        Node::Unary { input, .. } | Node::Split { input, .. } => vec![*input],
+        Node::Binary { left, right, .. } => vec![*left, *right],
+        Node::Gather { input, indices, .. } | Node::IndexSelect { input, indices, .. } => {
+            vec![*input, *indices]
+        }
+        Node::Embedding {
+            weight, indices, ..
+        } => vec![*weight, *indices],
+        Node::Conv2d {
+            input,
+            weight,
+            bias,
+            ..
+        } => [*input, *weight].into_iter().chain(*bias).collect(),
+        Node::Combine { inputs, .. } | Node::Operation { inputs, .. } => inputs.clone(),
+        Node::Output { producer, .. } => vec![*producer],
+    }
+}
+
+/// For each node, the values replay drops once that node has fetched its operands.
+///
+/// A value goes at its last read by a node or an effect, or at the next node when nothing reads
+/// it; graph outputs stay until the end. Burn fusion lets an operation consume an operand in place,
+/// and elide it from a fused kernel, only when the operation holds its sole handle, as when Rust
+/// code passes intermediates by value.
+fn release_schedule(
+    nodes: &[Node],
+    effects: &[PositionedEffect],
+    outputs: &[ValueId],
+) -> Vec<Vec<ValueId>> {
+    let mut last_read = (1..=nodes.len()).collect::<Vec<_>>();
+    for (index, node) in nodes.iter().enumerate() {
+        for read in node_reads(node) {
+            last_read[read.index()] = last_read[read.index()].max(index);
+        }
+    }
+    for effect in effects {
+        if let Effect::Backward { loss, .. } = &effect.effect {
+            last_read[loss.index()] = last_read[loss.index()].max(effect.before_node);
+        }
+    }
+    let mut schedule = vec![Vec::new(); nodes.len()];
+    for (value, step) in last_read.into_iter().enumerate() {
+        if step < nodes.len() && !outputs.iter().any(|output| output.index() == value) {
+            schedule[step].push(ValueId(value));
+        }
+    }
+    schedule
 }
 
 fn node_differentiability(nodes: &[Node]) -> Vec<bool> {
@@ -693,6 +751,7 @@ pub struct Graph {
     outputs: Vec<ValueId>,
     output_differentiability: Vec<bool>,
     effects: Vec<PositionedEffect>,
+    releases: Vec<Vec<ValueId>>,
 }
 
 impl Graph {
@@ -744,6 +803,8 @@ impl Graph {
     }
 
     /// Replay the graph with exact-signature float, integer, or boolean tensor inputs.
+    ///
+    /// Each intermediate is dropped after its last read, as eager Rust code would drop it.
     pub fn run_values(&self, inputs: &[Value], tracking: bool) -> Result<Vec<Value>> {
         self.validate_value_inputs(inputs)?;
 
@@ -756,116 +817,11 @@ impl Graph {
             {
                 execute_effect(&effects.next().expect("peeked effect").effect, &values)?;
             }
-            let value =
-                match node {
-                    Node::Input(input) => NodeValue::Tensor(Box::new(inputs[*input].clone())),
-                    Node::Parameter(guard) => {
-                        guard.validate()?;
-                        if tracking {
-                            NodeValue::Tensor(Box::new(Value::Tensor(guard.slot.read())))
-                        } else {
-                            NodeValue::Tensor(Box::new(Value::Tensor(guard.slot.value())))
-                        }
-                    }
-                    Node::Unary { op, input } => {
-                        NodeValue::Tensor(Box::new(execute_unary(op, value(&values, *input)?)?))
-                    }
-                    Node::Binary { op, left, right } => NodeValue::Tensor(Box::new(
-                        execute_binary(*op, value(&values, *left)?, value(&values, *right)?)?,
-                    )),
-                    Node::Gather {
-                        input,
-                        dim,
-                        indices,
-                        validate_indices,
-                    } => NodeValue::Tensor(Box::new(execute_gather(
-                        value(&values, *input)?,
-                        *dim,
-                        value(&values, *indices)?,
-                        *validate_indices,
-                    )?)),
-                    Node::Embedding {
-                        weight,
-                        indices,
-                        padding_idx,
-                        validate_indices,
-                    } => NodeValue::Tensor(Box::new(execute_embedding(
-                        value(&values, *weight)?,
-                        value(&values, *indices)?,
-                        *padding_idx,
-                        *validate_indices,
-                    )?)),
-                    Node::IndexSelect {
-                        input,
-                        dim,
-                        indices,
-                        allow_negative,
-                    } => NodeValue::Tensor(Box::new(execute_index_select(
-                        value(&values, *input)?,
-                        *dim,
-                        value(&values, *indices)?,
-                        *allow_negative,
-                    )?)),
-                    Node::Conv2d {
-                        input,
-                        weight,
-                        bias,
-                        stride,
-                        padding,
-                        dilation,
-                        groups,
-                    } => NodeValue::Tensor(Box::new(execute_conv2d(
-                        value(&values, *input)?,
-                        value(&values, *weight)?,
-                        bias.map(|bias| value(&values, bias)).transpose()?,
-                        *stride,
-                        *padding,
-                        *dilation,
-                        *groups,
-                    )?)),
-                    Node::Combine { inputs, dim, stack } => {
-                        let inputs = inputs
-                            .iter()
-                            .map(|input| value(&values, *input))
-                            .collect::<Result<Vec<_>>>()?;
-                        NodeValue::Tensor(Box::new(execute_combine(inputs, *dim, *stack)?))
-                    }
-                    Node::Split { input, sizes, dim } => {
-                        NodeValue::Outputs(execute_split(value(&values, *input)?, sizes, *dim)?)
-                    }
-                    Node::Operation {
-                        operation,
-                        inputs,
-                        guards,
-                    } => {
-                        for guard in guards {
-                            guard.validate()?;
-                        }
-                        let inputs = inputs
-                            .iter()
-                            .map(|input| value(&values, *input))
-                            .collect::<Result<Vec<_>>>()?;
-                        let outputs = operation.run(&inputs, tracking)?;
-                        if outputs.len() != operation.output_count() {
-                            return Err(TynxError::TypeMismatch(format!(
-                                "captured operation declared {} outputs but returned {}",
-                                operation.output_count(),
-                                outputs.len()
-                            )));
-                        }
-                        NodeValue::Outputs(outputs)
-                    }
-                    Node::Output { producer, output } => {
-                        let outputs = operation_outputs(&values, *producer)?;
-                        let output = outputs.get(*output).cloned().ok_or_else(|| {
-                            TynxError::MissingValue(format!(
-                                "captured output {output} from node {}",
-                                producer.index()
-                            ))
-                        })?;
-                        NodeValue::Tensor(Box::new(output))
-                    }
-                };
+            let operands = fetch_operands(node, &values)?;
+            for released in &self.releases[index] {
+                values[released.index()] = NodeValue::Released;
+            }
+            let value = execute_node(node, operands, inputs, tracking)?;
             debug_assert_eq!(values.len(), index);
             values.push(value);
         }
@@ -924,6 +880,142 @@ impl Graph {
     }
 }
 
+/// Clone the values `node` reads, in [`node_reads`] order.
+fn fetch_operands(node: &Node, values: &[NodeValue]) -> Result<Vec<Value>> {
+    if let Node::Output { producer, output } = node {
+        let outputs = operation_outputs(values, *producer)?;
+        let output = outputs.get(*output).cloned().ok_or_else(|| {
+            TynxError::MissingValue(format!(
+                "captured output {output} from node {}",
+                producer.index()
+            ))
+        })?;
+        return Ok(vec![output]);
+    }
+    node_reads(node)
+        .into_iter()
+        .map(|read| value(values, read))
+        .collect()
+}
+
+fn next_operand(operands: &mut impl Iterator<Item = Value>) -> Result<Value> {
+    operands
+        .next()
+        .ok_or_else(|| TynxError::MissingValue("captured node operand".to_string()))
+}
+
+/// Run one node on operands fetched by [`fetch_operands`].
+fn execute_node(
+    node: &Node,
+    operands: Vec<Value>,
+    inputs: &[Value],
+    tracking: bool,
+) -> Result<NodeValue> {
+    let mut operands = operands.into_iter();
+    let operands = &mut operands;
+    let tensor = |value: Value| NodeValue::Tensor(Box::new(value));
+    Ok(match node {
+        Node::Input(input) => tensor(inputs[*input].clone()),
+        Node::Parameter(guard) => {
+            guard.validate()?;
+            tensor(Value::Tensor(if tracking {
+                guard.slot.read()
+            } else {
+                guard.slot.value()
+            }))
+        }
+        Node::Unary { op, .. } => tensor(execute_unary(op, next_operand(operands)?)?),
+        Node::Binary { op, .. } => {
+            let left = next_operand(operands)?;
+            tensor(execute_binary(*op, left, next_operand(operands)?)?)
+        }
+        Node::Gather {
+            dim,
+            validate_indices,
+            ..
+        } => {
+            let input = next_operand(operands)?;
+            tensor(execute_gather(
+                input,
+                *dim,
+                next_operand(operands)?,
+                *validate_indices,
+            )?)
+        }
+        Node::Embedding {
+            padding_idx,
+            validate_indices,
+            ..
+        } => {
+            let weight = next_operand(operands)?;
+            tensor(execute_embedding(
+                weight,
+                next_operand(operands)?,
+                *padding_idx,
+                *validate_indices,
+            )?)
+        }
+        Node::IndexSelect {
+            dim,
+            allow_negative,
+            ..
+        } => {
+            let input = next_operand(operands)?;
+            tensor(execute_index_select(
+                input,
+                *dim,
+                next_operand(operands)?,
+                *allow_negative,
+            )?)
+        }
+        Node::Conv2d {
+            bias,
+            stride,
+            padding,
+            dilation,
+            groups,
+            ..
+        } => {
+            let input = next_operand(operands)?;
+            let weight = next_operand(operands)?;
+            let bias = bias.map(|_| next_operand(operands)).transpose()?;
+            tensor(execute_conv2d(
+                input, weight, bias, *stride, *padding, *dilation, *groups,
+            )?)
+        }
+        Node::Combine { dim, stack, .. } => {
+            tensor(execute_combine(operands.collect(), *dim, *stack)?)
+        }
+        Node::Split { sizes, dim, .. } => {
+            NodeValue::Outputs(execute_split(next_operand(operands)?, sizes, *dim)?)
+        }
+        Node::Operation {
+            operation, guards, ..
+        } => {
+            for guard in guards {
+                guard.validate()?;
+            }
+            let outputs = operation.run(&operands.collect::<Vec<_>>(), tracking)?;
+            if outputs.len() != operation.output_count() {
+                return Err(TynxError::TypeMismatch(format!(
+                    "captured operation declared {} outputs but returned {}",
+                    operation.output_count(),
+                    outputs.len()
+                )));
+            }
+            NodeValue::Outputs(outputs)
+        }
+        Node::Output { .. } => tensor(next_operand(operands)?),
+    })
+}
+
+fn released(id: ValueId) -> TynxError {
+    TynxError::MissingValue(format!(
+        "captured node {} was released after its last read",
+        id.index()
+    ))
+}
+
 fn execute_effect(effect: &Effect, values: &[NodeValue]) -> Result<()> {
     match effect {
         Effect::ZeroGrad(parameters) => {
@@ -947,6 +1039,7 @@ fn value(values: &[NodeValue], id: ValueId) -> Result<Value> {
             "captured node {} is a multi-output operation",
             id.index()
         ))),
+        Some(NodeValue::Released) => Err(released(id)),
         None => Err(TynxError::MissingValue(format!(
             "captured node {}",
             id.index()
@@ -961,6 +1054,7 @@ fn operation_outputs(values: &[NodeValue], id: ValueId) -> Result<&[Value]> {
             "captured node {} is not a multi-output operation",
             id.index()
         ))),
+        Some(NodeValue::Released) => Err(released(id)),
         None => Err(TynxError::MissingValue(format!(
             "captured node {}",
             id.index()
