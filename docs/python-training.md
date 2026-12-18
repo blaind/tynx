@@ -37,8 +37,11 @@ fine-tuning, and a captured imported PPO update.
   to the rank-one scalar floor above.
 - Training is currently `float32` only. Integer and boolean tensors participate in indexing,
   selection, targets, and masks but do not carry gradients.
-- `float()`, `long()`, and `bool()` always return a new tensor, even when the dtype already
-  matches. There is no `half()` or `int()`: tensors cannot be cast to `float16` or `int32`.
+- `float()`, `long()`, `bool()`, `cast()`, and `to()` return the tensor itself when its dtype
+  already matches, as in PyTorch, so a `Parameter` stays that `Parameter`. A call that changes the
+  dtype returns a new tensor, and `tynx.compile` runs a function containing one eagerly (or raises
+  under `fullgraph=True`). There is no `half()` or `int()`: tensors cannot be cast to `float16` or
+  `int32`.
 - Adopted external storage can report either dtype and computes only with operands of that same
   dtype. `float16` supports arithmetic, comparisons, the float unary operations, reductions,
   extrema, `where`, views, and matmul on devices with half-precision kernels. `int32` supports

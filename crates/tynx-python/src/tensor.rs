@@ -56,8 +56,9 @@ use crate::{
 /// Burn-owned tensor state is confined to its construction thread.
 ///
 /// The small sendable outer shell lets the binding reject cross-thread access with an ordinary
-/// Python exception before touching thread-confined state. Operations return new tensors and
-/// delegate numerical semantics to `DynTensor`.
+/// Python exception before touching thread-confined state. Operations return new tensors, except
+/// that a cast to the current dtype returns the tensor itself, and delegate numerical semantics
+/// to `DynTensor`.
 #[pyclass(name = "Tensor", frozen, subclass)]
 pub(crate) struct PyTensor {
     // Unlike Python's numeric `threading.get_ident()`, Rust guarantees that a `ThreadId` is never
@@ -1338,32 +1339,41 @@ impl PyTensor {
         Self::from_value(self.source.value().detach()).with_inherited_int_bounds(self)
     }
 
-    /// Cast tensor values to one of Tynx's supported dtypes.
-    fn cast(&self, dtype: &str) -> PyResult<Self> {
-        self.to(None, Some(dtype))
+    /// Cast tensor values to one of Tynx's supported dtypes; a tensor of that dtype is returned
+    /// itself.
+    fn cast(slf: &Bound<'_, Self>, dtype: &str) -> PyResult<Py<Self>> {
+        Self::to(slf, None, Some(dtype))
     }
 
-    /// Cast to float32, like `cast("float32")`; a float32 tensor keeps its gradient path.
-    fn float(&self) -> PyResult<Self> {
-        self.cast("float32")
+    /// Cast to float32, like `cast("float32")`; a float32 tensor is returned itself.
+    fn float(slf: &Bound<'_, Self>) -> PyResult<Py<Self>> {
+        Self::cast(slf, "float32")
     }
 
-    /// Cast to int64, like `cast("int64")`.
-    fn long(&self) -> PyResult<Self> {
-        self.cast("int64")
+    /// Cast to int64, like `cast("int64")`; an int64 tensor is returned itself.
+    fn long(slf: &Bound<'_, Self>) -> PyResult<Py<Self>> {
+        Self::cast(slf, "int64")
     }
 
-    /// Cast to bool, like `cast("bool")`.
+    /// Cast to bool, like `cast("bool")`; a bool tensor is returned itself.
     #[pyo3(name = "bool")]
-    fn to_bool(&self) -> PyResult<Self> {
-        self.cast("bool")
+    fn to_bool(slf: &Bound<'_, Self>) -> PyResult<Py<Self>> {
+        Self::cast(slf, "bool")
     }
 
     /// Move or cast a tensor without a host staging path.
+    ///
+    /// As in PyTorch, a call that changes neither dtype nor device returns this tensor itself:
+    /// a `Parameter` stays that `Parameter`, with its gradient, and capture records nothing.
     #[pyo3(signature = (device=None, *, dtype=None))]
-    fn to(&self, device: Option<&Bound<'_, PyAny>>, dtype: Option<&str>) -> PyResult<Self> {
-        self.capture_unsupported("Tensor.to()/cast()")?;
-        let current = self.source.value();
+    fn to(
+        slf: &Bound<'_, Self>,
+        device: Option<&Bound<'_, PyAny>>,
+        dtype: Option<&str>,
+    ) -> PyResult<Py<Self>> {
+        let this = slf.get();
+        this.require_owner_thread()?;
+        let current = this.source.value();
         let mut positional_dtype = None;
         let device = match device {
             None => None,
@@ -1400,26 +1410,12 @@ impl PyTensor {
                 "Tensor.to() cannot move tensors between backends ({current_device:?} to {target_device:?}); create the tensor on the target device instead"
             )));
         }
-        let tracking = is_grad_enabled();
-        if matches!(current, TensorValue::Float(_)) && dtype == "float32" {
-            let output = self
-                .operation_input(tracking, "Tensor.to")?
-                .cast(tynx_core::DType::F32)
-                .to_device(&target_device);
-            return Ok(if tracking {
-                Self::from_operation(output, &[self])
-            } else {
-                Self::from_inner(output)
-            });
+        if dtype == current.dtype_name() {
+            return Ok(slf.clone().unbind());
         }
-        let preserve_bounds = current.dtype_name() == "int64" && dtype == "int64";
+        this.capture_unsupported("Tensor.to()/cast()")?;
         let output = current.detach().cast(dtype)?.move_to_device(&target_device);
-        let output = Self::from_value(output);
-        Ok(if preserve_bounds {
-            output.with_inherited_int_bounds(self)
-        } else {
-            output
-        })
+        Py::new(slf.py(), Self::from_value(output))
     }
 
     /// Replace stable Parameter/Buffer state from a compatible tensor without changing identity.

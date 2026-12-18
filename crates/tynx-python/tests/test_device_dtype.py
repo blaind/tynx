@@ -82,17 +82,60 @@ def test_torch_style_cast_aliases_convert_every_dtype_like_cast() -> None:
     assert booleans.bool().tolist() == [True, False]
 
 
-def test_same_dtype_alias_returns_a_new_tensor_not_the_parameter() -> None:
+def test_same_dtype_conversions_return_the_parameter_itself() -> None:
     parameter = tynx.Parameter([1.0, 2.0], name="weight")
 
-    converted = parameter.float()
-    parameter.copy_(tynx.Tensor([5.0, 6.0]))
+    conversions = [
+        parameter.float(),
+        parameter.cast("float32"),
+        parameter.to(),
+        parameter.to("float32"),
+        parameter.to(dtype="float32"),
+        parameter.to(parameter.device),
+        parameter.to(parameter.device, dtype="float32"),
+    ]
+    converted = parameter.long()
 
-    assert converted is not parameter
+    assert [value is parameter for value in conversions] == [True] * len(conversions)
+    assert converted.dtype == "int64"
     assert not isinstance(converted, tynx.Parameter)
-    assert converted.dtype == "float32"
-    assert converted.tolist() == [1.0, 2.0]
-    assert parameter.tolist() == [5.0, 6.0]
+
+
+def test_same_dtype_alias_of_a_parameter_is_the_leaf_holding_its_gradient() -> None:
+    parameter = tynx.Parameter([1.0, 2.0], name="weight")
+
+    weight = parameter.float()
+    (weight * tynx.Tensor([3.0, 4.0])).sum().backward()
+
+    assert weight.is_leaf
+    assert weight.grad is not None
+    assert weight.grad.tolist() == [3.0, 4.0]
+
+
+def test_same_dtype_conversions_keep_requires_grad_under_no_grad() -> None:
+    parameter = tynx.Parameter([1.0], name="weight")
+    leaf = tynx.Tensor([1.0, 2.0], requires_grad=True)
+
+    with tynx.no_grad():
+        weight = parameter.float()
+        aliases = [leaf.float(), leaf.cast("float32"), leaf.to("float32")]
+
+    assert weight is parameter
+    assert weight.requires_grad
+    assert [alias is leaf for alias in aliases] == [True, True, True]
+    assert [alias.requires_grad for alias in aliases] == [True, True, True]
+
+
+def test_same_dtype_discrete_conversions_return_the_tensor_itself() -> None:
+    integers = tynx.Tensor([3, -2], dtype="int64")
+    booleans = tynx.Tensor([True, False], dtype="bool")
+
+    assert integers.long() is integers
+    assert integers.cast("int64") is integers
+    assert integers.to("int64") is integers
+    assert booleans.bool() is booleans
+    assert booleans.cast("bool") is booleans
+    assert booleans.to(booleans.device) is booleans
 
 
 def test_float_alias_keeps_the_gradient_path_while_discrete_aliases_detach() -> None:
@@ -107,8 +150,6 @@ def test_float_alias_keeps_the_gradient_path_while_discrete_aliases_detach() -> 
     assert not value.long().requires_grad
     assert not value.bool().requires_grad
     assert not tynx.Tensor([1, 2], dtype="int64").float().requires_grad
-    with tynx.no_grad():
-        assert not value.float().requires_grad
 
 
 def test_float_operations_explain_how_to_convert_discrete_tensors() -> None:
