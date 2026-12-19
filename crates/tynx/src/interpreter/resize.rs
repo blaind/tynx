@@ -1,4 +1,4 @@
-//! ONNX Resize execution for NCHW tensors.
+//! ONNX Resize execution for NCW and NCHW tensors.
 
 use burn::tensor::{Device, TensorData};
 use onnx_ir::node::resize::{
@@ -9,39 +9,71 @@ use super::{Env, resolve, shape};
 use crate::{DynInt, DynTensor, Result, TynxError, Value};
 
 pub(super) fn resize(node: &ResizeNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
-    let input = resolve::first(env, &node.name, &node.inputs, device)?;
-    let dims = shape::value_dims(&input);
-    if dims.len() != 4 {
+    let mut value = resolve::first(env, &node.name, &node.inputs, device)?;
+    let dims = shape::value_dims(&value);
+    if !matches!(dims.len(), 3 | 4) {
         return Err(TynxError::UnsupportedOp(format!(
-            "Resize rank {} (only NCHW rank 4 is supported)",
+            "Resize rank {} (only NCW and NCHW are supported)",
             dims.len()
         )));
     }
-    let (output_size, scales) = resolve_geometry(node, env, device, &dims)?;
+    if node.config.antialias != 0 || node.config.exclude_outside != 0 {
+        return Err(TynxError::UnsupportedOp(
+            "Resize with antialias or exclude_outside".into(),
+        ));
+    }
+    let geometry = resolve_geometry(node, env, device, &dims)?;
     let crop_roi = resolve_crop_roi(node, env, device)?;
-
-    let output = match node.config.mode {
-        ResizeMode::Nearest => {
-            nearest_resize(node, input, &dims, output_size, scales, crop_roi, device)?
-        }
-        ResizeMode::Linear | ResizeMode::Cubic => match input {
-            Value::Tensor(tensor) => Value::Tensor(interpolate_2d(
-                tensor,
-                &dims,
-                output_size,
-                scales,
-                crop_roi,
-                node,
-                device,
-            )?),
-            other => {
-                return Err(TynxError::TypeMismatch(format!(
-                    "linear and cubic Resize require a float tensor, got {other:?}"
-                )));
+    if dims.len() == 3 && crop_roi.is_some() {
+        return Err(TynxError::UnsupportedOp(
+            "Resize tf_crop_and_resize on NCW".into(),
+        ));
+    }
+    for (axis, (output_size, scale)) in (2..dims.len()).zip(geometry) {
+        let roi = crop_roi.and_then(|roi| roi.for_axis(axis));
+        value = match node.config.mode {
+            ResizeMode::Nearest => {
+                let indices = nearest_indices(
+                    dims[axis],
+                    output_size,
+                    scale,
+                    &node.config.coordinate_transformation_mode,
+                    &node.config.nearest_mode,
+                    roi,
+                )?;
+                let indices =
+                    DynInt::from_data(TensorData::new(indices, [output_size]), 1, device)?;
+                match value {
+                    Value::Tensor(tensor) => Value::Tensor(tensor.select(axis, indices)?),
+                    Value::Int(tensor) => Value::Int(tensor.select(axis, indices)?),
+                    Value::Bool(tensor) => Value::Bool(tensor.select(axis, indices)?),
+                    other => {
+                        return Err(TynxError::TypeMismatch(format!(
+                            "Resize expects a tensor, got {other:?}"
+                        )));
+                    }
+                }
             }
-        },
-    };
-    Ok(vec![output])
+            ResizeMode::Linear | ResizeMode::Cubic => match value {
+                Value::Tensor(tensor) => Value::Tensor(interpolate_axis(
+                    tensor,
+                    axis,
+                    dims[axis],
+                    output_size,
+                    scale,
+                    roi,
+                    node,
+                    device,
+                )?),
+                other => {
+                    return Err(TynxError::TypeMismatch(format!(
+                        "linear and cubic Resize require a float tensor, got {other:?}"
+                    )));
+                }
+            },
+        };
+    }
+    Ok(vec![value])
 }
 
 fn resolve_geometry(
@@ -49,7 +81,12 @@ fn resolve_geometry(
     env: &Env,
     device: &Device,
     dims: &[usize],
-) -> Result<([usize; 2], [f64; 2])> {
+) -> Result<Vec<(usize, f64)>> {
+    if dims[2..].contains(&0) {
+        return Err(TynxError::Shape(
+            "Resize dimensions must be positive".into(),
+        ));
+    }
     if let Some(sizes) = &node.config.sizes {
         let sizes = match sizes {
             ResizeSizes::Static(sizes) => sizes.clone(),
@@ -68,19 +105,20 @@ fn resolve_geometry(
             })
             .collect::<Result<Vec<_>>>()?,
         };
-        let spatial = spatial_values(&sizes, "sizes")?;
-        if spatial[0] == 0 || spatial[1] == 0 {
+        let sizes = spatial_values(&sizes, dims, &dims[..2], "sizes")?;
+        if sizes
+            .iter()
+            .any(|&size| size == 0 || size > isize::MAX as usize / size_of::<i64>())
+        {
             return Err(TynxError::Shape(
-                "Resize output sizes must be positive".into(),
+                "Resize output sizes must be positive and fit an index buffer".into(),
             ));
         }
-        return Ok((
-            spatial,
-            [
-                spatial[0] as f64 / dims[2] as f64,
-                spatial[1] as f64 / dims[3] as f64,
-            ],
-        ));
+        return Ok(sizes
+            .iter()
+            .zip(&dims[2..])
+            .map(|(&size, &input)| (size, size as f64 / input as f64))
+            .collect());
     }
 
     let scales = match node.config.scales.as_ref() {
@@ -91,31 +129,48 @@ fn resolve_geometry(
         )?,
         None => return Err(TynxError::Shape("Resize requires scales or sizes".into())),
     };
-    let scales = spatial_values(&scales, "scales")?;
+    let scales = spatial_values(&scales, dims, &[1., 1.], "scales")?;
     if !scales.iter().all(|scale| scale.is_finite() && *scale > 0.0) {
         return Err(TynxError::Shape(format!(
             "Resize scales must be finite and positive, got {scales:?}"
         )));
     }
-    let scales = [scales[0] as f64, scales[1] as f64];
-    Ok((
-        [
-            (dims[2] as f64 * scales[0]).floor() as usize,
-            (dims[3] as f64 * scales[1]).floor() as usize,
-        ],
-        scales,
-    ))
+    scales
+        .iter()
+        .zip(&dims[2..])
+        .map(|(&scale, &input)| {
+            let size = (input as f32 * scale).floor();
+            if size < 1.0 || size >= (isize::MAX as usize / size_of::<i64>()) as f32 {
+                return Err(TynxError::Shape(format!("invalid Resize dimension {size}")));
+            }
+            Ok((size as usize, f64::from(scale)))
+        })
+        .collect()
 }
 
-fn spatial_values<T: Copy>(values: &[T], name: &str) -> Result<[T; 2]> {
-    match values {
-        [height, width] => Ok([*height, *width]),
-        [_, _, height, width] => Ok([*height, *width]),
-        _ => Err(TynxError::Shape(format!(
-            "Resize {name} must have 2 spatial or 4 NCHW values, got {}",
-            values.len()
-        ))),
+// onnx-ir strips the batch and channel fields from constant inputs.
+fn spatial_values<'a, T: PartialEq>(
+    values: &'a [T],
+    dims: &[usize],
+    prefix: &[T],
+    name: &str,
+) -> Result<&'a [T]> {
+    if values.len() == dims.len() - 2 {
+        return Ok(values);
     }
+    if values.len() != dims.len() {
+        return Err(TynxError::Shape(format!(
+            "Resize {name} has {} entries for rank {}",
+            values.len(),
+            dims.len()
+        )));
+    }
+    if &values[..2] != prefix {
+        return Err(TynxError::UnsupportedOp(format!(
+            "Resize {name} changes batch or channels"
+        )));
+    }
+    Ok(&values[2..])
 }
 
 fn float_values(value: Value, name: &str) -> Result<Vec<f32>> {
@@ -192,44 +247,6 @@ fn resolve_crop_roi(node: &ResizeNode, env: &Env, device: &Device) -> Result<Opt
     }))
 }
 
-fn nearest_resize(
-    node: &ResizeNode,
-    input: Value,
-    input_dims: &[usize],
-    output_size: [usize; 2],
-    scales: [f64; 2],
-    crop_roi: Option<CropRoi>,
-    device: &Device,
-) -> Result<Value> {
-    let height = nearest_indices(
-        input_dims[2],
-        output_size[0],
-        scales[0],
-        &node.config.coordinate_transformation_mode,
-        &node.config.nearest_mode,
-        crop_roi.and_then(|roi| roi.for_axis(2)),
-    )?;
-    let width = nearest_indices(
-        input_dims[3],
-        output_size[1],
-        scales[1],
-        &node.config.coordinate_transformation_mode,
-        &node.config.nearest_mode,
-        crop_roi.and_then(|roi| roi.for_axis(3)),
-    )?;
-    let height = DynInt::from_data(TensorData::new(height, [output_size[0]]), 1, device)?;
-    let width = DynInt::from_data(TensorData::new(width, [output_size[1]]), 1, device)?;
-
-    match input {
-        Value::Tensor(tensor) => Ok(Value::Tensor(tensor.select(2, height)?.select(3, width)?)),
-        Value::Int(tensor) => Ok(Value::Int(tensor.select(2, height)?.select(3, width)?)),
-        Value::Bool(tensor) => Ok(Value::Bool(tensor.select(2, height)?.select(3, width)?)),
-        other => Err(TynxError::TypeMismatch(format!(
-            "Resize expects a tensor, got {other:?}"
-        ))),
-    }
-}
-
 fn nearest_indices(
     input_size: usize,
     output_size: usize,
@@ -261,37 +278,6 @@ fn nearest_indices(
             Ok(index.clamp(0.0, (input_size - 1) as f64) as i64)
         })
         .collect()
-}
-
-fn interpolate_2d(
-    tensor: DynTensor,
-    input_dims: &[usize],
-    output_size: [usize; 2],
-    scales: [f64; 2],
-    crop_roi: Option<CropRoi>,
-    node: &ResizeNode,
-    device: &Device,
-) -> Result<DynTensor> {
-    let tensor = interpolate_axis(
-        tensor,
-        2,
-        input_dims[2],
-        output_size[0],
-        scales[0],
-        crop_roi.and_then(|roi| roi.for_axis(2)),
-        node,
-        device,
-    )?;
-    interpolate_axis(
-        tensor,
-        3,
-        input_dims[3],
-        output_size[1],
-        scales[1],
-        crop_roi.and_then(|roi| roi.for_axis(3)),
-        node,
-        device,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -352,7 +338,7 @@ fn interpolate_axis(
     for (indices, weights) in tap_indices.into_iter().zip(tap_weights) {
         let indices = DynInt::from_data(TensorData::new(indices, [output_size]), 1, device)?;
         let selected = tensor.clone().select(axis, indices)?;
-        let mut weight_dims = vec![1; 4];
+        let mut weight_dims = vec![1; tensor.rank()];
         weight_dims[axis] = output_size;
         let weights = DynTensor::from_data(TensorData::new(weights, [output_size]), 1, device)?
             .cast(dtype)
@@ -392,7 +378,8 @@ fn source_coordinate(
                 output * (input_size - 1) as f64 / (nominal_output_size - 1.0)
             }
         }
-        CoordinateTransformMode::Asymmetric => output / scale,
+        // ONNX float scales round a reciprocal such as 1 / (1 / 300) before floor.
+        CoordinateTransformMode::Asymmetric => f64::from(output as f32 / scale as f32),
         CoordinateTransformMode::TfHalfPixelForNn => (output + 0.5) / scale,
         CoordinateTransformMode::TfCropAndResize => {
             let [start, end] = crop_roi.ok_or_else(|| {
@@ -434,6 +421,124 @@ mod tests {
     };
 
     use super::*;
+
+    fn resize_1d(data: Vec<f32>, shape: [usize; 3], config: ResizeConfig) -> Result<DynTensor> {
+        let node = ResizeNodeBuilder::new("resize")
+            .input_tensor("x", 3, DType::F32)
+            .output_tensor("y", 3, DType::F32)
+            .config(config)
+            .build();
+        let device = Device::default();
+        let mut env = Env::new();
+        env.insert(
+            "x".into(),
+            Value::from_tensor_data(TensorData::new(data, shape), 3, &device)?,
+        );
+        resize(&node, &env, &device)?.remove(0).into_tensor()
+    }
+
+    fn nearest(scale: f32) -> ResizeConfig {
+        ResizeConfig {
+            mode: ResizeMode::Nearest,
+            coordinate_transformation_mode: CoordinateTransformMode::Asymmetric,
+            nearest_mode: NearestMode::Floor,
+            scales: Some(ResizeScales::Static(vec![scale])),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ncw_resizes_only_time_and_preserves_singletons() {
+        let x = vec![0., 4., 8., 12.];
+        let y = resize_1d(x.clone(), [1, 2, 2], nearest(2.)).unwrap();
+        assert_eq!(y.dims(), [1, 2, 4]);
+        assert_eq!(
+            y.into_data().iter::<f32>().collect::<Vec<_>>(),
+            [0., 0., 4., 4., 8., 8., 12., 12.]
+        );
+        let config = ResizeConfig {
+            mode: ResizeMode::Linear,
+            sizes: Some(ResizeSizes::Static(vec![4])),
+            ..Default::default()
+        };
+        let y = resize_1d(x, [1, 2, 2], config.clone()).unwrap();
+        assert_eq!(y.dims(), [1, 2, 4]);
+        assert_eq!(
+            y.into_data().iter::<f32>().collect::<Vec<_>>(),
+            [0., 1., 3., 4., 8., 9., 11., 12.]
+        );
+        let y = resize_1d(vec![7., 9.], [2, 1, 1], config).unwrap();
+        assert_eq!(y.dims(), [2, 1, 4]);
+        assert_eq!(
+            y.into_data().iter::<f32>().collect::<Vec<_>>(),
+            [7., 7., 7., 7., 9., 9., 9., 9.]
+        );
+    }
+
+    #[test]
+    fn ncw_interpolates_large_and_reciprocal_scales() {
+        let linear = |scale| ResizeConfig {
+            mode: ResizeMode::Linear,
+            scales: Some(ResizeScales::Static(vec![scale])),
+            ..Default::default()
+        };
+        let y = resize_1d(vec![0., 1.], [1, 1, 2], linear(300.)).unwrap();
+        assert_eq!(y.dims(), [1, 1, 600]);
+        for (i, sample) in y.into_data().iter::<f32>().enumerate() {
+            let expected = ((i as f32 + 0.5) / 300. - 0.5).clamp(0., 1.);
+            assert!((sample - expected).abs() < 1e-6);
+        }
+        let ramp = (0..600).map(|i| i as f32).collect::<Vec<_>>();
+        let y = resize_1d(ramp.clone(), [1, 1, 600], linear(1. / 300.)).unwrap();
+        assert_eq!(y.dims(), [1, 1, 2]);
+        let actual = y.into_data().iter::<f32>().collect::<Vec<_>>();
+        assert!((actual[0] - 149.5).abs() < 0.0001 && (actual[1] - 449.5).abs() < 0.0001);
+        let y = resize_1d(ramp, [1, 1, 600], nearest(1. / 300.)).unwrap();
+        assert_eq!(y.into_data().iter::<f32>().collect::<Vec<_>>(), [0., 300.]);
+    }
+
+    #[test]
+    fn ncw_accepts_full_runtime_sizes_and_rejects_nonspatial_changes() {
+        let node = ResizeNodeBuilder::new("resize")
+            .input_tensor("x", 3, DType::F32)
+            .input_tensor("sizes", 1, DType::I64)
+            .output_tensor("y", 3, DType::F32)
+            .config(ResizeConfig {
+                sizes: Some(ResizeSizes::Runtime(RuntimeInputRef {
+                    name: "sizes".into(),
+                    input_index: 1,
+                })),
+                ..Default::default()
+            })
+            .build();
+        let device = Device::default();
+        let mut env = Env::new();
+        env.insert(
+            "x".into(),
+            Value::from_tensor_data(TensorData::new(vec![2f32, 4.], [1, 1, 2]), 3, &device)
+                .unwrap(),
+        );
+        env.insert("sizes".into(), Value::Shape(vec![1, 1, 4]));
+        let y = resize(&node, &env, &device)
+            .unwrap()
+            .remove(0)
+            .into_tensor()
+            .unwrap();
+        assert_eq!(y.dims(), [1, 1, 4]);
+        for sizes in [
+            vec![2, 1, 4],
+            vec![1, 2, 4],
+            vec![1, 1, 0],
+            vec![1, 4],
+            vec![i64::MAX],
+        ] {
+            env.insert("sizes".into(), Value::Shape(sizes));
+            assert!(resize(&node, &env, &device).is_err());
+        }
+        for scale in [0., f32::NAN, f32::INFINITY, 0.1] {
+            assert!(resize_1d(vec![1., 2.], [1, 1, 2], nearest(scale)).is_err());
+        }
+    }
 
     #[test]
     fn linearly_resizes_a_spatial_crop() {
