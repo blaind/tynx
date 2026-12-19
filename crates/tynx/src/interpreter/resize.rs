@@ -362,13 +362,10 @@ fn source_coordinate(
 ) -> Result<f64> {
     let output = output as f64;
     Ok(match transform {
-        CoordinateTransformMode::HalfPixel => (output + 0.5) / scale - 0.5,
-        CoordinateTransformMode::PytorchHalfPixel => {
-            if output_size > 1 {
-                (output + 0.5) / scale - 0.5
-            } else {
-                0.0
-            }
+        CoordinateTransformMode::PytorchHalfPixel if output_size == 1 => 0.0,
+        // Float32 coordinates preserve the half-sample midpoint at reciprocal scales.
+        CoordinateTransformMode::HalfPixel | CoordinateTransformMode::PytorchHalfPixel => {
+            f64::from((output as f32 + 0.5) / scale as f32 - 0.5)
         }
         CoordinateTransformMode::AlignCorners => {
             let nominal_output_size = input_size as f64 * scale;
@@ -495,6 +492,9 @@ mod tests {
         assert!((actual[0] - 149.5).abs() < 0.0001 && (actual[1] - 449.5).abs() < 0.0001);
         let y = resize_1d(ramp, [1, 1, 600], nearest(1. / 300.)).unwrap();
         assert_eq!(y.into_data().iter::<f32>().collect::<Vec<_>>(), [0., 300.]);
+        let alternating = (0..24000).map(|i| (i % 2) as f32).collect();
+        let y = resize_1d(alternating, [1, 1, 24000], linear(1. / 300.)).unwrap();
+        assert_eq!(y.into_data().iter::<f32>().collect::<Vec<_>>(), [0.5; 80]);
     }
 
     #[test]
