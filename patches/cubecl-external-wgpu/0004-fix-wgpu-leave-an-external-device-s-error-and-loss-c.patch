@@ -1,7 +1,7 @@
 From 5dc5f7f17de1ef698c2be2e7d5e19c51614dc9b0 Mon Sep 17 00:00:00 2001
 From: Mika Vatanen <blaind@blaind.net>
 Date: Wed, 16 Dec 2026 20:30:59 +0200
-Subject: [PATCH 4/6] fix(wgpu): leave an external device's error and loss
+Subject: [PATCH 4/8] fix(wgpu): leave an external device's error and loss
  callbacks to its owner
 
 wgpu keeps one uncaptured-error handler and one device-lost callback per

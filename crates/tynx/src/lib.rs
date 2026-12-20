@@ -25,7 +25,7 @@ pub use external::{
     SubmissionToken, ValidatedExternalTensorDescriptor,
 };
 #[cfg(all(feature = "external-wgpu", feature = "wgpu"))]
-pub use external_wgpu::ExternalWgpuContext;
+pub use external_wgpu::{ExternalBufferRelease, ExternalWgpuContext};
 pub use initializer::InitializerId;
 pub use interpreter::{
     Env,
