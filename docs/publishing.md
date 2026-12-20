@@ -1,7 +1,8 @@
 # Publishing
 
 `.github/workflows/release.yml` publishes wheels to PyPI and a GitHub release. There is no sdist
-or runtime crate release while dependencies remain git-pinned.
+and no runtime crate release: the `external-wgpu` feature builds only against the CubeCL fork in
+the workspace patch table, which a crates.io release cannot carry.
 
 ## Release
 
@@ -10,8 +11,11 @@ maturin supplies it to the wheel, and the tag must be `v<version>`.
 
 1. Land the release on `main` with green CI.
 2. Bump the workspace version and run `cargo update --workspace`.
-3. If needed, update `crates/tynx-python/README.md` for the PyPI page.
-4. Commit and push, then tag that version:
+3. In `CHANGELOG.md`, rename `Unreleased` to the version and date, and start a new empty
+   `Unreleased` section. A release with entries under "Breaking changes" needs a minor version
+   bump while the version is below 1.0.
+4. If needed, update `crates/tynx-python/README.md` for the PyPI page.
+5. Commit and push, then tag that version:
 
    ```sh
    git tag v0.1.2
@@ -19,7 +23,7 @@ maturin supplies it to the wheel, and the tag must be `v<version>`.
    ```
 
 CI builds `--release --features wgpu` wheels for Linux x86_64/aarch64, macOS arm64, and
-Windows x86_64. Each must pass the 20 MiB limit, build-path scan, installation, and CPU smoke
+Windows x86_64. Each must pass the 30 MiB limit, build-path scan, installation, and CPU smoke
 test. Tag builds then publish through PyPI trusted publishing and create a GitHub release.
 
 ## Dry run

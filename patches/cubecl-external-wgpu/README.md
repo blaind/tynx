@@ -17,11 +17,12 @@ afaab132fa2f232437a7e40f85be0f10c1d34799
 Tynx builds do not apply these files. The workspace `[patch.crates-io]` table
 points every CubeCL crate at that commit. Cargo ignores the patch table of a
 dependency, so a workspace that builds Tynx as a dependency must point CubeCL
-at this branch itself, at `5fb24d94` or later. That commit is the only thing
-that keeps operations from writing their outputs into adopted engine buffers.
-Tynx names `ManagedMemoryDescriptor::is_external`, which the same commit added,
-so it fails to compile against an earlier fork revision instead of letting
-operations write engine storage. To work on the change locally,
+at this branch itself, at `75695c53` or later: Tynx calls the release of unused
+external storage that the last two patches add. Fork commit `5fb24d94` is the
+only thing that keeps operations from writing their outputs into adopted engine
+buffers. Tynx names `ManagedMemoryDescriptor::is_external`, which that commit
+added, so it fails to compile against an earlier fork revision instead of
+letting operations write engine storage. To work on the change locally,
 recreate the branch and point the table at the checkout with path entries:
 
 ```console

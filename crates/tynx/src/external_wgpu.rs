@@ -578,7 +578,10 @@ impl ExternalWgpuContext {
     async fn synchronize_async(&self) -> Result<()> {
         self.run_queued_operations()?;
         let synchronized = runtime_client(&self.runtime_device).sync().await;
-        if let Some(error) = crate::take_device_error() {
+        // As in `synchronize`: a pending error belongs to the process-default device.
+        if self.device == burn::tensor::Device::default()
+            && let Some(error) = crate::take_device_error()
+        {
             return Err(TynxError::AsynchronousDevice(error));
         }
         synchronized.map_err(|error| TynxError::DeviceSynchronization(error.to_string()))

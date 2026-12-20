@@ -8,7 +8,8 @@ backends, and is growing into a full eager training library with a PyTorch-shape
 
 This is an early alpha. The current training surface includes:
 
-- eager float32 autograd plus int64 targets and boolean masks;
+- eager float32 autograd plus int64 targets and boolean masks, and float16 tensors for eager
+  inference;
 - authored `nn` layers, composable losses, SGD/Adam/AdamW, parameter groups, and checkpoints;
 - callable trainable ONNX models with stable parameters, multiple inputs/outputs, and structured
   trainability reports;
@@ -42,7 +43,7 @@ def forward(x, activation="relu"):
 The initial cache uses exact tensor signatures. Parameter value updates are read dynamically and do
 not recompile; structural parameter changes and different declared static values select another
 graph. Unsupported operations fall back for the whole function by default or raise with
-`fullgraph=True`. Closure variables, globals, and arbitrary object attributes are frozen at trace
+`fullgraph=True`; a call with float16 or int32 tensor arguments runs eagerly for that call only. Closure variables, globals, and arbitrary object attributes are frozen at trace
 time, so changing values must be passed as Tensor inputs or declared static arguments.
 
 Load an ONNX file for inference with `Session`, or request a slot-backed trainable model with
