@@ -2,7 +2,7 @@ use burn::tensor::{Device, Tensor, activation};
 use onnx_ir::node::lstm::{LstmActivationFunction, LstmDirection, LstmNode};
 
 use super::{Env, common};
-use crate::{Result, TynxError, Value};
+use crate::{Result, TynxError, Value, session::check_cancelled};
 
 pub(in crate::interpreter) fn lstm(
     node: &LstmNode,
@@ -175,6 +175,7 @@ fn run_direction(
     let zero = Tensor::<3>::zeros([1, batch, hidden], (device, dtype));
     let mut outputs = vec![zero; sequence];
     for step in 0..sequence {
+        check_cancelled()?;
         let timestep = if reverse { sequence - step - 1 } else { step };
         let gates = projected
             .clone()
@@ -247,6 +248,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::{CancelToken, session::CancelScope};
 
     fn bidirectional(batch_first: bool) -> (LstmNode, Env, Device) {
         let node = LstmNodeBuilder::new("lstm")
@@ -496,6 +498,20 @@ mod tests {
                     .iter::<f32>()
                     .collect::<Vec<_>>(),
                 [0.0]
+            );
+        }
+    }
+    #[test]
+    fn checks_cancellation_at_every_step_of_both_directions() {
+        // Three steps forward, then three in reverse.
+        let (node, env, device) = bidirectional(false);
+        for (checks, cancelled) in [(0, true), (4, true), (6, false)] {
+            let _scope = CancelScope::enter(Some(CancelToken::cancelling_after(checks)));
+            let result = lstm(&node, &env, &device);
+            assert_eq!(
+                result.err(),
+                cancelled.then_some(TynxError::Cancelled),
+                "token cancelling after {checks} checks"
             );
         }
     }

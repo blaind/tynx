@@ -48,6 +48,6 @@ pub use interpreter::{
     spatial::padding2d as resolve_onnx_padding2d,
 };
 pub use onnx_ir;
-pub use session::{PreparedSession, Session};
+pub use session::{CancelToken, PreparedSession, RunOptions, Session};
 pub use tensor::{DynBool, DynInt, DynTensor, MAX_RANK};
 pub use value::{Scalar, Value};

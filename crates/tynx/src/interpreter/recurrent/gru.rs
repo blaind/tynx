@@ -2,7 +2,7 @@ use burn::tensor::{Device, Tensor, activation};
 use onnx_ir::node::gru::{GruActivationFunction, GruDirection, GruNode};
 
 use super::{Env, common};
-use crate::{Result, TynxError, Value};
+use crate::{Result, TynxError, Value, session::check_cancelled};
 
 pub(in crate::interpreter) fn gru(
     node: &GruNode,
@@ -73,6 +73,7 @@ pub(in crate::interpreter) fn gru(
     let zero = Tensor::<3>::zeros([1, batch, hidden], (device, dtype));
     let mut outputs = vec![zero; sequence];
     for step in 0..sequence {
+        check_cancelled()?;
         let timestep = if reverse { sequence - step - 1 } else { step };
         let projected = projected
             .clone()

@@ -1,10 +1,14 @@
 //! Loading, preparing, and inspecting ONNX models.
 
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     fs,
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use burn::tensor::Device;
@@ -38,6 +42,184 @@ pub struct PreparedSession {
     device: Device,
     initializers: HashMap<InitializerId, Value>,
     plan: ExecutionPlan,
+}
+
+/// A flag that asks a run to stop.
+///
+/// Clones share one flag, so the code that cancels keeps a clone of the token it gave the run.
+/// A run checks the flag before every graph node, inside control-flow bodies and once per
+/// recurrent step, and then returns [`TynxError::Cancelled`]. It does not interrupt a kernel
+/// that is already running, and on a backend that queues work, operations queued before the
+/// check still execute.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken {
+    state: Arc<CancelState>,
+}
+
+#[derive(Debug, Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    // Checks left before the token cancels itself, plus one; zero leaves it to `cancel`.
+    #[cfg(test)]
+    countdown: std::sync::atomic::AtomicUsize,
+}
+
+impl CancelToken {
+    /// A token that is not cancelled.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ask every run that holds this token to stop at its next check.
+    pub fn cancel(&self) {
+        self.state.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`CancelToken::cancel`] has been called.
+    pub fn is_cancelled(&self) -> bool {
+        #[cfg(test)]
+        if self.state.countdown.load(Ordering::Relaxed) > 0
+            && self.state.countdown.fetch_sub(1, Ordering::Relaxed) == 1
+        {
+            self.cancel();
+        }
+        self.state.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// A token that passes `checks` checks and cancels itself at the next one.
+    #[cfg(test)]
+    pub(crate) fn cancelling_after(checks: usize) -> Self {
+        let token = Self::new();
+        token.state.countdown.store(checks + 1, Ordering::Relaxed);
+        token
+    }
+}
+
+/// Signals and limits for one [`PreparedSession::run_with`] call.
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions {
+    cancel: Option<CancelToken>,
+    workspace_limit: Option<u64>,
+}
+
+impl RunOptions {
+    /// Options that neither cancel nor limit a run.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stop the run once `token` is cancelled.
+    #[must_use]
+    pub fn with_cancel(mut self, token: CancelToken) -> Self {
+        self.cancel = Some(token);
+        self
+    }
+
+    /// Fail the run with [`TynxError::WorkspaceLimit`] once the tensor values it holds between
+    /// graph steps exceed `bytes`.
+    ///
+    /// The count is taken after each node: the run's inputs and every node output that a later
+    /// node or the graph's outputs still need, at element count times element size. It leaves
+    /// out the model's prepared values, values inside control-flow bodies and whatever a kernel
+    /// allocates while it runs, and it counts a view and its source separately. A graph with
+    /// control flow keeps every value until the run ends. The limit bounds what a run retains,
+    /// not its peak allocation.
+    #[must_use]
+    pub fn with_workspace_limit(mut self, bytes: u64) -> Self {
+        self.workspace_limit = Some(bytes);
+        self
+    }
+}
+
+thread_local! {
+    // The token of the run on this thread. Graph execution is synchronous, so nested graphs and
+    // recurrent loops find their run's token here without every operator carrying it.
+    static CANCEL: RefCell<Option<CancelToken>> = const { RefCell::new(None) };
+}
+
+/// Makes a token the calling thread's until dropped, then restores the one before it.
+pub(crate) struct CancelScope {
+    previous: Option<CancelToken>,
+}
+
+impl CancelScope {
+    pub(crate) fn enter(token: Option<CancelToken>) -> Self {
+        Self {
+            previous: CANCEL.replace(token),
+        }
+    }
+}
+
+impl Drop for CancelScope {
+    fn drop(&mut self) {
+        CANCEL.set(self.previous.take());
+    }
+}
+
+/// Fail with [`TynxError::Cancelled`] if the run on this thread has been cancelled.
+pub(crate) fn check_cancelled() -> Result<()> {
+    if CANCEL.with_borrow(|token| token.as_ref().is_some_and(CancelToken::is_cancelled)) {
+        return Err(TynxError::Cancelled);
+    }
+    Ok(())
+}
+
+/// Bytes of tensor values a run holds between graph steps.
+struct Workspace {
+    limit: u64,
+    live: u64,
+    counted: HashMap<String, u64>,
+}
+
+impl Workspace {
+    fn new(limit: u64, inputs: &Env) -> Self {
+        let mut workspace = Self {
+            limit,
+            live: 0,
+            counted: HashMap::new(),
+        };
+        for (name, value) in inputs {
+            workspace.insert(name, value);
+        }
+        workspace
+    }
+
+    fn insert(&mut self, name: &str, value: &Value) {
+        let bytes = value_bytes(value);
+        if let Some(previous) = self.counted.insert(name.to_string(), bytes) {
+            self.live = self.live.saturating_sub(previous);
+        }
+        self.live = self.live.saturating_add(bytes);
+    }
+
+    fn remove(&mut self, name: &str) {
+        if let Some(bytes) = self.counted.remove(name) {
+            self.live = self.live.saturating_sub(bytes);
+        }
+    }
+
+    fn check(&self, node: &Node) -> Result<()> {
+        if self.live > self.limit {
+            return Err(TynxError::WorkspaceLimit {
+                node: node.name().to_string(),
+                live_bytes: self.live,
+                limit: self.limit,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn value_bytes(value: &Value) -> u64 {
+    let (dims, element) = match value {
+        Value::Tensor(tensor) => (tensor.dims(), tensor.dtype().size()),
+        Value::Int(tensor) => (tensor.dims(), tensor.dtype().size()),
+        Value::Bool(tensor) => (tensor.dims(), tensor.dtype().size()),
+        Value::Scalar(_) | Value::Shape(_) => return 0,
+    };
+    dims.iter().fold(element as u64, |bytes, &dim| {
+        bytes.saturating_mul(dim as u64)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -366,20 +548,34 @@ impl PreparedSession {
     }
 
     /// Run inference using cached embedded values.
-    pub fn run(&self, mut env: Env) -> Result<Env> {
+    pub fn run(&self, env: Env) -> Result<Env> {
+        self.run_with(env, &RunOptions::default())
+    }
+
+    /// Run inference using cached embedded values, under `options`.
+    ///
+    /// A run that stops for its options returns [`TynxError::Cancelled`] or
+    /// [`TynxError::WorkspaceLimit`] and drops the values it had computed. The session is
+    /// unchanged and can run again.
+    pub fn run_with(&self, mut env: Env, options: &RunOptions) -> Result<Env> {
         self.validate_input_devices(&env)?;
         self.session.internalize_inputs(&mut env)?;
+        let mut workspace = options
+            .workspace_limit
+            .map(|limit| Workspace::new(limit, &env));
         for (id, value) in &self.initializers {
             if !matches!(id, InitializerId::Unnamed { .. }) {
                 env.insert(env_key(id), value.clone());
             }
         }
+        let _cancel = CancelScope::enter(options.cancel.clone());
         run_graph_prepared(
             &self.session.graph,
             &mut env,
             &self.device,
             &self.initializers,
             &self.plan,
+            workspace.as_mut(),
         )?;
         self.session.collect_outputs(&env)
     }
@@ -551,8 +747,10 @@ fn run_graph_prepared(
     device: &Device,
     initializers: &HashMap<InitializerId, Value>,
     plan: &ExecutionPlan,
+    mut workspace: Option<&mut Workspace>,
 ) -> Result<()> {
     for (node_index, node) in graph.nodes.iter().enumerate() {
+        check_cancelled()?;
         let node_plan = &plan.nodes[node_index];
         for (input_index, id) in &node_plan.unnamed_initializers {
             if let Some(value) = initializers.get(id) {
@@ -574,8 +772,22 @@ fn run_graph_prepared(
                 input_index: *input_index,
             }));
         }
+        if let Some(workspace) = workspace.as_deref_mut() {
+            for output in node.outputs() {
+                if let Some(value) = env.get(&output.name) {
+                    workspace.insert(&output.name, value);
+                }
+            }
+        }
         for slot in &node_plan.dead_slots {
-            env.remove(&plan.slot_names[slot.0]);
+            let name = &plan.slot_names[slot.0];
+            env.remove(name);
+            if let Some(workspace) = workspace.as_deref_mut() {
+                workspace.remove(name);
+            }
+        }
+        if let Some(workspace) = workspace.as_deref() {
+            workspace.check(node)?;
         }
     }
     Ok(())
@@ -583,6 +795,7 @@ fn run_graph_prepared(
 
 pub(crate) fn run_graph(graph: &OnnxGraph, env: &mut Env, device: &Device) -> Result<()> {
     for node in &graph.nodes {
+        check_cancelled()?;
         execute_and_insert(node, env, device)?;
     }
     Ok(())
@@ -609,12 +822,12 @@ fn execute_and_insert(node: &Node, env: &mut Env, device: &Device) -> Result<()>
 mod tests {
     use onnx_ir::{
         DType, GraphProto, ModelProto, Node, TypeProto, ValueInfoProto,
-        node::identity::IdentityNodeBuilder,
+        node::identity::{IdentityNode, IdentityNodeBuilder},
     };
     use protobuf::{Message, MessageField};
 
     use super::*;
-    use crate::{Scalar, TynxError, Value};
+    use crate::{Scalar, TensorData, TynxError, Value};
 
     fn session_from_graph(graph: OnnxGraph) -> Session {
         Session {
@@ -948,5 +1161,150 @@ mod tests {
         ty.mut_tensor_type().elem_type = 7;
         value.type_ = MessageField::some(ty);
         value
+    }
+    fn identity(name: &str, input: &str, output: &str) -> IdentityNode {
+        IdentityNodeBuilder::new(name)
+            .input_tensor(input, 1, DType::F32)
+            .output_tensor(output, 1, DType::F32)
+            .build()
+    }
+
+    /// Identity nodes as `(name, input, output)` over the graph input `x`.
+    fn identity_graph(links: &[(&str, &str, &str)], outputs: &[&str]) -> OnnxGraph {
+        let nodes = links
+            .iter()
+            .map(|(name, input, output)| identity(name, input, output))
+            .collect::<Vec<_>>();
+        let mut graph = OnnxGraph::default();
+        graph.inputs = nodes[0].inputs.clone();
+        graph.outputs = nodes
+            .iter()
+            .flat_map(|node| node.outputs.iter())
+            .filter(|output| outputs.contains(&output.name.as_str()))
+            .cloned()
+            .collect();
+        graph.nodes = nodes.into_iter().map(Node::Identity).collect();
+        graph
+    }
+
+    fn prepared(links: &[(&str, &str, &str)], outputs: &[&str]) -> PreparedSession {
+        session_from_graph(identity_graph(links, outputs))
+            .prepare(&Device::default())
+            .unwrap()
+    }
+
+    /// One float32 tensor of 4096 bytes named `x`.
+    fn tensor_input() -> Env {
+        let data = TensorData::new(vec![0.0_f32; 1024], [1024]);
+        let mut env = Env::new();
+        env.insert(
+            "x".into(),
+            Value::from_tensor_data(data, 1, &Device::default()).unwrap(),
+        );
+        env
+    }
+
+    const CHAIN: [(&str, &str, &str); 3] = [
+        ("first", "x", "a"),
+        ("second", "a", "b"),
+        ("third", "b", "c"),
+    ];
+
+    #[test]
+    fn cancelled_token_stops_the_run_and_leaves_the_session_usable() {
+        let session = prepared(&CHAIN, &["c"]);
+        let token = CancelToken::new();
+        assert!(!token.is_cancelled());
+        let options = RunOptions::new().with_cancel(token.clone());
+        token.cancel();
+
+        let error = session.run_with(tensor_input(), &options).unwrap_err();
+
+        assert_eq!(error, TynxError::Cancelled);
+        assert!(session.run(tensor_input()).unwrap().contains_key("c"));
+    }
+
+    #[test]
+    fn cancellation_is_checked_before_every_node() {
+        let session = prepared(&CHAIN, &["c"]);
+        for (checks, cancelled) in [(0, true), (2, true), (3, false)] {
+            let options = RunOptions::new().with_cancel(CancelToken::cancelling_after(checks));
+            let result = session.run_with(tensor_input(), &options);
+            assert_eq!(
+                result.err(),
+                cancelled.then_some(TynxError::Cancelled),
+                "token cancelling after {checks} checks"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_graphs_check_the_token_of_their_run() {
+        let graph = identity_graph(&CHAIN, &["c"]);
+        let device = Device::default();
+        {
+            let _scope = CancelScope::enter(Some(CancelToken::cancelling_after(1)));
+            let mut env = tensor_input();
+            assert_eq!(
+                run_graph(&graph, &mut env, &device),
+                Err(TynxError::Cancelled)
+            );
+            assert!(env.contains_key("a") && !env.contains_key("b"));
+        }
+        assert_eq!(check_cancelled(), Ok(()));
+
+        let outer = CancelToken::new();
+        let _outer = CancelScope::enter(Some(outer.clone()));
+        {
+            let _inner = CancelScope::enter(None);
+            outer.cancel();
+            assert_eq!(check_cancelled(), Ok(()));
+        }
+        assert_eq!(check_cancelled(), Err(TynxError::Cancelled));
+    }
+
+    #[test]
+    fn workspace_limit_leaves_out_values_no_later_node_reads() {
+        // Each value of the chain dies at its only reader, so one tensor is alive after every node.
+        let session = prepared(&CHAIN, &["c"]);
+
+        let within = RunOptions::new().with_workspace_limit(4096);
+        assert!(session.run_with(tensor_input(), &within).is_ok());
+
+        let below = RunOptions::new().with_workspace_limit(4095);
+        assert_eq!(
+            session.run_with(tensor_input(), &below).unwrap_err(),
+            TynxError::WorkspaceLimit {
+                node: "first".into(),
+                live_bytes: 4096,
+                limit: 4095,
+            }
+        );
+        assert!(session.run(tensor_input()).is_ok());
+    }
+
+    #[test]
+    fn workspace_limit_names_the_node_that_exceeds_it() {
+        // Every node reads `x` and every output is a graph output, so the values accumulate:
+        // 8192 bytes after `first`, 12288 after `second`, and 12288 after `third` frees `x`.
+        let links = [
+            ("first", "x", "a"),
+            ("second", "x", "b"),
+            ("third", "x", "c"),
+        ];
+        let session = prepared(&links, &["a", "b", "c"]);
+
+        let below = RunOptions::new().with_workspace_limit(10_000);
+        assert_eq!(
+            session.run_with(tensor_input(), &below).unwrap_err(),
+            TynxError::WorkspaceLimit {
+                node: "second".into(),
+                live_bytes: 12_288,
+                limit: 10_000,
+            }
+        );
+
+        let within = RunOptions::new().with_workspace_limit(12_288);
+        assert_eq!(session.run_with(tensor_input(), &within).unwrap().len(), 3);
     }
 }

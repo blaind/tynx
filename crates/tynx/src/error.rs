@@ -77,6 +77,23 @@ pub enum TynxError {
     /// Mutable model state is already participating in another serialized operation.
     #[error("state is busy: {0}")]
     StateBusy(String),
+
+    /// A run stopped because its cancel token was cancelled.
+    #[error("run cancelled")]
+    Cancelled,
+
+    /// The values a run held between graph steps exceeded its workspace limit.
+    #[error(
+        "node '{node}' left {live_bytes} bytes of values alive, above the workspace limit of {limit} bytes"
+    )]
+    WorkspaceLimit {
+        /// Node after which the limit was exceeded.
+        node: String,
+        /// Bytes of tensor values alive after that node.
+        live_bytes: u64,
+        /// Configured limit in bytes.
+        limit: u64,
+    },
 }
 
 impl From<onnx_ir::Error> for TynxError {
