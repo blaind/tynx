@@ -3,7 +3,7 @@
 **The ONNX runtime that trains.**
 
 Load, run, and fine-tune supported ONNX models with an eager, PyTorch-shaped Python API: one
-~15 MB wheel for CPU and GPU acceleration, with no separate vendor compute toolkit.
+~25 MB wheel for CPU and GPU acceleration, with no separate vendor compute toolkit.
 
 Tynx is an early alpha, not a drop-in PyTorch replacement.
 
@@ -24,7 +24,7 @@ Tynx runs and fine-tunes supported ONNX models, and trains models you author in 
 small, self-contained runtime built on [Burn](https://github.com/tracel-ai/burn). The same engine
 runs in Rust, Python, and the browser.
 
-- **One ~15 MB wheel.** `pip install tynx`. No separate CUDA toolkit, cuDNN, or ROCm stack;
+- **One ~25 MB wheel.** `pip install tynx`. No separate CUDA toolkit, cuDNN, or ROCm stack;
   GPU use requires a compatible system graphics driver for Vulkan or Metal. Kernels are
   JIT-generated at runtime, not shipped as binaries.
 - **Broad GPU support.** wgpu uses Vulkan on Linux and Windows and Metal on macOS, covering
@@ -69,7 +69,7 @@ print(loss.item())  # 6.28e-06
 ## Install
 
 ```sh
-pip install tynx            # Python: CPU + wgpu GPU, ~15 MB
+pip install tynx            # Python: CPU + wgpu GPU, ~25 MB
 cargo add tynx --git https://github.com/blaind/tynx
 ```
 
