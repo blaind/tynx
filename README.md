@@ -84,11 +84,11 @@ backend, is enabled by default and also works on `wasm32-unknown-unknown`. GPU e
 available behind feature flags: `wgpu` (Vulkan on Linux and Windows, Metal on macOS) and `vulkan`
 (wgpu with the SPIR-V fast path).
 
-Flex runs on one thread by default. The `multithread` feature lets its convolution, matrix,
-pooling and reduction kernels use Rayon, and `simd` enables its explicit SIMD kernels. Parallel
-kernels run on the Rayon pool of the calling thread: set `RAYON_NUM_THREADS`, or call inference
-inside `ThreadPool::install` on a pool you own, to bound the threads an embedding application
-gives up.
+Flex uses Rayon threads and its explicit SIMD kernels by default, through the `multithread` and
+`simd` features. Parallel kernels run on the Rayon pool of the calling thread: set
+`RAYON_NUM_THREADS`, or call inference inside `ThreadPool::install` on a pool you own, to bound
+the threads an embedding application gives up. A build with `default-features = false` is serial
+unless it names the two features.
 
 Select placement explicitly with `device=tynx.Device("cpu")`. For authored modules whose
 constructors do not yet accept `device=`, set `BURN_DEVICE=flex` before importing Tynx to change

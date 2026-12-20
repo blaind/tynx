@@ -26,7 +26,7 @@ thiserror = "2"
 wgpu = { version = "=30.0.1", optional = true, default-features = false }
 
 [features]
-default = ["flex"]
+default = ["flex", "multithread", "simd"]
 external-wgpu = ["dep:burn-fusion", "dep:burn-ir", "dep:cubecl", "dep:cubecl-runtime"]
 flex = ["burn/flex"]
 multithread = ["burn/rayon"]
