@@ -35,6 +35,7 @@ multithread = ["tynx-core/multithread"]
 simd = ["tynx-core/simd"]
 vulkan = ["tynx-core/vulkan"]
 wgpu = ["tynx-core/wgpu"]
+x86-v4 = ["tynx-core/x86-v4"]
 
 [[test]]
 name = "external_embedding"
