@@ -31,8 +31,11 @@ abi3 = ["pyo3/abi3-py39"]
 embedding-tests = ["external-wgpu", "pyo3/auto-initialize", "wgpu"]
 extension-module = ["pyo3/extension-module"]
 external-wgpu = ["tynx-core/external-wgpu"]
+multithread = ["tynx-core/multithread"]
+simd = ["tynx-core/simd"]
 vulkan = ["tynx-core/vulkan"]
 wgpu = ["tynx-core/wgpu"]
+x86-v4 = ["tynx-core/x86-v4"]
 
 [[test]]
 name = "external_embedding"
