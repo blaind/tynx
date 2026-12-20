@@ -126,10 +126,9 @@ fn matrix_dft(
     let mut imaginary = Vec::with_capacity(n_freqs * n_fft);
     for frequency in 0..n_freqs {
         for sample in 0..n_fft {
-            let angle =
-                2.0 * core::f64::consts::PI * frequency as f64 * sample as f64 / n_fft as f64;
-            real.push(angle.cos());
-            imaginary.push(-angle.sin());
+            let (sine, cosine) = unit_circle((frequency * sample) % n_fft, n_fft);
+            real.push(cosine);
+            imaginary.push(0.0 - sine);
         }
     }
     let real = Tensor::<2>::from_data(
@@ -153,6 +152,26 @@ fn matrix_dft(
         .reshape([batch, n_frames, n_freqs])
         .cast(output_dtype);
     Ok(DynTensor::R4(Tensor::stack(vec![real, imaginary], 3)))
+}
+
+/// `(sin, cos)` of `2 * pi * index / period`, exact where the value is 0 or +-1.
+///
+/// Evaluating the angle in floating point leaves `sin(pi * n)` near 1e-16 times `n`, so a real
+/// signal would get a nonzero imaginary part at the Nyquist bin, of either sign.
+fn unit_circle(index: usize, period: usize) -> (f64, f64) {
+    let quarter = 4 * index;
+    if quarter == 0 {
+        (0.0, 1.0)
+    } else if quarter == period {
+        (1.0, 0.0)
+    } else if quarter == 2 * period {
+        (0.0, -1.0)
+    } else if quarter == 3 * period {
+        (-1.0, 0.0)
+    } else {
+        let angle = 2.0 * core::f64::consts::PI * index as f64 / period as f64;
+        (angle.sin(), angle.cos())
+    }
 }
 
 #[cfg(test)]
@@ -215,5 +234,41 @@ mod tests {
             &TensorData::new(vec![1.0_f32, 0.0, 1.0, 0.0], [1, 1, 2, 2]),
             burn::tensor::Tolerance::<f32>::default(),
         );
+    }
+
+    #[test]
+    fn real_signal_has_no_imaginary_part_at_dc_and_nyquist() {
+        let device = Device::flex();
+        let frame_length = 20;
+        let signal: Vec<f32> = (0..frame_length)
+            .map(|n| ((n * 7 + 3) % 11) as f32 - 6.5)
+            .collect();
+        let mut env = Env::new();
+        env.insert(
+            "signal".into(),
+            Value::from_tensor_data(TensorData::new(signal, [1, frame_length]), 2, &device)
+                .unwrap(),
+        );
+        let output = stft_node(&node(frame_length), &env, &device)
+            .unwrap()
+            .remove(0)
+            .into_tensor()
+            .unwrap()
+            .into_data();
+        let values = output.as_slice::<f32>().unwrap();
+        assert_eq!(values.len(), 11 * 2);
+        assert_eq!(values[1], 0.0, "DC");
+        assert_eq!(values[10 * 2 + 1], 0.0, "Nyquist");
+    }
+
+    #[test]
+    fn unit_circle_is_exact_on_the_axes() {
+        assert_eq!(unit_circle(0, 20), (0.0, 1.0));
+        assert_eq!(unit_circle(5, 20), (1.0, 0.0));
+        assert_eq!(unit_circle(10, 20), (0.0, -1.0));
+        assert_eq!(unit_circle(15, 20), (-1.0, 0.0));
+        let (sine, cosine) = unit_circle(1, 20);
+        assert!((sine - (core::f64::consts::PI / 10.0).sin()).abs() < 1e-15);
+        assert!((cosine - (core::f64::consts::PI / 10.0).cos()).abs() < 1e-15);
     }
 }
