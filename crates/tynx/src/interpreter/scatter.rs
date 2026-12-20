@@ -153,33 +153,52 @@ pub(super) fn scatter_nd(node: &ScatterNDNode, env: &Env, device: &Device) -> Re
     let tuple_size = *indices_dims
         .last()
         .ok_or_else(|| TynxError::Shape("ScatterND indices must have rank at least 1".into()))?;
-    if tuple_size > data_dims.len() {
+    if tuple_size == 0 || tuple_size > data_dims.len() {
         return Err(TynxError::Shape(format!(
-            "ScatterND tuple size {tuple_size} exceeds data rank {}",
+            "ScatterND invalid tuple size {tuple_size} for data rank {}",
             data_dims.len()
         )));
     }
-    let indices = gather::normalize_coordinate_tuples(
-        gather::indices_tensor(indices, device)?,
-        &data_dims,
-        tuple_size,
-    )?;
+    let prefix = &indices_dims[..indices_dims.len() - 1];
+    let update_dims = shape::value_dims(&updates);
+    if update_dims.strip_prefix(prefix) != Some(&data_dims[tuple_size..]) {
+        return Err(TynxError::Shape(format!(
+            "ScatterND updates {update_dims:?} do not match data {data_dims:?} and indices {indices_dims:?}"
+        )));
+    }
+    let indices = gather::indices_tensor(indices, device)?;
+    let empty = prefix.contains(&0);
+    let indices = if empty {
+        indices
+    } else {
+        gather::normalize_coordinate_tuples(indices, &data_dims, tuple_size)?
+    };
     let update = scatter_nd_update(&node.config.reduction);
 
     let output = match (data, updates) {
-        (Value::Tensor(data), Value::Tensor(updates)) => {
-            Value::Tensor(data.scatter_nd(indices, updates, update)?)
+        (Value::Tensor(data), Value::Tensor(updates)) if data.dtype() == updates.dtype() => {
+            Value::Tensor(if empty {
+                data
+            } else {
+                data.scatter_nd(indices, updates, update)?
+            })
         }
-        (Value::Int(data), Value::Int(updates)) => {
-            Value::Int(data.scatter_nd(indices, updates, update)?)
+        (Value::Int(data), Value::Int(updates)) if data.dtype() == updates.dtype() => {
+            Value::Int(if empty {
+                data
+            } else {
+                data.scatter_nd(indices, updates, update)?
+            })
         }
-        (Value::Bool(data), Value::Bool(updates)) => {
-            Value::Bool(data.scatter_nd(indices, updates, update)?)
-        }
-        (data, updates) => {
-            return Err(TynxError::TypeMismatch(format!(
-                "ScatterND data and updates must have matching tensor kinds, got {data:?} and {updates:?}"
-            )));
+        (Value::Bool(data), Value::Bool(updates)) => Value::Bool(if empty {
+            data
+        } else {
+            data.scatter_nd(indices, updates, update)?
+        }),
+        _ => {
+            return Err(TynxError::TypeMismatch(
+                "ScatterND data and updates must have matching tensor dtypes".into(),
+            ));
         }
     };
     Ok(vec![output])
@@ -207,7 +226,113 @@ fn scatter_nd_update(reduction: &ScatterNDReduction) -> IndexingUpdateOp {
 
 #[cfg(test)]
 mod tests {
+    use onnx_ir::{
+        DType,
+        node::{
+            gathernd::{GatherNDConfig, GatherNDNodeBuilder},
+            scatter_nd::ScatterNDNodeBuilder,
+        },
+    };
+
     use super::*;
+    use crate::{DynBool, DynInt};
+
+    fn select_mask(env: &Env, device: &Device, batch_dims: usize) -> Result<Value> {
+        let rank = shape::value_dims(&env["indices"]).len();
+        let node = GatherNDNodeBuilder::new("pick")
+            .input_tensor("x", 3, DType::F32)
+            .input_tensor("indices", rank, DType::I64)
+            .output_tensor("y", if rank == 3 { 3 } else { 1 }, DType::F32)
+            .config(GatherNDConfig::new(batch_dims))
+            .build();
+        Ok(gather::gather_nd(&node, env, device)?.remove(0))
+    }
+
+    fn write_mask(env: &Env, device: &Device) -> Result<Value> {
+        let node = ScatterNDNodeBuilder::new("write")
+            .input_tensor("x", 3, DType::F32)
+            .input_tensor("indices", 2, DType::I64)
+            .input_tensor("updates", 1, DType::F32)
+            .output_tensor("y", 3, DType::F32)
+            .config(Default::default())
+            .build();
+        Ok(scatter_nd(&node, env, device)?.remove(0))
+    }
+
+    fn mask_env(device: &Device, mask: [bool; 4]) -> Result<Env> {
+        let x = TensorData::new(vec![1.0_f32, 2.0, 3.0, 4.0], [1, 2, 2]);
+        let mask_count = mask.iter().filter(|&&b| b).count();
+        let mask = DynBool::from_data(TensorData::new(mask.to_vec(), [1, 2, 2]), 3, device)?;
+        let indices = mask.nonzero().permute(vec![1, 0])?;
+        assert_eq!(indices.dims(), [mask_count, 3]);
+        let mut env = Env::new();
+        env.insert("x".into(), Value::from_tensor_data(x, 3, device)?);
+        env.insert("indices".into(), Value::Int(indices));
+        Ok(env)
+    }
+
+    #[test]
+    fn nd_mask_handles_no_matches_and_nonempty_control() -> Result<()> {
+        let device = Device::default();
+        for selected in [false, true] {
+            let mut env = mask_env(&device, [false, selected, false, false])?;
+            let values = select_mask(&env, &device, 0)?.into_tensor()?;
+            assert_eq!(values.dims(), [usize::from(selected)]);
+            let actual = values.clone().into_data().iter::<f32>().collect::<Vec<_>>();
+            assert_eq!(actual, if selected { vec![2.] } else { vec![] });
+            env.insert("updates".into(), Value::Tensor(values.full_like(9.)));
+            let output = write_mask(&env, &device)?.into_tensor()?;
+            assert_eq!(output.dims(), [1, 2, 2]);
+            assert_eq!(
+                output.into_data().iter::<f32>().collect::<Vec<_>>(),
+                [1., if selected { 9. } else { 2. }, 3., 4.]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn empty_nd_indices_preserve_suffix_and_validate_inputs() -> Result<()> {
+        let device = Device::default();
+        let mut env = mask_env(&device, [false; 4])?;
+        let wrong_kind = DynInt::from_data(TensorData::new(Vec::<i64>::new(), [0]), 1, &device)?;
+        env.insert("updates".into(), Value::Int(wrong_kind));
+        assert!(matches!(
+            write_mask(&env, &device),
+            Err(TynxError::TypeMismatch(_))
+        ));
+        env.insert("updates".into(), env["x"].clone());
+        assert!(matches!(
+            write_mask(&env, &device),
+            Err(TynxError::Shape(_))
+        ));
+        assert!(matches!(
+            select_mask(&env, &device, 1),
+            Err(TynxError::Shape(_))
+        ));
+        for dims in [vec![0, 0], vec![0, 4], vec![1, 0, 1]] {
+            let indices = DynInt::from_data(
+                TensorData::new(Vec::<i64>::new(), dims.clone()),
+                dims.len(),
+                &device,
+            )?;
+            env.insert("indices".into(), Value::Int(indices));
+            if dims.len() == 3 {
+                let result = select_mask(&env, &device, 1)?.into_tensor()?;
+                assert_eq!(result.dims(), [1, 0, 2]);
+            } else {
+                assert!(matches!(
+                    select_mask(&env, &device, 0),
+                    Err(TynxError::Shape(_))
+                ));
+                assert!(matches!(
+                    write_mask(&env, &device),
+                    Err(TynxError::Shape(_))
+                ));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn maps_all_scatter_reductions() {

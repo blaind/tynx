@@ -6,7 +6,7 @@ use onnx_ir::node::{
 };
 
 use super::{Env, resolve, shape};
-use crate::{DynInt, Result, Scalar, TynxError, Value};
+use crate::{DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value};
 
 pub(super) fn gather(node: &GatherNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let data = resolve::first(env, &node.name, &node.inputs, device)?;
@@ -104,14 +104,17 @@ pub(super) fn gather_nd(node: &GatherNDNode, env: &Env, device: &Device) -> Resu
     let tuple_size = *indices_dims
         .last()
         .ok_or_else(|| TynxError::Shape("GatherND indices must have rank at least 1".into()))?;
-    if node.config.batch_dims + tuple_size > data_dims.len() {
+    let batch = node.config.batch_dims;
+    if batch >= indices_rank
+        || tuple_size == 0
+        || tuple_size > data_dims.len().saturating_sub(batch)
+    {
         return Err(TynxError::Shape(format!(
-            "GatherND tuple size {tuple_size} with {} batch dimensions exceeds data rank {}",
-            node.config.batch_dims,
+            "GatherND invalid tuple size {tuple_size} or batch dimensions {batch} for indices rank {indices_rank} and data rank {}",
             data_dims.len()
         )));
     }
-    for axis in 0..node.config.batch_dims {
+    for axis in 0..batch {
         if indices_dims[axis] != data_dims[axis] {
             return Err(TynxError::Shape(format!(
                 "GatherND batch dimension {axis} differs: data {}, indices {}",
@@ -121,14 +124,28 @@ pub(super) fn gather_nd(node: &GatherNDNode, env: &Env, device: &Device) -> Resu
     }
 
     let mut indices = indices_tensor(indices, device)?;
-    if node.config.batch_dims > 0 {
-        indices =
-            prepend_batch_coordinates(indices, &indices_dims, node.config.batch_dims, device)?;
+    // Burn rejects zero index tuples. The result still has the unindexed suffix.
+    if indices_dims[..indices_rank - 1].contains(&0) {
+        let mut dims = indices_dims[..indices_rank - 1].to_vec();
+        dims.extend_from_slice(&data_dims[batch + tuple_size..]);
+        let empty = match data {
+            Value::Tensor(t) => Value::Tensor(DynTensor::full(&dims, 0., device, t.dtype())?),
+            Value::Int(t) => Value::Int(DynInt::full(&dims, 0, device, t.dtype())?),
+            Value::Bool(_) => Value::Bool(DynBool::full(&dims, false, device)?),
+            _ => {
+                return Err(TynxError::TypeMismatch(
+                    "GatherND expects tensor data".into(),
+                ));
+            }
+        };
+        return Ok(vec![empty]);
     }
-    indices =
-        normalize_coordinate_tuples(indices, &data_dims, node.config.batch_dims + tuple_size)?;
+    if batch > 0 {
+        indices = prepend_batch_coordinates(indices, &indices_dims, batch, device)?;
+    }
+    indices = normalize_coordinate_tuples(indices, &data_dims, batch + tuple_size)?;
 
-    let output_rank = indices_rank + data_dims.len() - tuple_size - 1 - node.config.batch_dims;
+    let output_rank = indices_rank + data_dims.len() - tuple_size - 1 - batch;
     if output_rank == 0 {
         return Err(TynxError::UnsupportedOp(
             "GatherND with scalar output".into(),
