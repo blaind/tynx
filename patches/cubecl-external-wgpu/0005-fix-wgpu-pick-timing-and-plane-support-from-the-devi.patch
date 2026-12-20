@@ -1,7 +1,7 @@
 From 4e4edd77204747574f5ef0b1619e5ef5ac56781e Mon Sep 17 00:00:00 2001
 From: Mika Vatanen <blaind@blaind.net>
 Date: Wed, 16 Dec 2026 20:31:55 +0200
-Subject: [PATCH 5/5] fix(wgpu): pick timing and plane support from the
+Subject: [PATCH 5/6] fix(wgpu): pick timing and plane support from the
  device's features
 
 The runtime chose device timing when the adapter offered timestamp

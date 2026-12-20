@@ -15,8 +15,8 @@ mod value;
 pub use burn::tensor::Gradients;
 pub use burn::tensor::{BoolStore, DType, Device, Distribution, Slice, TensorData};
 pub use device::{
-    allocation_size_limit, default_device, synchronize, synchronize_initialized_default_device,
-    take_device_error,
+    allocation_size_limit, default_device, supports_dtype, synchronize,
+    synchronize_initialized_default_device, take_device_error,
 };
 pub use error::{Result, TynxError};
 pub use external::{

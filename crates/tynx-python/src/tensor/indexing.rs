@@ -189,5 +189,6 @@ pub(super) fn gather(value: TensorValue, dim: usize, indices: DynInt) -> PyResul
             .gather(dim, indices)
             .map(TensorValue::Bool)
             .map_err(to_python_error),
+        TensorValue::Storage(value) => Err(value.unsupported("gather")),
     }
 }

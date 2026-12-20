@@ -264,11 +264,17 @@ impl ExternalTensorDescriptor {
         }
     }
 
-    /// Validate the initial read-only, dense-contiguous f32 adoption contract.
+    /// Validate a read-only, dense-contiguous view in one of the external storage dtypes.
     ///
     /// Validation is side-effect free and performs no allocation, backend registration, readback,
     /// or copy. The expected capability must be the exact one used to initialize the future
-    /// consumer backend.
+    /// consumer backend. It checks the descriptor itself; whether an operation accepts the
+    /// descriptor's dtype and access, and whether the device can bind it, is checked by the
+    /// backend entry point that consumes it.
+    ///
+    /// External storage may be `F32`, `F16` or `I32`. The byte length is the logical length of
+    /// the dense elements, so an odd number of `F16` elements ends halfway through a 32-bit
+    /// word; any word padding a backend binds beyond it is that backend's to validate.
     pub fn validate_read_only_dense(
         self,
         expected_context: &DeviceContextCapability,
@@ -276,7 +282,9 @@ impl ExternalTensorDescriptor {
         self.validate_dense(expected_context, ExternalAccess::ReadOnly)
     }
 
-    /// Validate a writable dense-contiguous f32 view owned by a trusted engine.
+    /// Validate a writable dense-contiguous view owned by a trusted engine.
+    ///
+    /// The checks match [`Self::validate_read_only_dense`] apart from the requested access.
     pub fn validate_read_write_dense(
         self,
         expected_context: &DeviceContextCapability,
@@ -316,12 +324,7 @@ impl ExternalTensorDescriptor {
                 self.access
             )));
         }
-        if self.dtype != DType::F32 {
-            return Err(external_error(format!(
-                "external tensor adoption currently supports f32, got {}",
-                self.dtype.name()
-            )));
-        }
+        let element_bytes = external_element_bytes(self.dtype)?;
         if self.shape.is_empty() {
             return Err(external_error(
                 "external tensor shape must have at least one dimension",
@@ -351,8 +354,6 @@ impl ExternalTensorDescriptor {
                 .checked_mul(*dimension)
                 .ok_or_else(|| external_error("external tensor element count overflowed usize"))
         })?;
-        let element_bytes = u64::try_from(self.dtype.size())
-            .map_err(|_| external_error("external tensor element size overflowed u64"))?;
         let expected_length = u64::try_from(elements)
             .ok()
             .and_then(|elements| elements.checked_mul(element_bytes))
@@ -373,7 +374,8 @@ impl ExternalTensorDescriptor {
             || !self.length_bytes.is_multiple_of(element_bytes)
         {
             return Err(external_error(format!(
-                "external tensor byte range must be aligned to f32 element size {element_bytes}"
+                "external tensor byte range must be aligned to {} element size {element_bytes}",
+                self.dtype.name()
             )));
         }
         let end = self
@@ -433,9 +435,14 @@ impl AcquiredExternalTensorDescriptor {
         self.descriptor.offset_bytes
     }
 
-    /// Return the exact byte length of the tensor view.
+    /// Return the exact logical byte length of the tensor view, excluding any binding padding.
     pub fn length_bytes(&self) -> u64 {
         self.descriptor.length_bytes
+    }
+
+    /// Return the access the descriptor was validated for.
+    pub fn access(&self) -> ExternalAccess {
+        self.descriptor.access
     }
 
     /// Return the tensor shape.
@@ -480,6 +487,21 @@ impl Debug for ExternalTensorRetention {
             .debug_struct("ExternalTensorRetention")
             .field("buffer", &self.buffer)
             .finish_non_exhaustive()
+    }
+}
+
+/// Return the element size of a dtype that external storage may hold.
+///
+/// Unsigned, 8-bit and boolean storage stay unsupported until their storage layout and kernels
+/// have been demonstrated on an adopted buffer.
+fn external_element_bytes(dtype: DType) -> Result<u64> {
+    match dtype {
+        DType::F32 | DType::I32 => Ok(4),
+        DType::F16 => Ok(2),
+        other => Err(external_error(format!(
+            "external tensor dtype {} is not supported; expected f32, f16 or i32",
+            other.name()
+        ))),
     }
 }
 
@@ -666,15 +688,25 @@ mod tests {
                 .contains("ReadOnly")
         );
 
-        let mut integer = descriptor.clone();
-        integer.dtype = DType::I64;
-        assert!(
-            integer
+        for dtype in [
+            DType::I64,
+            DType::U32,
+            DType::U8,
+            DType::Bool(crate::BoolStore::U32),
+            DType::BF16,
+            DType::F64,
+        ] {
+            let mut unsupported = descriptor.clone();
+            unsupported.dtype = dtype;
+            let error = unsupported
                 .validate_read_only_dense(&expected)
                 .unwrap_err()
-                .to_string()
-                .contains("supports f32")
-        );
+                .to_string();
+            assert!(
+                error.contains(&format!("dtype {} is not supported", dtype.name())),
+                "{error}"
+            );
+        }
 
         let mut strided = descriptor;
         strided.strides_elements = vec![1, 2];
@@ -751,6 +783,114 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("exceeds buffer length")
+        );
+    }
+
+    fn typed(
+        descriptor: &ExternalTensorDescriptor,
+        dtype: DType,
+        offset_bytes: u64,
+        length_bytes: u64,
+        shape: Vec<usize>,
+    ) -> ExternalTensorDescriptor {
+        let mut typed = descriptor.clone();
+        typed.strides_elements = dense_strides(&shape).unwrap();
+        typed.dtype = dtype;
+        typed.offset_bytes = offset_bytes;
+        typed.length_bytes = length_bytes;
+        typed.shape = shape;
+        typed
+    }
+
+    #[test]
+    fn validates_f16_and_i32_storage_with_logical_byte_lengths() {
+        let (descriptor, _) = descriptor();
+        let expected = descriptor.context.clone();
+
+        for (dtype, length, shape) in [
+            (DType::F16, 2, vec![1]),
+            (DType::F16, 6, vec![3]),
+            (DType::F16, 12, vec![2, 3]),
+            (DType::I32, 4, vec![1]),
+            (DType::I32, 20, vec![5]),
+            (DType::F16, 2, vec![1; MAX_RANK]),
+            (DType::I32, 4, vec![1; MAX_RANK]),
+        ] {
+            let acquired = typed(&descriptor, dtype, 16, length, shape.clone())
+                .validate_read_only_dense(&expected)
+                .unwrap()
+                .acquire()
+                .unwrap();
+            assert_eq!(acquired.dtype(), dtype);
+            assert_eq!(acquired.length_bytes(), length);
+            assert_eq!(acquired.shape(), shape);
+            assert_eq!(acquired.access(), ExternalAccess::ReadOnly);
+        }
+
+        let mut writable = typed(&descriptor, DType::F16, 16, 6, vec![3]);
+        writable.access = ExternalAccess::ReadWrite;
+        let acquired = writable
+            .validate_read_write_dense(&expected)
+            .unwrap()
+            .acquire()
+            .unwrap();
+        assert_eq!(acquired.access(), ExternalAccess::ReadWrite);
+    }
+
+    #[test]
+    fn rejects_padded_lengths_and_misaligned_offsets_for_narrow_storage() {
+        let (descriptor, _) = descriptor();
+        let expected = descriptor.context.clone();
+
+        let padded = typed(&descriptor, DType::F16, 16, 8, vec![3]);
+        assert!(
+            padded
+                .validate_read_only_dense(&expected)
+                .unwrap_err()
+                .to_string()
+                .contains("exactly 6")
+        );
+
+        let half_word = typed(&descriptor, DType::F16, 18, 6, vec![3]);
+        assert!(
+            half_word
+                .validate_read_only_dense(&expected)
+                .unwrap_err()
+                .to_string()
+                .contains("not aligned to 4")
+        );
+
+        let past_end = typed(&descriptor, DType::I32, 252, 8, vec![2]);
+        assert!(
+            past_end
+                .validate_read_only_dense(&expected)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds buffer length 256")
+        );
+
+        let wrong_strides = {
+            let mut descriptor = typed(&descriptor, DType::I32, 16, 24, vec![2, 3]);
+            descriptor.strides_elements = vec![1, 2];
+            descriptor
+        };
+        assert!(
+            wrong_strides
+                .validate_read_only_dense(&expected)
+                .unwrap_err()
+                .to_string()
+                .contains("dense-contiguous")
+        );
+
+        let mut overflow = typed(&descriptor, DType::F16, 16, 2, vec![1, 2]);
+        overflow.shape = vec![usize::MAX, 2];
+        overflow.strides_elements = vec![2, 1];
+        assert!(
+            overflow
+                .validate_read_only_dense(&expected)
+                .unwrap_err()
+                .to_string()
+                .contains("overflowed")
         );
     }
 

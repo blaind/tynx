@@ -2769,6 +2769,21 @@ impl DynInt {
         map_int!(self, |tensor| tensor.cast(dtype))
     }
 
+    /// Return the tensor without its autodiff association, on the underlying backend.
+    ///
+    /// Integer tensors never carry gradients; this only changes which device context later
+    /// operations dispatch through.
+    pub fn inner(self) -> Self {
+        map_int!(self, |tensor| tensor.inner())
+    }
+
+    /// Associate an underlying-backend tensor with the autodiff backend.
+    ///
+    /// Integer tensors still carry no gradient; this lets them meet autodiff float tensors.
+    pub fn to_autodiff(self) -> Self {
+        map_int!(self, |tensor| Tensor::from_inner(tensor))
+    }
+
     /// Convert the tensor to a floating-point tensor with an explicit dtype.
     pub fn to_float(self, dtype: DType) -> DynTensor {
         match self {

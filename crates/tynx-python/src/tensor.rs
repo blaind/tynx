@@ -9,6 +9,7 @@ mod indexing;
 mod reduction;
 mod selection;
 mod shape;
+mod storage;
 
 use std::{
     cell::{Cell, RefCell},
@@ -22,7 +23,7 @@ use std::{
 pub(crate) use combine::{cat_py, chunk_py, meshgrid_py, roll_py, split_py, stack_py};
 use comparison::{Comparison, MaskOperation};
 pub(crate) use data::IntBounds;
-use data::TensorValue;
+use data::{StorageValue, TensorValue};
 use extrema::Extremum;
 pub(crate) use factory::{
     arange_py, empty_like_py, empty_py, full_like_py, full_py, ones_like_py, ones_py, rand_like_py,
@@ -35,6 +36,7 @@ use pyo3::{
     types::{PyAny, PyBool, PyList, PyTuple},
 };
 use reduction::ReductionSpec;
+use storage::IntArithmetic;
 use tynx_capture::{BinaryOp, UnaryOp};
 use tynx_core::{Device, DynInt, DynTensor, Gradients, Slice, TensorData, Value};
 use tynx_train::ParameterSlot;
@@ -54,8 +56,9 @@ use crate::{
 /// Burn-owned tensor state is confined to its construction thread.
 ///
 /// The small sendable outer shell lets the binding reject cross-thread access with an ordinary
-/// Python exception before touching thread-confined state. Operations return new tensors and
-/// delegate numerical semantics to `DynTensor`.
+/// Python exception before touching thread-confined state. Operations return new tensors, except
+/// that a cast to the current dtype returns the tensor itself, and delegate numerical semantics
+/// to `DynTensor`.
 #[pyclass(name = "Tensor", frozen, subclass)]
 pub(crate) struct PyTensor {
     // Unlike Python's numeric `threading.get_ident()`, Rust guarantees that a `ThreadId` is never
@@ -346,6 +349,16 @@ impl PyTensor {
         })
     }
 
+    /// Wrap a float tensor from a Rust embedding without relabelling its dtype.
+    pub(crate) fn from_external_float(inner: DynTensor) -> PyResult<Self> {
+        TensorValue::external_float(inner).map(Self::from_value)
+    }
+
+    /// Wrap an integer tensor from a Rust embedding without relabelling its dtype.
+    pub(crate) fn from_external_int(inner: DynInt) -> PyResult<Self> {
+        TensorValue::external_int(inner).map(Self::from_value)
+    }
+
     pub(crate) fn from_int_inner(inner: DynInt) -> Self {
         Self::from_value(TensorValue::Int(inner))
     }
@@ -499,6 +512,28 @@ impl PyTensor {
     ) -> PyResult<Self> {
         self.require_owner_thread()?;
         other.require_owner_thread()?;
+        let (left_value, right_value) = (self.source.value(), other.source.value());
+        if matches!(left_value, TensorValue::Storage(_))
+            || matches!(right_value, TensorValue::Storage(_))
+        {
+            let name = storage::binary_name(&capture_op);
+            return match (left_value, right_value) {
+                (
+                    TensorValue::Storage(StorageValue::Float16(left)),
+                    TensorValue::Storage(StorageValue::Float16(right)),
+                ) => storage::float16_binary(left, right, operation).map(Self::from_value),
+                (TensorValue::Storage(value), right)
+                    if value.dtype_name() == right.dtype_name() =>
+                {
+                    Err(value.float_only(name))
+                }
+                (left, right) => Err(storage::mixed_dtypes(
+                    name,
+                    left.dtype_name(),
+                    right.dtype_name(),
+                )),
+            };
+        }
         let tracking = is_grad_enabled();
         let left = self.operation_input(tracking, "arithmetic")?;
         let right = other.operation_input(tracking, "arithmetic")?;
@@ -519,6 +554,10 @@ impl PyTensor {
         tensor_operation: impl FnOnce(DynTensor, DynTensor) -> tynx_core::Result<DynTensor>,
         scalar_operation: impl FnOnce(DynTensor, f64) -> DynTensor,
     ) -> PyResult<Self> {
+        self.require_owner_thread()?;
+        if let TensorValue::Storage(StorageValue::Int32(left)) = self.source.value() {
+            return self.int32_arithmetic(left, other, &capture_op);
+        }
         if let Ok(other) = other.extract::<PyRef<'_, Self>>() {
             return self.binary(&other, capture_op, tensor_operation);
         }
@@ -543,6 +582,10 @@ impl PyTensor {
         &self,
         operation: impl FnOnce(DynTensor) -> tynx_core::Result<DynTensor>,
     ) -> PyResult<Self> {
+        self.require_owner_thread()?;
+        if let TensorValue::Storage(value) = self.source.value() {
+            return self.storage_unary(value, operation);
+        }
         let tracking = is_grad_enabled();
         let input = self.operation_input(tracking, "operation")?;
         let inner = operation(input).map_err(to_python_error)?;
@@ -561,6 +604,10 @@ impl PyTensor {
         capture_op: UnaryOp,
         operation: impl FnOnce(DynTensor) -> tynx_core::Result<DynTensor>,
     ) -> PyResult<Self> {
+        self.require_owner_thread()?;
+        if let TensorValue::Storage(value) = self.source.value() {
+            return self.storage_unary(value, operation);
+        }
         let tracking = is_grad_enabled();
         let input = self.operation_input(tracking, "operation")?;
         let inner = operation(input).map_err(to_python_error)?;
@@ -571,6 +618,71 @@ impl PyTensor {
         };
         result.trace = record_unary(self, capture_op)?;
         Ok(result)
+    }
+
+    /// Run a floating-point operation on storage, which only float16 computes in its own dtype.
+    ///
+    /// Storage never requires gradients and cannot be a capture input, so the result joins
+    /// neither the tape nor a captured graph.
+    fn storage_unary(
+        &self,
+        value: StorageValue,
+        operation: impl FnOnce(DynTensor) -> tynx_core::Result<DynTensor>,
+    ) -> PyResult<Self> {
+        match value {
+            StorageValue::Float16(input) => {
+                storage::float16_unary(input, operation).map(Self::from_value)
+            }
+            value => Err(value.float_only("this operation")),
+        }
+    }
+
+    /// Add, subtract or multiply int32 storage by an int32 tensor or a Python integer.
+    fn int32_arithmetic(
+        &self,
+        left: DynInt,
+        other: &Bound<'_, PyAny>,
+        capture_op: &BinaryOp,
+    ) -> PyResult<Self> {
+        let name = storage::binary_name(capture_op);
+        let Some(arithmetic) = IntArithmetic::from_binary(capture_op) else {
+            return Err(PyTypeError::new_err(format!(
+                "{name} is not defined for int32 Tensors; convert explicitly with \
+                 .cast(\"float32\")"
+            )));
+        };
+        let output = if let Ok(other) = other.extract::<PyRef<'_, Self>>() {
+            other.require_owner_thread()?;
+            match other.source.value() {
+                TensorValue::Storage(StorageValue::Int32(right)) => {
+                    arithmetic.tensors(left, right).map_err(to_python_error)?
+                }
+                value => {
+                    return Err(storage::mixed_dtypes(name, "int32", value.dtype_name()));
+                }
+            }
+        } else {
+            arithmetic.scalar(left, storage::int32_scalar(other, "arithmetic")?)
+        };
+        Ok(Self::from_int32(output))
+    }
+
+    fn from_int32(value: DynInt) -> Self {
+        Self::from_value(TensorValue::Storage(StorageValue::Int32(value)))
+    }
+
+    /// Reorder dimensions; int32 storage permutes without a floating-point path.
+    fn permute_value(&self, axes: Vec<usize>) -> PyResult<Self> {
+        self.require_owner_thread()?;
+        if let TensorValue::Storage(StorageValue::Int32(value)) = self.source.value() {
+            return value
+                .permute(axes)
+                .map(Self::from_int32)
+                .map_err(to_python_error);
+        }
+        self.unary_captured(UnaryOp::Permute(axes.clone()), move |input| {
+            input.permute(axes)
+        })
     }
 
     fn compare(&self, other: &Bound<'_, PyAny>, comparison: Comparison) -> PyResult<Self> {
@@ -883,9 +995,22 @@ impl PyTensor {
         self.source.value().detach().float(operation)
     }
 
+    pub(crate) fn detached_external_float(&self, operation: &str) -> PyResult<DynTensor> {
+        self.require_owner_thread()?;
+        self.source
+            .value()
+            .detach()
+            .external_float_source(operation)
+    }
+
+    pub(crate) fn detached_external_int(&self, operation: &str) -> PyResult<DynInt> {
+        self.require_owner_thread()?;
+        self.source.value().detach().external_int_source(operation)
+    }
+
     pub(crate) fn detached_runtime_value(&self) -> PyResult<Value> {
         self.require_owner_thread()?;
-        Ok(self.source.value().detach().into_runtime())
+        self.source.value().detach().into_runtime("this operation")
     }
 
     pub(crate) fn operation_runtime_value(
@@ -896,7 +1021,7 @@ impl PyTensor {
         self.require_owner_thread()?;
         match self.source.value() {
             TensorValue::Float(_) => self.operation_input(tracking, operation).map(Value::Tensor),
-            value => Ok(value.detach().into_runtime()),
+            value => value.detach().into_runtime(operation),
         }
     }
 
@@ -1214,16 +1339,41 @@ impl PyTensor {
         Self::from_value(self.source.value().detach()).with_inherited_int_bounds(self)
     }
 
-    /// Cast tensor values to one of Tynx's supported dtypes.
-    fn cast(&self, dtype: &str) -> PyResult<Self> {
-        self.to(None, Some(dtype))
+    /// Cast tensor values to one of Tynx's supported dtypes; a tensor of that dtype is returned
+    /// itself.
+    fn cast(slf: &Bound<'_, Self>, dtype: &str) -> PyResult<Py<Self>> {
+        Self::to(slf, None, Some(dtype))
+    }
+
+    /// Cast to float32, like `cast("float32")`; a float32 tensor is returned itself.
+    fn float(slf: &Bound<'_, Self>) -> PyResult<Py<Self>> {
+        Self::cast(slf, "float32")
+    }
+
+    /// Cast to int64, like `cast("int64")`; an int64 tensor is returned itself.
+    fn long(slf: &Bound<'_, Self>) -> PyResult<Py<Self>> {
+        Self::cast(slf, "int64")
+    }
+
+    /// Cast to bool, like `cast("bool")`; a bool tensor is returned itself.
+    #[pyo3(name = "bool")]
+    fn to_bool(slf: &Bound<'_, Self>) -> PyResult<Py<Self>> {
+        Self::cast(slf, "bool")
     }
 
     /// Move or cast a tensor without a host staging path.
+    ///
+    /// As in PyTorch, a call that changes neither dtype nor device returns this tensor itself:
+    /// a `Parameter` stays that `Parameter`, with its gradient, and capture records nothing.
     #[pyo3(signature = (device=None, *, dtype=None))]
-    fn to(&self, device: Option<&Bound<'_, PyAny>>, dtype: Option<&str>) -> PyResult<Self> {
-        self.capture_unsupported("Tensor.to()/cast()")?;
-        let current = self.source.value();
+    fn to(
+        slf: &Bound<'_, Self>,
+        device: Option<&Bound<'_, PyAny>>,
+        dtype: Option<&str>,
+    ) -> PyResult<Py<Self>> {
+        let this = slf.get();
+        this.require_owner_thread()?;
+        let current = this.source.value();
         let mut positional_dtype = None;
         let device = match device {
             None => None,
@@ -1260,26 +1410,12 @@ impl PyTensor {
                 "Tensor.to() cannot move tensors between backends ({current_device:?} to {target_device:?}); create the tensor on the target device instead"
             )));
         }
-        let tracking = is_grad_enabled();
-        if matches!(current, TensorValue::Float(_)) && dtype == "float32" {
-            let output = self
-                .operation_input(tracking, "Tensor.to")?
-                .cast(tynx_core::DType::F32)
-                .to_device(&target_device);
-            return Ok(if tracking {
-                Self::from_operation(output, &[self])
-            } else {
-                Self::from_inner(output)
-            });
+        if dtype == current.dtype_name() {
+            return Ok(slf.clone().unbind());
         }
-        let preserve_bounds = current.dtype_name() == "int64" && dtype == "int64";
+        this.capture_unsupported("Tensor.to()/cast()")?;
         let output = current.detach().cast(dtype)?.move_to_device(&target_device);
-        let output = Self::from_value(output);
-        Ok(if preserve_bounds {
-            output.with_inherited_int_bounds(self)
-        } else {
-            output
-        })
+        Py::new(slf.py(), Self::from_value(output))
     }
 
     /// Replace stable Parameter/Buffer state from a compatible tensor without changing identity.
@@ -1490,6 +1626,7 @@ impl PyTensor {
             TensorValue::Float(value) => value.equal_scalar(0.0).logical_not().nonzero(),
             TensorValue::Int(value) => value.equal_scalar(0).logical_not().nonzero(),
             TensorValue::Bool(value) => value.nonzero(),
+            TensorValue::Storage(value) => return Err(value.unsupported("nonzero")),
         };
         let dimensions = coordinates.dims();
         let rank = dimensions[0];
@@ -1628,6 +1765,7 @@ impl PyTensor {
     fn repeat(&self, repeats: &Bound<'_, PyTuple>) -> PyResult<Self> {
         let repeats = shape::repeat(repeats, self.ndim())?;
         match self.source.value() {
+            TensorValue::Storage(value) => Err(value.unsupported("repeat")),
             TensorValue::Float(_) => self
                 .unary_captured(UnaryOp::Repeat(repeats.clone()), move |input| {
                     Ok(input.to_rank(repeats.len())?.repeat(&repeats))
@@ -1673,9 +1811,7 @@ impl PyTensor {
         let dim1 = shape::axis(dim1, rank, false, "transpose")?;
         let mut axes = (0..rank).collect::<Vec<_>>();
         axes.swap(dim0, dim1);
-        self.unary_captured(UnaryOp::Permute(axes.clone()), move |input| {
-            input.permute(axes)
-        })
+        self.permute_value(axes)
     }
 
     /// Matrix transpose shorthand.
@@ -1687,19 +1823,14 @@ impl PyTensor {
                 self.source.value().dims()
             )));
         }
-        let axes = vec![1, 0];
-        self.unary_captured(UnaryOp::Permute(axes.clone()), move |input| {
-            input.permute(axes)
-        })
+        self.permute_value(vec![1, 0])
     }
 
     /// Reorder all tensor dimensions.
     #[pyo3(signature = (*dims))]
     fn permute(&self, dims: &Bound<'_, PyTuple>) -> PyResult<Self> {
         let axes = shape::permutation(dims, self.ndim())?;
-        self.unary_captured(UnaryOp::Permute(axes.clone()), move |input| {
-            input.permute(axes)
-        })
+        self.permute_value(axes)
     }
 
     /// Remove singleton dimensions, or one selected singleton dimension.
@@ -1806,6 +1937,11 @@ impl PyTensor {
     }
 
     fn __rsub__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.require_owner_thread()?;
+        if let TensorValue::Storage(StorageValue::Int32(value)) = self.source.value() {
+            let scalar = storage::int32_scalar(other, "arithmetic")?;
+            return Ok(Self::from_int32(value.mul_scalar(-1).add_scalar(scalar)));
+        }
         let scalar = extract_scalar_operand(other)?;
         self.unary_captured(UnaryOp::ReverseSubtractScalar(scalar), |input| {
             Ok(input.negated().add_scalar(scalar))
@@ -1874,6 +2010,10 @@ impl PyTensor {
     }
 
     fn __neg__(&self) -> PyResult<Self> {
+        self.require_owner_thread()?;
+        if let TensorValue::Storage(StorageValue::Int32(value)) = self.source.value() {
+            return Ok(Self::from_int32(value.mul_scalar(-1)));
+        }
         self.unary_captured(UnaryOp::Negate, |input| Ok(input.negated()))
     }
 
@@ -1885,6 +2025,8 @@ impl PyTensor {
             TensorValue::Bool(_) => {
                 Err(PyTypeError::new_err("abs() does not support bool Tensors"))
             }
+            TensorValue::Storage(StorageValue::Float16(_)) => self.unary(|input| Ok(input.abs())),
+            TensorValue::Storage(StorageValue::Int32(value)) => Ok(Self::from_int32(value.abs())),
         }
     }
 
@@ -1999,6 +2141,16 @@ impl PyTensor {
         };
         let tracking = is_grad_enabled();
         let mut output = match value {
+            TensorValue::Storage(StorageValue::Float16(value)) => storage::half(value)?
+                .slice(&slices)
+                .reshape(output_shape.clone())
+                .map(|value| Self::from_value(TensorValue::Storage(StorageValue::Float16(value))))
+                .map_err(to_python_error)?,
+            TensorValue::Storage(StorageValue::Int32(value)) => value
+                .slice(&slices)
+                .reshape(output_shape.clone())
+                .map(Self::from_int32)
+                .map_err(to_python_error)?,
             TensorValue::Float(_) => {
                 let output = self
                     .operation_input(tracking, "Tensor.__getitem__")?
@@ -2090,6 +2242,7 @@ impl PyTensor {
     ) -> PyResult<Self> {
         let tracking = is_grad_enabled();
         let mut output = match self.source.value() {
+            TensorValue::Storage(value) => return Err(value.unsupported(operation)),
             TensorValue::Float(_) => {
                 let output = self
                     .operation_input(tracking, operation)?
@@ -2153,6 +2306,7 @@ impl PyTensor {
             TensorValue::Bool(_) => Err(PyTypeError::new_err(
                 "sort, argsort, and topk do not support bool Tensors",
             )),
+            TensorValue::Storage(value) => Err(value.unsupported("Tensor ordering")),
         }
     }
 
@@ -2192,6 +2346,22 @@ impl PyTensor {
                             .map_err(to_python_error)?,
                     ),
                     TensorValue::Float(_) => unreachable!("float expansion handled above"),
+                    TensorValue::Storage(StorageValue::Float16(input)) => {
+                        TensorValue::Storage(StorageValue::Float16(
+                            storage::half(input)?
+                                .to_rank(output.len())
+                                .and_then(|input| input.expand(&output))
+                                .map_err(to_python_error)?,
+                        ))
+                    }
+                    TensorValue::Storage(StorageValue::Int32(input)) => {
+                        TensorValue::Storage(StorageValue::Int32(
+                            input
+                                .to_rank(output.len())
+                                .and_then(|input| input.expand(&output))
+                                .map_err(to_python_error)?,
+                        ))
+                    }
                 };
                 let mut result = Self::from_value(expanded).with_inherited_int_bounds(self);
                 result.trace = record_unary(self, UnaryOp::Expand(output))?;
@@ -2218,6 +2388,18 @@ impl PyTensor {
         }
         let input_shape = self.source.value().dims();
         let spec = ReductionSpec::from_python(dim, &input_shape, keepdim)?;
+        if let TensorValue::Storage(StorageValue::Int32(input)) = self.source.value() {
+            if !sum {
+                return Err(StorageValue::Int32(input).float_only("mean"));
+            }
+            // Like PyTorch, an int32 sum is int64, which also keeps large totals exact.
+            return input
+                .cast(tynx_core::DType::I64)
+                .sum_dims(&spec.dims)
+                .reshape(spec.output_shape)
+                .map(Self::from_int_inner)
+                .map_err(to_python_error);
+        }
         let capture_op = if sum {
             UnaryOp::Sum {
                 dims: spec.dims.clone(),

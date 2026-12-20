@@ -8,7 +8,7 @@ device work internally; that does not change Python-visible eager semantics.
 
 | Area | Current support |
 | --- | --- |
-| Tensor storage | `float32`, `int64`, and `bool`; ranks 1 to 6; Python scalars and rectangular sequences; NumPy interchange |
+| Tensor storage | `float32`, `int64`, and `bool`, converted with `cast()`, `to()`, or the PyTorch-style `float()`, `long()`, and `bool()`; ranks 1 to 6; Python scalars and rectangular sequences; NumPy interchange |
 | Differentiation | Reverse-mode autograd for `float32`, leaf and parameter gradients, `backward()` from a one-element loss or with an explicit gradient, accumulation until `zero_grad`, `detach`, and `no_grad` |
 | Core math | Broadcast arithmetic, matmul, reductions, extrema, activations, sine/cosine, softmax/log-softmax, clamp, reshape/flatten/transpose/permute/squeeze/unsqueeze, masks/where, and differentiable gather |
 | Layers | `Linear`, `Conv2d`, `Embedding`, pooling, `LayerNorm`, `BatchNorm1d`, `BatchNorm2d`, `Dropout`, `ReLU`, `SiLU`, and `Sequential`; `tynx.experimental.nn.FourierFeatures`, which may change between minor releases |
@@ -37,6 +37,24 @@ fine-tuning, and a captured imported PPO update.
   to the rank-one scalar floor above.
 - Training is currently `float32` only. Integer and boolean tensors participate in indexing,
   selection, targets, and masks but do not carry gradients.
+- `float()`, `long()`, `bool()`, `cast()`, and `to()` return the tensor itself when its dtype
+  already matches, as in PyTorch, so a `Parameter` stays that `Parameter`. A call that changes the
+  dtype returns a new tensor, and `tynx.compile` runs a function containing one eagerly (or raises
+  under `fullgraph=True`). There is no `half()` or `int()`: tensors cannot be cast to `float16` or
+  `int32`.
+- Adopted external storage can report either dtype and computes only with operands of that same
+  dtype. `float16` supports arithmetic, comparisons, the float unary operations, reductions,
+  extrema, `where`, views, and matmul on devices with half-precision kernels. `int32` supports
+  `+`, `-`, `*`, negation, `abs`, comparisons, extrema, `where`, and views; its `sum` is `int64`.
+  Other operations raise `TypeError`: `int32` has no `/`, `**`, `mean`, or float unary operations
+  such as `relu` and `clamp`, and neither dtype supports `sort`, `argsort`, `topk`, `cat`,
+  `stack`, `split`, `chunk`, `repeat`, `nonzero`, `gather`, `index_select`, or advanced indexing,
+  even with operands of its own dtype. Python scalars take the storage dtype, but `int32` raises
+  `TypeError` for a float scalar, where PyTorch would promote, and for a bool scalar, which
+  PyTorch treats as an integer, and `ValueError` for an integer outside the `int32` range instead
+  of wrapping it. Any mix of dtypes, such as `float16` with `float32`, raises `TypeError`: convert
+  explicitly with `cast()` or `float()`/`long()`. Neither dtype carries gradients, and
+  `tynx.compile` runs calls with such arguments eagerly (or raises under `fullgraph=True`).
 - Tensor ranks above six, full PyTorch advanced-indexing semantics, sparse tensors, distributed
   training, and mixed precision are not implemented. Basic slicing and one-dimensional first-axis
   advanced indexing are supported.
@@ -53,7 +71,7 @@ fine-tuning, and a captured imported PPO update.
   implemented, so idioms such as `model.apply(init_fn)` have no direct equivalent. Initialize
   through `nn.init` on individual parameters instead.
 - Modules and tensors are bound to the backend they were constructed on. `Module.to`, `Tensor.to`
-  across backends, and the `cpu`, `cuda`, `float`, and `half` shorthands do not exist. Tensor
+  across backends, the `cpu` and `cuda` shorthands, and `Module.float()`/`half()` do not exist. Tensor
   factories and some modules take `device=`, but layer constructors such as `Linear` and `Conv2d`
   do not yet, so set `BURN_DEVICE` before importing Tynx to place a whole model.
 - Losses accept `reduction` only. `cross_entropy` has no `weight`, `ignore_index`, or
