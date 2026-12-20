@@ -253,7 +253,12 @@ jobs:
       - name: Build fully-linked release binary
         run: |
           cargo build --release --tests -p tynx --features wgpu
-          bin=$(ls -t target/release/deps/conformance-* | grep -v '\.d$' | head -1)
+          # Ask Cargo where the test executable is: its place under target/ changes between
+          # Cargo releases.
+          bin=$(cargo build --release --tests -p tynx --features wgpu --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "conformance") | .executable // empty' \
+            | tail -1)
+          test -n "$bin"
           cp "$bin" conformance-size-probe
           strip conformance-size-probe
       - name: Smoke test wheel without GPU or NumPy
