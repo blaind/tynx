@@ -1,6 +1,6 @@
 //! ONNX scatter operator execution.
 
-use burn::tensor::{Device, IndexingUpdateOp, TensorData};
+use burn::tensor::{DType, Device, IndexingUpdateOp, Slice, TensorData};
 use onnx_ir::{
     ModelProto,
     node::{
@@ -11,7 +11,7 @@ use onnx_ir::{
 use protobuf::Message;
 
 use super::{Env, gather, resolve, shape};
-use crate::{Result, TynxError, Value};
+use crate::{DynInt, Result, TynxError, Value};
 
 // Scatter was renamed to ScatterElements in opset 11 without changing the
 // update semantics used by the legacy operator. Rewrite it before onnx-ir
@@ -51,53 +51,141 @@ pub(super) fn scatter_elements(
     let data = resolve::first(env, &node.name, &node.inputs, device)?;
     let indices = resolve::at(env, &node.name, &node.inputs, 1, device)?;
     let updates = resolve::at(env, &node.name, &node.inputs, 2, device)?;
+    let axis = node.config.axis;
     let data_dims = shape::value_dims(&data);
-    let axis_size = *data_dims.get(node.config.axis).ok_or_else(|| {
+    let axis_size = *data_dims.get(axis).ok_or_else(|| {
         TynxError::Shape(format!(
-            "ScatterElements axis {} is outside rank {}",
-            node.config.axis,
+            "ScatterElements axis {axis} is outside rank {}",
             data_dims.len()
         ))
     })?;
     let indices_dims = shape::value_dims(&indices);
     let indices = gather::indices_tensor(indices, device)?.normalize_indices(axis_size)?;
     let update = scatter_elements_update(&node.config.reduction);
-    let coordinates =
-        element_coordinates(indices, &indices_dims, node.config.axis, &data_dims, device)?;
-    let update_count = checked_product(&indices_dims)?;
 
-    let output = match (data, updates) {
+    let output = scatter_booleans_as_integers(data, updates, update, |data, updates, update| {
+        if update == IndexingUpdateOp::Assign {
+            assign_elements(
+                data,
+                indices,
+                updates,
+                axis,
+                &indices_dims,
+                &data_dims,
+                device,
+            )
+        } else {
+            reduce_elements(
+                data,
+                indices,
+                updates,
+                axis,
+                &indices_dims,
+                &data_dims,
+                update,
+            )
+        }
+    })?;
+    Ok(vec![output])
+}
+
+fn assign_elements(
+    data: Value,
+    indices: DynInt,
+    updates: Value,
+    axis: usize,
+    indices_dims: &[usize],
+    data_dims: &[usize],
+    device: &Device,
+) -> Result<Value> {
+    let coordinates = element_coordinates(indices, indices_dims, axis, data_dims, device)?;
+    let update_count = checked_product(indices_dims)?;
+    Ok(match (data, updates) {
         (Value::Tensor(data), Value::Tensor(updates)) => Value::Tensor(data.scatter_nd(
             coordinates,
             updates.reshape(vec![update_count])?,
-            update,
+            IndexingUpdateOp::Assign,
         )?),
         (Value::Int(data), Value::Int(updates)) => Value::Int(data.scatter_nd(
             coordinates,
             updates.reshape(vec![update_count])?,
-            update,
+            IndexingUpdateOp::Assign,
         )?),
-        (Value::Bool(data), Value::Bool(updates)) => Value::Bool(data.scatter_nd(
-            coordinates,
-            updates.reshape(vec![update_count])?,
-            update,
-        )?),
-        (data, updates) => {
-            return Err(TynxError::TypeMismatch(format!(
-                "ScatterElements data and updates must have matching tensor kinds, got {data:?} and {updates:?}"
+        (data, updates) => return Err(kind_mismatch("ScatterElements", &data, &updates)),
+    })
+}
+
+// Burn's scatter applies every duplicate index of a reduction in turn. Its scatter_nd leaves
+// duplicates undefined, and the GPU kernel races on them and loses updates.
+fn reduce_elements(
+    data: Value,
+    indices: DynInt,
+    updates: Value,
+    axis: usize,
+    indices_dims: &[usize],
+    data_dims: &[usize],
+    update: IndexingUpdateOp,
+) -> Result<Value> {
+    let updates_dims = shape::value_dims(&updates);
+    if updates_dims != indices_dims || indices_dims.len() != data_dims.len() {
+        return Err(TynxError::Shape(format!(
+            "ScatterElements indices {indices_dims:?} and updates {updates_dims:?} must have one shape of the data rank {}",
+            data_dims.len()
+        )));
+    }
+    if checked_product(indices_dims)? == 0 {
+        return Ok(data);
+    }
+    // Burn's scatter needs the indices to span the data on every other axis, so a smaller
+    // index tensor scatters into the matching corner of the data.
+    let mut corner = Vec::with_capacity(data_dims.len());
+    let mut partial = false;
+    for (dim, (&size, &extent)) in indices_dims.iter().zip(data_dims).enumerate() {
+        if dim == axis {
+            corner.push(Slice::full());
+            continue;
+        }
+        if size > extent {
+            return Err(TynxError::Shape(format!(
+                "ScatterElements indices dimension {dim} has size {size}, exceeding data size {extent}"
             )));
         }
-    };
-    Ok(vec![output])
+        partial |= size < extent;
+        corner.push(Slice::new(0, Some(size as isize), 1));
+    }
+    let corner = partial.then_some(corner.as_slice());
+
+    macro_rules! scatter_corner {
+        ($data:expr, $updates:expr) => {
+            match corner {
+                None => $data.scatter(axis, indices, $updates, update)?,
+                Some(corner) => {
+                    let data = $data;
+                    let scattered = data
+                        .clone()
+                        .slice(corner)
+                        .scatter(axis, indices, $updates, update)?;
+                    data.slice_assign(corner, scattered)?
+                }
+            }
+        };
+    }
+    Ok(match (data, updates) {
+        (Value::Tensor(data), Value::Tensor(updates)) => {
+            Value::Tensor(scatter_corner!(data, updates))
+        }
+        (Value::Int(data), Value::Int(updates)) => Value::Int(scatter_corner!(data, updates)),
+        (data, updates) => return Err(kind_mismatch("ScatterElements", &data, &updates)),
+    })
 }
 
 fn element_coordinates(
-    indices: crate::DynInt,
+    indices: DynInt,
     indices_dims: &[usize],
     scatter_axis: usize,
     data_dims: &[usize],
     device: &Device,
-) -> Result<crate::DynInt> {
+) -> Result<DynInt> {
     let rank = indices_dims.len();
     if rank == 0 || rank >= crate::MAX_RANK {
         return Err(TynxError::UnsupportedOp(format!(
@@ -119,7 +207,7 @@ fn element_coordinates(
             }
             let mut base_dims = vec![1; rank];
             base_dims[axis] = size;
-            crate::DynInt::from_data(
+            DynInt::from_data(
                 TensorData::new((0..size as i64).collect::<Vec<_>>(), [size]),
                 1,
                 device,
@@ -132,7 +220,7 @@ fn element_coordinates(
         coordinate_dims.push(1);
         coordinates.push(coordinate.reshape(coordinate_dims)?);
     }
-    let coordinates = crate::DynInt::concat(coordinates, rank)?;
+    let coordinates = DynInt::concat(coordinates, rank)?;
     coordinates.reshape(vec![checked_product(indices_dims)?, rank])
 }
 
@@ -140,7 +228,7 @@ fn checked_product(dims: &[usize]) -> Result<usize> {
     dims.iter().try_fold(1_usize, |product, &dim| {
         product
             .checked_mul(dim)
-            .ok_or_else(|| TynxError::Shape("ScatterElements size overflowed usize".into()))
+            .ok_or_else(|| TynxError::Shape("scatter size overflowed usize".into()))
     })
 }
 
@@ -175,33 +263,160 @@ pub(super) fn scatter_nd(node: &ScatterNDNode, env: &Env, device: &Device) -> Re
     };
     let update = scatter_nd_update(&node.config.reduction);
 
-    let output = match (data, updates) {
-        (Value::Tensor(data), Value::Tensor(updates)) if data.dtype() == updates.dtype() => {
-            Value::Tensor(if empty {
-                data
-            } else {
-                data.scatter_nd(indices, updates, update)?
-            })
+    let output = scatter_booleans_as_integers(data, updates, update, |data, updates, update| {
+        if update != IndexingUpdateOp::Assign {
+            return reduce_tuples(
+                data,
+                indices,
+                updates,
+                &indices_dims,
+                &data_dims,
+                update,
+                device,
+            );
         }
-        (Value::Int(data), Value::Int(updates)) if data.dtype() == updates.dtype() => {
-            Value::Int(if empty {
-                data
-            } else {
-                data.scatter_nd(indices, updates, update)?
-            })
-        }
-        (Value::Bool(data), Value::Bool(updates)) => Value::Bool(if empty {
-            data
-        } else {
-            data.scatter_nd(indices, updates, update)?
-        }),
-        _ => {
-            return Err(TynxError::TypeMismatch(
-                "ScatterND data and updates must have matching tensor dtypes".into(),
-            ));
-        }
-    };
+        Ok(match (data, updates) {
+            (Value::Tensor(data), Value::Tensor(updates)) if data.dtype() == updates.dtype() => {
+                Value::Tensor(if empty {
+                    data
+                } else {
+                    data.scatter_nd(indices, updates, update)?
+                })
+            }
+            (Value::Int(data), Value::Int(updates)) if data.dtype() == updates.dtype() => {
+                Value::Int(if empty {
+                    data
+                } else {
+                    data.scatter_nd(indices, updates, update)?
+                })
+            }
+            _ => {
+                return Err(TynxError::TypeMismatch(
+                    "ScatterND data and updates must have matching tensor dtypes".into(),
+                ));
+            }
+        })
+    })?;
     Ok(vec![output])
+}
+
+// Burn's scatter_nd leaves duplicate tuples undefined, and the GPU kernel races on them and
+// loses updates. Flattening the addressed axes lets Burn's scatter apply each update in turn.
+fn reduce_tuples(
+    data: Value,
+    indices: DynInt,
+    updates: Value,
+    indices_dims: &[usize],
+    data_dims: &[usize],
+    update: IndexingUpdateOp,
+    device: &Device,
+) -> Result<Value> {
+    let tuple_size = indices_dims[indices_dims.len() - 1];
+    let batch_dims = &indices_dims[..indices_dims.len() - 1];
+    let mut expected_updates = batch_dims.to_vec();
+    expected_updates.extend(&data_dims[tuple_size..]);
+    let updates_dims = shape::value_dims(&updates);
+    if updates_dims != expected_updates {
+        return Err(TynxError::Shape(format!(
+            "ScatterND updates have shape {updates_dims:?}, expected {expected_updates:?}"
+        )));
+    }
+    let update_count = checked_product(batch_dims)?;
+    let positions = checked_product(&data_dims[..tuple_size])?;
+    let slice_size = checked_product(&data_dims[tuple_size..])?;
+    if update_count == 0 || positions == 0 || slice_size == 0 {
+        return Ok(data);
+    }
+    let dtype = indices.dtype();
+    if !index_dtype_holds(dtype, positions - 1) {
+        return Err(TynxError::UnsupportedOp(format!(
+            "ScatterND reduction over {positions} positions overflows {dtype:?} indices"
+        )));
+    }
+
+    let indices = indices.reshape(vec![update_count, tuple_size])?;
+    let mut positions_of_updates = DynInt::full(&[update_count, 1], 0, device, dtype)?;
+    let mut stride = 1_i64;
+    for axis in (0..tuple_size).rev() {
+        let column = indices.clone().slice(&[
+            Slice::full(),
+            Slice::new(axis as isize, Some(axis as isize + 1), 1),
+        ]);
+        positions_of_updates = positions_of_updates.add_broadcast(column.mul_scalar(stride))?;
+        stride = stride.saturating_mul(data_dims[axis] as i64);
+    }
+    let positions_of_updates = positions_of_updates.expand(&[update_count, slice_size])?;
+    let flat_data = vec![positions, slice_size];
+    let flat_updates = vec![update_count, slice_size];
+
+    Ok(match (data, updates) {
+        (Value::Tensor(data), Value::Tensor(updates)) => Value::Tensor(
+            data.reshape(flat_data)?
+                .scatter(
+                    0,
+                    positions_of_updates,
+                    updates.reshape(flat_updates)?,
+                    update,
+                )?
+                .reshape(data_dims.to_vec())?,
+        ),
+        (Value::Int(data), Value::Int(updates)) => Value::Int(
+            data.reshape(flat_data)?
+                .scatter(
+                    0,
+                    positions_of_updates,
+                    updates.reshape(flat_updates)?,
+                    update,
+                )?
+                .reshape(data_dims.to_vec())?,
+        ),
+        (data, updates) => return Err(kind_mismatch("ScatterND", &data, &updates)),
+    })
+}
+
+fn index_dtype_holds(dtype: DType, position: usize) -> bool {
+    let limit = match dtype {
+        DType::I8 => i8::MAX as u64,
+        DType::I16 => i16::MAX as u64,
+        DType::I32 => i32::MAX as u64,
+        DType::U8 => u8::MAX.into(),
+        DType::U16 => u16::MAX.into(),
+        DType::U32 => u32::MAX.into(),
+        _ => i64::MAX as u64,
+    };
+    position as u64 <= limit
+}
+
+fn kind_mismatch(operator: &str, data: &Value, updates: &Value) -> TynxError {
+    TynxError::TypeMismatch(format!(
+        "{operator} data and updates must have matching tensor kinds, got {data:?} and {updates:?}"
+    ))
+}
+
+// Burn has no boolean scatter_nd and scatters booleans only by logical or, so booleans scatter
+// as 0/1 integers. ONNX reduces them as numpy does: add and max are or, mul and min are and.
+fn scatter_booleans_as_integers(
+    data: Value,
+    updates: Value,
+    update: IndexingUpdateOp,
+    scatter: impl FnOnce(Value, Value, IndexingUpdateOp) -> Result<Value>,
+) -> Result<Value> {
+    match (data, updates) {
+        (Value::Bool(data), Value::Bool(updates)) => {
+            let update = match update {
+                IndexingUpdateOp::Assign => IndexingUpdateOp::Assign,
+                IndexingUpdateOp::Add | IndexingUpdateOp::Max => IndexingUpdateOp::Max,
+                IndexingUpdateOp::Mul | IndexingUpdateOp::Min => IndexingUpdateOp::Min,
+            };
+            let output = scatter(
+                Value::Int(data.to_int(DType::I32)),
+                Value::Int(updates.to_int(DType::I32)),
+                update,
+            )?;
+            Ok(Value::Bool(output.into_int()?.to_bool()))
+        }
+        (data, updates) => scatter(data, updates, update),
+    }
 }
 
 fn scatter_elements_update(reduction: &ScatterElementsReduction) -> IndexingUpdateOp {
@@ -227,15 +442,16 @@ fn scatter_nd_update(reduction: &ScatterNDReduction) -> IndexingUpdateOp {
 #[cfg(test)]
 mod tests {
     use onnx_ir::{
-        DType,
+        BoolStore, DType,
         node::{
             gathernd::{GatherNDConfig, GatherNDNodeBuilder},
-            scatter_nd::ScatterNDNodeBuilder,
+            scatter_elements::{ScatterElementsConfig, ScatterElementsNodeBuilder},
+            scatter_nd::{ScatterNDConfig, ScatterNDNodeBuilder},
         },
     };
 
     use super::*;
-    use crate::{DynBool, DynInt};
+    use crate::{DynBool, DynInt, tensor::device_support::test_devices};
 
     fn select_mask(env: &Env, device: &Device, batch_dims: usize) -> Result<Value> {
         let rank = shape::value_dims(&env["indices"]).len();
@@ -332,6 +548,263 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    type Reduce = fn(i64, i64) -> i64;
+    /// Data dims, axis, indices and index dims.
+    type ElementCase = ([usize; 2], usize, &'static [i64], [usize; 2]);
+
+    const REDUCTIONS: [(ScatterNDReduction, Reduce); 4] = [
+        (ScatterNDReduction::Add, |left, right| left + right),
+        (ScatterNDReduction::Mul, |left, right| left * right),
+        (ScatterNDReduction::Min, i64::min),
+        (ScatterNDReduction::Max, i64::max),
+    ];
+
+    fn scatter_env(
+        data: (&[i64], &[usize]),
+        indices: (&[i64], &[usize]),
+        updates: (&[i64], &[usize]),
+        float: bool,
+        device: &Device,
+    ) -> Env {
+        let numbers = |(values, dims): (&[i64], &[usize])| {
+            let data = if float {
+                TensorData::new(
+                    values.iter().map(|&value| value as f32).collect(),
+                    dims.to_vec(),
+                )
+            } else {
+                TensorData::new(values.to_vec(), dims.to_vec())
+            };
+            Value::from_tensor_data(data, dims.len(), device).unwrap()
+        };
+        let mut env = Env::new();
+        env.insert("data".into(), numbers(data));
+        env.insert(
+            "indices".into(),
+            Value::from_tensor_data(
+                TensorData::new(indices.0.to_vec(), indices.1.to_vec()),
+                indices.1.len(),
+                device,
+            )
+            .unwrap(),
+        );
+        env.insert("updates".into(), numbers(updates));
+        env
+    }
+
+    fn output_values(mut outputs: Vec<Value>) -> Vec<f64> {
+        match outputs.remove(0) {
+            Value::Tensor(tensor) => tensor.into_data().iter::<f64>().collect(),
+            Value::Int(tensor) => tensor
+                .into_data()
+                .iter::<i64>()
+                .map(|value| value as f64)
+                .collect(),
+            other => panic!("unexpected scatter output {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scatter_elements_applies_every_duplicate_index_of_a_reduction() {
+        // The first indices cover only part of the other axis, the second cover all of it.
+        let cases: [ElementCase; 2] = [
+            ([3, 4], 1, &[1, 1, 1, 3, -1, 0], [2, 3]),
+            ([2, 3], 0, &[0, 1, 1, 0, 1, 0, -2, 1, 0], [3, 3]),
+        ];
+        for device in test_devices() {
+            for (data_dims, axis, indices, index_dims) in cases {
+                let data = (1..=(data_dims[0] * data_dims[1]) as i64).collect::<Vec<_>>();
+                let updates = (2..2 + indices.len() as i64).collect::<Vec<_>>();
+                for (reduction, reduce) in REDUCTIONS {
+                    let mut expected = data.clone();
+                    for (flat, (&index, &update)) in indices.iter().zip(&updates).enumerate() {
+                        let mut position = [flat / index_dims[1], flat % index_dims[1]];
+                        position[axis] = index.rem_euclid(data_dims[axis] as i64) as usize;
+                        let target = &mut expected[position[0] * data_dims[1] + position[1]];
+                        *target = reduce(*target, update);
+                    }
+                    for float in [true, false] {
+                        let dtype = if float { DType::F32 } else { DType::I64 };
+                        let node = ScatterElementsNodeBuilder::new("scatter")
+                            .input_tensor("data", 2, dtype)
+                            .input_tensor("indices", 2, DType::I64)
+                            .input_tensor("updates", 2, dtype)
+                            .output_tensor("y", 2, dtype)
+                            .config(ScatterElementsConfig::new(
+                                axis,
+                                element_reduction(&reduction),
+                            ))
+                            .build();
+                        let env = scatter_env(
+                            (&data, &data_dims),
+                            (indices, &index_dims),
+                            (&updates, &index_dims),
+                            float,
+                            &device,
+                        );
+
+                        let output = output_values(scatter_elements(&node, &env, &device).unwrap());
+
+                        assert_eq!(
+                            output,
+                            expected
+                                .iter()
+                                .map(|&value| value as f64)
+                                .collect::<Vec<_>>(),
+                            "{reduction:?} along axis {axis} on {device:?}, float {float}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scatter_nd_applies_every_duplicate_index_of_a_reduction() {
+        // (data dims, indices, index dims); updates take the batch dims of the indices
+        // followed by the data dims the tuples do not address.
+        let cases: [([usize; 2], &[i64], &[usize]); 2] = [
+            ([4, 2], &[0, 2, 0, -4], &[2, 2, 1]),
+            ([3, 3], &[0, 0, 1, 2, 0, 0, -2, 2, 0, 0], &[5, 2]),
+        ];
+        for device in test_devices() {
+            for (data_dims, indices, index_dims) in cases {
+                let tuple_size = index_dims[index_dims.len() - 1];
+                let slice_size = data_dims[tuple_size..].iter().product::<usize>();
+                let mut update_dims = index_dims[..index_dims.len() - 1].to_vec();
+                update_dims.extend(&data_dims[tuple_size..]);
+                let data = (1..=(data_dims[0] * data_dims[1]) as i64).collect::<Vec<_>>();
+                let updates =
+                    (2..2 + (indices.len() / tuple_size * slice_size) as i64).collect::<Vec<_>>();
+                for (reduction, reduce) in REDUCTIONS {
+                    let mut expected = data.clone();
+                    for (tuple, slice) in indices.chunks(tuple_size).zip(updates.chunks(slice_size))
+                    {
+                        let position =
+                            tuple
+                                .iter()
+                                .zip(data_dims)
+                                .fold(0, |position, (&index, size)| {
+                                    position * size + index.rem_euclid(size as i64) as usize
+                                });
+                        for (offset, &update) in slice.iter().enumerate() {
+                            let target = &mut expected[position * slice_size + offset];
+                            *target = reduce(*target, update);
+                        }
+                    }
+                    for float in [true, false] {
+                        let dtype = if float { DType::F32 } else { DType::I64 };
+                        let node = ScatterNDNodeBuilder::new("scatter")
+                            .input_tensor("data", 2, dtype)
+                            .input_tensor("indices", index_dims.len(), DType::I64)
+                            .input_tensor("updates", update_dims.len(), dtype)
+                            .output_tensor("y", 2, dtype)
+                            .config(ScatterNDConfig::new(reduction.clone()))
+                            .build();
+                        let env = scatter_env(
+                            (&data, &data_dims),
+                            (indices, index_dims),
+                            (&updates, &update_dims),
+                            float,
+                            &device,
+                        );
+
+                        let output = output_values(scatter_nd(&node, &env, &device).unwrap());
+
+                        assert_eq!(
+                            output,
+                            expected
+                                .iter()
+                                .map(|&value| value as f64)
+                                .collect::<Vec<_>>(),
+                            "{reduction:?} with {tuple_size}-tuples on {device:?}, float {float}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scatters_booleans_with_logical_reductions() {
+        let data = [false, false, true, true];
+        let updates = [true, false, false, true];
+        let duplicated = [0, 0, 2, 2];
+        let or = [true, false, true, true];
+        let and = [false, false, false, true];
+        let cases = [
+            (
+                ScatterNDReduction::None,
+                [1, 3, 2, 0],
+                [true, true, false, false],
+            ),
+            (ScatterNDReduction::Add, duplicated, or),
+            (ScatterNDReduction::Max, duplicated, or),
+            (ScatterNDReduction::Mul, duplicated, and),
+            (ScatterNDReduction::Min, duplicated, and),
+        ];
+        for device in test_devices() {
+            for (reduction, indices, expected) in &cases {
+                let booleans = |values: [bool; 4]| {
+                    Value::from_tensor_data(TensorData::new(values.to_vec(), [4]), 1, &device)
+                        .unwrap()
+                };
+                let mut env = Env::new();
+                env.insert("data".into(), booleans(data));
+                env.insert("updates".into(), booleans(updates));
+                let elements = ScatterElementsNodeBuilder::new("elements")
+                    .input_tensor("data", 1, DType::Bool(BoolStore::Native))
+                    .input_tensor("indices", 1, DType::I64)
+                    .input_tensor("updates", 1, DType::Bool(BoolStore::Native))
+                    .output_tensor("y", 1, DType::Bool(BoolStore::Native))
+                    .config(ScatterElementsConfig::new(0, element_reduction(reduction)))
+                    .build();
+                env.insert(
+                    "indices".into(),
+                    Value::from_tensor_data(TensorData::new(indices.to_vec(), [4]), 1, &device)
+                        .unwrap(),
+                );
+                let by_elements = scatter_elements(&elements, &env, &device).unwrap();
+                let nd = ScatterNDNodeBuilder::new("nd")
+                    .input_tensor("data", 1, DType::Bool(BoolStore::Native))
+                    .input_tensor("indices", 2, DType::I64)
+                    .input_tensor("updates", 1, DType::Bool(BoolStore::Native))
+                    .output_tensor("y", 1, DType::Bool(BoolStore::Native))
+                    .config(ScatterNDConfig::new(reduction.clone()))
+                    .build();
+                env.insert(
+                    "indices".into(),
+                    Value::from_tensor_data(TensorData::new(indices.to_vec(), [4, 1]), 2, &device)
+                        .unwrap(),
+                );
+                let by_tuples = scatter_nd(&nd, &env, &device).unwrap();
+
+                for (operator, mut output) in
+                    [("ScatterElements", by_elements), ("ScatterND", by_tuples)]
+                {
+                    let Value::Bool(output) = output.remove(0) else {
+                        panic!("{operator} returned a non-boolean value");
+                    };
+                    assert_eq!(
+                        output.into_data().iter::<bool>().collect::<Vec<_>>(),
+                        expected,
+                        "{operator} {reduction:?} on {device:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn element_reduction(reduction: &ScatterNDReduction) -> ScatterElementsReduction {
+        match reduction {
+            ScatterNDReduction::None => ScatterElementsReduction::None,
+            ScatterNDReduction::Add => ScatterElementsReduction::Add,
+            ScatterNDReduction::Mul => ScatterElementsReduction::Mul,
+            ScatterNDReduction::Min => ScatterElementsReduction::Min,
+            ScatterNDReduction::Max => ScatterElementsReduction::Max,
+        }
     }
 
     #[test]
