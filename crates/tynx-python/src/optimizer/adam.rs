@@ -10,7 +10,10 @@ use tynx_capture::CapturedOptimizer;
 use tynx_core::Result;
 use tynx_train::{Adam, AdamConfig, AdamStateKind, AdamW, AdamWConfig, ParameterSlot};
 
-use super::{parameters::collect_parameters, require_named_parameters, state, zero_grad};
+use super::{
+    parameters::{collect_parameters, ensure_float32_parameters},
+    require_named_parameters, state, zero_grad,
+};
 use crate::{
     capture::{record_optimizer_step, record_zero_grad},
     to_python_error,
@@ -66,6 +69,7 @@ impl PyAdam {
 
     /// Apply one serialized off-tape update without clearing gradients.
     fn step(&mut self) -> PyResult<()> {
+        ensure_float32_parameters(&self.parameters, "Adam")?;
         record_optimizer_step(Rc::new(CapturedAdam {
             inner: self.inner.clone(),
             parameters: self.parameters.clone(),
@@ -228,6 +232,7 @@ impl PyAdamW {
 
     /// Apply one serialized off-tape update without clearing gradients.
     fn step(&mut self) -> PyResult<()> {
+        ensure_float32_parameters(&self.parameters, "AdamW")?;
         record_optimizer_step(Rc::new(CapturedAdamW {
             inner: self.inner.clone(),
             parameters: self.parameters.clone(),

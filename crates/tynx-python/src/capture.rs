@@ -10,6 +10,7 @@ use pyo3::{exceptions::PyRuntimeError, prelude::*, types::PyTuple};
 use tynx_capture::{
     BinaryOp, CapturedOperation, CapturedOptimizer, Graph, GraphBuilder, UnaryOp, ValueId,
 };
+use tynx_core::DType;
 use tynx_train::{ParamId, ParameterSlot};
 
 use crate::{grad_mode::is_grad_enabled, tensor::PyTensor, to_python_error};
@@ -25,7 +26,15 @@ struct CaptureInner {
     value_inputs: HashMap<ValueId, usize>,
     next_input: usize,
     index_constraints: Vec<IndexConstraint>,
-    failure: Option<String>,
+    failure: Option<CaptureFailure>,
+}
+
+/// The first reason a trace cannot become a graph.
+#[derive(Debug, Clone)]
+struct CaptureFailure {
+    reason: String,
+    /// Only this call's tensor dtypes stopped the trace; later calls may still capture.
+    per_call: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -249,20 +258,34 @@ impl CaptureState {
     }
 
     fn unsupported(&self, reason: impl Into<String>) -> PyResult<()> {
-        let reason = reason.into();
+        self.fail(reason.into(), false)
+    }
+
+    fn unsupported_for_call(&self, reason: impl Into<String>) -> PyResult<()> {
+        self.fail(reason.into(), true)
+    }
+
+    fn fail(&self, reason: String, per_call: bool) -> PyResult<()> {
         if self.fullgraph {
             return Err(PyRuntimeError::new_err(format!(
                 "tynx.compile(fullgraph=True) cannot capture {reason}"
             )));
         }
         let mut inner = self.inner.borrow_mut();
-        inner.failure.get_or_insert(reason);
+        inner
+            .failure
+            .get_or_insert(CaptureFailure { reason, per_call });
         Ok(())
+    }
+
+    fn failure(&self) -> Option<CaptureFailure> {
+        self.inner.borrow().failure.clone()
     }
 
     fn finish(&self, outputs: Vec<ValueId>) -> PyResult<Option<(Graph, Vec<IndexConstraint>)>> {
         let mut inner = self.inner.borrow_mut();
-        if let Some(reason) = inner.failure.take() {
+        if let Some(failure) = &inner.failure {
+            let reason = failure.reason.clone();
             inner.builder = None;
             return if self.fullgraph {
                 Err(PyRuntimeError::new_err(format!(
@@ -356,6 +379,11 @@ fn trace_for(tensor: &PyTensor) -> PyResult<Option<TraceValue>> {
     let (Some(state), Some(slot)) = (active(), tensor.parameter_slot()?) else {
         return Ok(None);
     };
+    if slot.value().dtype() == DType::F16 {
+        // A captured graph computes in float32 only, so float16 state stays out of it.
+        state.unsupported_for_call("float16 Parameter or Buffer state")?;
+        return Ok(None);
+    }
     let value = state.parameter(slot)?;
     Ok(Some(TraceValue { state, value }))
 }
@@ -688,6 +716,14 @@ impl PyCaptureSession {
     fn release(&self, output: PyRef<'_, PyTensor>) -> PyResult<PyTensor> {
         output.require_owner_thread()?;
         output.without_trace()
+    }
+
+    /// The first reason this trace cannot be captured, and whether it applies to this call only.
+    #[getter]
+    fn failure(&self) -> Option<(String, bool)> {
+        self.state
+            .failure()
+            .map(|failure| (failure.reason, failure.per_call))
     }
 
     fn abort(&self) {

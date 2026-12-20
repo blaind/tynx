@@ -67,6 +67,7 @@ class CompiledFunction(_Generic[R]):
         ] = []
         self._fallback = False
         self._warned = False
+        self._warned_for_call = False
         self.compile_count = 0
         self.invalidation_count = 0
         self.fallback_count = 0
@@ -126,6 +127,7 @@ class CompiledFunction(_Generic[R]):
             bound.clear_cache()
         self._fallback = False
         self._warned = False
+        self._warned_for_call = False
         self.last_fallback_reason = None
 
     def __call__(self, *args: object, **kwargs: object) -> R:
@@ -145,7 +147,13 @@ class CompiledFunction(_Generic[R]):
             self.fallback_count += 1
             return self._function(*args, **kwargs)
 
-        tensor_args, static_key = prepared
+        tensor_args, static_key, dtype_reason = prepared
+        if dtype_reason is not None:
+            if self._fullgraph:
+                raise RuntimeError(f"tynx.compile(fullgraph=True) cannot capture {dtype_reason}")
+            self._fall_back_for_call(dtype_reason)
+            self.fallback_count += 1
+            return self._function(*args, **kwargs)
         valid_graphs = [
             entry
             for entry in self._graphs
@@ -194,7 +202,11 @@ class CompiledFunction(_Generic[R]):
             iter(session.release(tensor) for tensor in output_tensors), output_spec
         )
         if captured_graph is None:
-            self._disable("an unsupported tensor operation or trace-disconnected output")
+            failure = session.failure
+            if failure is not None and failure[1]:
+                self._fall_back_for_call(failure[0])
+            else:
+                self._disable("an unsupported tensor operation or trace-disconnected output")
             self.fallback_count += 1
             return _cast(R, released_output)
         module_guard = tuple(
@@ -218,9 +230,17 @@ class CompiledFunction(_Generic[R]):
 
     def _prepare_call(
         self, bound: _BoundArguments
-    ) -> _Union[tuple[tuple[Tensor, ...], tuple[tuple[str, type[object], object], ...]], str]:
+    ) -> _Union[
+        tuple[tuple[Tensor, ...], tuple[tuple[str, type[object], object], ...], _Optional[str]],
+        str,
+    ]:
+        """Split the arguments, or return why the whole function cannot be captured.
+
+        The third item names a Tensor argument whose dtype keeps only this call out of capture.
+        """
         tensors: list[Tensor] = []
         static_key: list[tuple[str, type[object], object]] = []
+        dtype_reason: _Optional[str] = None
         for name, value in bound.arguments.items():
             parameter = self._signature.parameters[name]
             if parameter.kind in (_Parameter.VAR_POSITIONAL, _Parameter.VAR_KEYWORD):
@@ -234,14 +254,14 @@ class CompiledFunction(_Generic[R]):
                     return f"unhashable static argument {name!r} of type {type(value).__qualname__}"
                 static_key.append((name, type(value), value))
             elif isinstance(value, Tensor):
-                if value.dtype in ("float16", "int32"):
-                    return f"{value.dtype} Tensor argument {name!r}"
+                if dtype_reason is None and value.dtype in ("float16", "int32"):
+                    dtype_reason = f"{value.dtype} Tensor argument {name!r}"
                 tensors.append(value)
             else:
                 return f"non-Tensor argument {name!r}; declare it with static_argnames"
         if not tensors:
             return "a function call without Tensor inputs"
-        return tuple(tensors), tuple(static_key)
+        return tuple(tensors), tuple(static_key), dtype_reason
 
     def _disable(self, reason: str) -> None:
         self._fallback = True
@@ -253,6 +273,18 @@ class CompiledFunction(_Generic[R]):
                 stacklevel=3,
             )
             self._warned = True
+
+    def _fall_back_for_call(self, reason: str) -> None:
+        """Run one call eagerly for a dtype capture cannot hold, keeping the cached graphs."""
+        self.last_fallback_reason = reason
+        if not self._warned_for_call:
+            _warnings.warn(
+                f"tynx.compile fell back to eager execution for calls with {reason}; "
+                "other calls are still captured",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+            self._warned_for_call = True
 
 
 def _replace_tensor_arguments(bound: _BoundArguments, traced: _Iterator[Tensor]) -> _BoundArguments:
@@ -355,7 +387,8 @@ def compile(
     """Capture a Tensor-only forward function on first use and replay it in Rust.
 
     The initial cache specializes on exact tensor signatures. Unsupported behavior falls back for
-    the whole function unless ``fullgraph=True`` is requested.
+    the whole function unless ``fullgraph=True`` is requested. ``float16`` and ``int32`` tensor
+    arguments, and ``float16`` parameter or buffer state, run only the calls that use them eagerly.
     """
 
     def decorate(target: _Callable[..., R]) -> CompiledFunction[R]:

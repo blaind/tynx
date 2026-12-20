@@ -8,6 +8,7 @@ use std::{cell::RefCell, rc::Rc};
 
 pub(crate) use adam::{PyAdam, PyAdamW};
 pub(crate) use parameters::collect_parameters;
+use parameters::ensure_float32_parameters;
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
@@ -65,6 +66,7 @@ impl PySgd {
 
     /// Apply one serialized off-tape update without clearing gradients.
     fn step(&mut self) -> PyResult<()> {
+        ensure_float32_parameters(&self.parameters, "SGD")?;
         record_optimizer_step(Rc::new(CapturedSgd {
             inner: self.inner.clone(),
             parameters: self.parameters.clone(),

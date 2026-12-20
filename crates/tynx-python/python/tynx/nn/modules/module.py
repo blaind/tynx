@@ -1,12 +1,15 @@
 """Base class for Tynx-authored layers."""
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Literal, Optional, TypeVar, Union, overload
 
-from ..._tynx import Buffer, Parameter, Tensor
+from ..._tynx import Buffer, Device, Parameter, Tensor, _cast_state
 
 if TYPE_CHECKING:
     from ..state import LoadStateResult
+
+_ModuleT = TypeVar("_ModuleT", bound="Module")
+_FloatDType = Literal["float32", "float16"]
 
 
 class Module:
@@ -107,6 +110,49 @@ class Module:
 
     def eval(self) -> "Module":
         return self.train(False)
+
+    def half(self: _ModuleT) -> _ModuleT:
+        """Convert every floating-point Parameter and Buffer to float16 in place.
+
+        Each keeps its identity. float16 Parameters run eager inference only: they report
+        ``requires_grad=False`` and optimizers refuse them until ``float()`` converts them back.
+        """
+        return self.to(dtype="float16")
+
+    def float(self: _ModuleT) -> _ModuleT:
+        """Convert every floating-point Parameter and Buffer to float32 in place."""
+        return self.to(dtype="float32")
+
+    @overload
+    def to(self: _ModuleT, dtype: _FloatDType, /) -> _ModuleT: ...
+
+    @overload
+    def to(self: _ModuleT, *, dtype: _FloatDType) -> _ModuleT: ...
+
+    def to(self: _ModuleT, *args: object, dtype: Optional[str] = None) -> _ModuleT:
+        """Convert floating-point state to ``dtype`` in place, like ``Module.to(dtype=...)``.
+
+        The conversion checks every Parameter and Buffer before changing any, so a refusal
+        leaves the module unchanged. Modules stay on the backend they were built on.
+        """
+        if len(args) > 1:
+            raise TypeError("Module.to() takes at most one positional argument")
+        if args:
+            positional = args[0]
+            if isinstance(positional, Device):
+                raise NotImplementedError(
+                    "Module.to() cannot move modules between devices; construct the model on "
+                    "the target backend instead"
+                )
+            if not isinstance(positional, str):
+                raise TypeError("Module.to() positional argument must be a dtype string")
+            if dtype is not None:
+                raise TypeError("Module.to() received dtype both positionally and by keyword")
+            dtype = positional
+        if dtype is None:
+            raise TypeError("Module.to() requires a dtype")
+        _cast_state([*self.parameters(), *self.buffers()], dtype)
+        return self
 
     def extra_repr(self) -> str:
         return ""

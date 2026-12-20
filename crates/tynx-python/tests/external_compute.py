@@ -138,11 +138,16 @@ def check_float16(half: tynx.Tensor, matrix: tynx.Tensor, right: tynx.Tensor) ->
         ("row", matrix[1], MATRIX[1]),
         ("expand", half.reshape(1, 7).expand(2, 7), [HALF, HALF]),
         ("contiguous", half.contiguous(), HALF),
+        ("cat", tynx.cat([half, half]), HALF + HALF),
+        ("stack", tynx.stack([half, half]), [HALF, HALF]),
+        ("round trip", half.float().half(), HALF),
+        ("cast", tynx.Tensor(HALF, device=half.device).cast("float16"), HALF),
+        ("factory", tynx.full((2,), 0.5, dtype="float16", device=half.device), [0.5, 0.5]),
     ]
     for name, result, values in views:
         exact(name, result, "float16", values)
 
-    # Gradients stay as they were: float16 never joins autograd.
+    # Adopted float16 computes like any float16 tensor, and never joins autograd.
     raises(
         TypeError,
         ["requires_grad=True", "float16"],
@@ -150,7 +155,6 @@ def check_float16(half: tynx.Tensor, matrix: tynx.Tensor, right: tynx.Tensor) ->
     )
     # Operations outside the same-dtype set still refuse instead of converting.
     raises(TypeError, ["Tensor ordering", "float16"], lambda: half.sort())
-    raises(TypeError, ["cat", "float16"], lambda: tynx.cat([half, half]))
 
 
 def check_int32(ints: tynx.Tensor, more: tynx.Tensor) -> None:
@@ -259,7 +263,7 @@ def check_mixed_dtypes(
 
 
 def check_capture(half: tynx.Tensor, ints: tynx.Tensor, floats: tynx.Tensor) -> None:
-    """Compiled functions run float16 and int32 eagerly or refuse them; capture never sees them."""
+    """Compiled functions run float16 and int32 calls eagerly or refuse them; others capture."""
 
     def double(x: tynx.Tensor) -> tynx.Tensor:
         return x * 2
@@ -275,6 +279,11 @@ def check_capture(half: tynx.Tensor, ints: tynx.Tensor, floats: tynx.Tensor) -> 
         assert compiled.compile_count == 0
         assert compiled.last_fallback_reason == f"{dtype} Tensor argument 'x'"
         assert [warning.category for warning in caught] == [RuntimeWarning]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            captured = compiled(floats)
+        assert flat(captured.tolist()) == [2 * v for v in flat(floats.tolist())]
+        assert compiled.compile_count == 1
 
         strict = tynx.compile(double, fullgraph=True)
         expected = f"cannot capture {dtype} Tensor argument 'x'"
@@ -297,10 +306,26 @@ def check_capture(half: tynx.Tensor, ints: tynx.Tensor, floats: tynx.Tensor) -> 
     assert closed.fallback_count == 1
 
 
-def check_float16_refused(half: tynx.Tensor) -> None:
-    """A device that cannot run float16 kernels refuses float16 computation."""
+def check_float16_refused(half: tynx.Tensor, floats: tynx.Tensor) -> None:
+    """A device that cannot run float16 kernels refuses float16 work before any kernel runs."""
     assert half.dtype == "float16"
+    assert floats.dtype == "float32"
+    device = floats.device
+    model = tynx.nn.Module()
+    model.register_buffer("state", floats)
     calls: list[Callable[[], object]] = [
+        lambda: floats.half(),
+        lambda: floats.cast("float16"),
+        lambda: floats.to(dtype="float16"),
+        lambda: tynx.Tensor(floats, dtype="float16"),
+        lambda: half.float(),
+        lambda: tynx.zeros(2, dtype="float16", device=device),
+        lambda: tynx.full((2,), 1.0, dtype="float16", device=device),
+        lambda: tynx.rand(2, dtype="float16", device=device),
+        lambda: tynx.arange(2, dtype="float16", device=device),
+        lambda: tynx.Tensor([1.0], dtype="float16", device=device),
+        lambda: tynx.cat([half, half]),
+        lambda: model.half(),
         lambda: half + half,
         lambda: half * 2.0,
         lambda: half.relu(),
@@ -312,3 +337,5 @@ def check_float16_refused(half: tynx.Tensor) -> None:
     ]
     for call in calls:
         raises(TypeError, ["float16", "half-precision kernels", "SHADER_F16"], call)
+    # The refused conversion left the module's state as it was.
+    assert model.buffers()[0].dtype == "float32"

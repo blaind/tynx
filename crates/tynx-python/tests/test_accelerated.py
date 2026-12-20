@@ -523,3 +523,105 @@ def test_accelerated_captured_imported_ppo_step_reuses_updated_weights(tmp_path:
     assert calls == 1
     assert update.compile_count == 1
     assert update.replay_count == 2
+
+
+def test_accelerated_float16_inference_matches_float64_reference() -> None:
+    device = _accelerated_device()
+    from tynx.experimental.nn import FourierFeatures
+
+    tynx.manual_seed(31)
+    features = FourierFeatures(2, num_frequencies=3)
+    hidden = tynx.nn.Linear(14, 32)
+    output = tynx.nn.Linear(32, 3)
+    model = tynx.nn.Sequential(features, hidden, tynx.nn.SiLU(), output)
+    input = tynx.rand(512, 2, device=device)
+    full = cast(list[list[float]], model(input).tolist())
+
+    assert model.half() is model
+    half_input = input.half()
+    result = model(tynx.cat([half_input[:256], half_input[256:]]))
+    assert result.device == device
+    assert result.dtype == "float16"
+    assert not result.requires_grad
+
+    def silu(value: float) -> float:
+        return value / (1.0 + math.exp(-value))
+
+    weights = [cast(list[list[float]], layer.weight.tolist()) for layer in (hidden, output)]
+    biases = [
+        cast(list[float], cast(tynx.Tensor, layer.bias).tolist()) for layer in (hidden, output)
+    ]
+    worst = 0.0
+    for point, row, baseline in zip(
+        cast(list[list[float]], half_input.tolist()),
+        cast(list[list[float]], result.tolist()),
+        full,
+    ):
+        encoded = list(point)
+        for band in range(3):
+            phases = [value * math.pi * 2.0**band for value in point]
+            encoded += [math.sin(phase) for phase in phases] + [math.cos(p) for p in phases]
+        activations = [
+            silu(sum(w * x for w, x in zip(weight, encoded)) + b)
+            for weight, b in zip(weights[0], biases[0])
+        ]
+        expected = [
+            sum(w * x for w, x in zip(weight, activations)) + b
+            for weight, b in zip(weights[1], biases[1])
+        ]
+        worst = max(worst, *(abs(a - e) for a, e in zip(row, expected)))
+        worst = max(worst, *(abs(a - e) for a, e in zip(row, baseline)))
+    assert worst < 8 * 2.0**-10, worst
+
+    samples = tynx.rand(1024, dtype="float16", device=device)
+    assert samples.device == device
+    assert samples.min().item() >= 0.0
+    assert samples.max().item() < 1.0
+    with pytest.raises(TypeError, match=r"backward\(\) is not supported for float16"):
+        result.sum().backward()
+    model.float()
+    assert hidden.weight.dtype == "float32"
+    assert hidden.weight.requires_grad
+
+
+def test_accelerated_fused_linear_silu_matches_reference_and_keeps_operands() -> None:
+    device = _accelerated_device()
+    tynx.manual_seed(37)
+    first = tynx.nn.Linear(4, 4)
+    second = tynx.nn.Linear(4, 4, bias=False)
+    model = tynx.nn.Sequential(first, tynx.nn.SiLU(), second, tynx.nn.SiLU())
+    # The transposed weight, dropped inside the fused kernel, has the same shape as its output.
+    input = tynx.rand(4, 4, device=device)
+    batched = tynx.rand(2, 3, 4, device=device)
+    weights = [cast(list[list[float]], layer.weight.tolist()) for layer in (first, second)]
+    bias = cast(list[float], cast(tynx.Tensor, first.bias).tolist())
+    rows = cast(list[list[float]], input.tolist())
+    batched_rows = cast(list[list[list[float]]], batched.tolist())
+
+    def silu(value: float) -> float:
+        return value / (1.0 + math.exp(-value))
+
+    def reference(row: list[float]) -> list[float]:
+        hidden = [
+            silu(sum(w * x for w, x in zip(weight, row)) + b) for weight, b in zip(weights[0], bias)
+        ]
+        return [silu(sum(w * x for w, x in zip(weight, hidden))) for weight in weights[1]]
+
+    with tynx.no_grad():
+        # The first call explores the fusion; later calls replay the cached plan.
+        results = [cast(list[list[float]], model(input).tolist()) for _ in range(3)]
+        batched_result = model(batched)
+    tynx.synchronize(device)
+
+    expected = [reference(row) for row in rows]
+    for result in results:
+        assert [value for row in result for value in row] == pytest.approx(
+            [value for row in expected for value in row], abs=1e-5
+        )
+    assert batched_result.shape == (2, 3, 4)
+    assert cast(list[list[list[float]]], batched_result.tolist()) == [
+        [pytest.approx(reference(row), abs=1e-5) for row in block] for block in batched_rows
+    ]
+    assert input.tolist() == rows
+    assert [layer.weight.tolist() for layer in (first, second)] == weights
+    assert cast(tynx.Tensor, first.bias).tolist() == bias

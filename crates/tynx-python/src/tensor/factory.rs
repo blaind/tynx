@@ -9,7 +9,8 @@ use tynx_core::{BoolStore, DType, Device, Distribution, DynBool, DynInt, DynTens
 
 use super::{
     PyTensor,
-    data::{IntBounds, TensorValue},
+    data::{IntBounds, StorageValue, TensorValue, unsupported_dtype},
+    storage,
 };
 use crate::{
     device::{PyDevice, ensure_autodiff},
@@ -56,6 +57,7 @@ pub(super) fn validate_allocation(shape: &[usize], dtype: DType, device: &Device
 fn dtype_name(dtype: DType) -> &'static str {
     match dtype {
         DType::F32 => "float32",
+        DType::F16 => "float16",
         DType::I64 => "int64",
         DType::Bool(_) => "bool",
         _ => "unsupported",
@@ -65,13 +67,27 @@ fn dtype_name(dtype: DType) -> &'static str {
 fn factory_dtype(dtype: &str) -> PyResult<DType> {
     match dtype {
         "float32" => Ok(DType::F32),
+        "float16" => Ok(DType::F16),
         "int64" => Ok(DType::I64),
         // WGPU-backed bool tensors use u32 storage.
         "bool" => Ok(DType::Bool(BoolStore::U32)),
-        other => Err(PyValueError::new_err(format!(
-            "unsupported Tensor dtype {other:?}; expected 'float32', 'int64', or 'bool'"
+        other => Err(unsupported_dtype(other)),
+    }
+}
+
+/// Parse a dtype for a floating-point random factory.
+fn random_dtype(dtype: &str, factory: &str) -> PyResult<DType> {
+    match dtype {
+        "float32" => Ok(DType::F32),
+        "float16" => Ok(DType::F16),
+        _ => Err(PyTypeError::new_err(format!(
+            "{factory} supports only dtype='float32' or 'float16'"
         ))),
     }
+}
+
+fn float16(value: DynTensor) -> TensorValue {
+    TensorValue::Storage(StorageValue::Float16(value))
 }
 
 fn shape_value(value: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
@@ -105,7 +121,9 @@ fn select_device(device: Option<PyRef<'_, PyDevice>>) -> Device {
 
 fn finish(value: TensorValue, requires_grad: bool) -> PyResult<PyTensor> {
     if requires_grad {
-        return value.float("requires_grad=True").map(PyTensor::from_leaf);
+        return value
+            .gradient_input("requires_grad=True")
+            .map(PyTensor::from_leaf);
     }
     Ok(PyTensor::from_value(value))
 }
@@ -114,13 +132,13 @@ fn empty_value(shape: &[usize], dtype: &str, device: &Device) -> PyResult<Tensor
     validate_allocation(shape, factory_dtype(dtype)?, device)?;
     match dtype {
         "float32" => DynTensor::empty(shape, device, DType::F32).map(TensorValue::Float),
+        "float16" => {
+            storage::ensure_half_device(device)?;
+            DynTensor::empty(shape, device, DType::F16).map(float16)
+        }
         "int64" => DynInt::empty(shape, device, DType::I64).map(TensorValue::Int),
         "bool" => DynBool::empty(shape, device).map(TensorValue::Bool),
-        other => {
-            return Err(PyValueError::new_err(format!(
-                "unsupported Tensor dtype {other:?}; expected 'float32', 'int64', or 'bool'"
-            )));
-        }
+        other => return Err(unsupported_dtype(other)),
     }
     .map_err(to_python_error)
 }
@@ -141,6 +159,15 @@ fn full_value(
                     .map(TensorValue::Float)
                     .map_err(to_python_error)
             }),
+        "float16" => {
+            let value = fill_value.extract::<f64>().map_err(|_| {
+                PyTypeError::new_err("float16 full fill_value must be a real number")
+            })?;
+            storage::ensure_half_device(device)?;
+            DynTensor::full(shape, value, device, DType::F16)
+                .map(float16)
+                .map_err(to_python_error)
+        }
         "int64" => {
             if fill_value.is_instance_of::<PyBool>() {
                 return Err(PyTypeError::new_err(
@@ -169,9 +196,7 @@ fn full_value(
                 .map(TensorValue::Bool)
                 .map_err(to_python_error)
         }
-        other => Err(PyValueError::new_err(format!(
-            "unsupported Tensor dtype {other:?}; expected 'float32', 'int64', or 'bool'"
-        ))),
+        other => Err(unsupported_dtype(other)),
     }
 }
 
@@ -238,17 +263,51 @@ pub(crate) fn ones_py(
 fn random_float(
     shape: Vec<usize>,
     distribution: Distribution,
+    dtype: DType,
     device: Option<PyRef<'_, PyDevice>>,
     requires_grad: bool,
 ) -> PyResult<PyTensor> {
     let shape = validate_shape(shape)?;
     let device = select_device(device);
-    validate_allocation(&shape, DType::F32, &device)?;
-    let value = DynTensor::random(&shape, distribution, &device, DType::F32)
-        .map(TensorValue::Float)
-        .map_err(to_python_error)?;
-    finish(value, requires_grad)
+    finish(
+        random_value(&shape, distribution, dtype, &device)?,
+        requires_grad,
+    )
 }
+
+/// Sample in float32, then round float16 samples once.
+///
+/// Uniform samples are first truncated to multiples of 2^-11, as PyTorch draws float16, so
+/// rounding cannot reach the excluded upper bound 1.0.
+fn random_value(
+    shape: &[usize],
+    distribution: Distribution,
+    dtype: DType,
+    device: &Device,
+) -> PyResult<TensorValue> {
+    validate_allocation(shape, dtype, device)?;
+    if dtype == DType::F16 {
+        storage::ensure_half_device(device)?;
+    }
+    let uniform = matches!(distribution, Distribution::Default);
+    let sampled =
+        DynTensor::random(shape, distribution, device, DType::F32).map_err(to_python_error)?;
+    if dtype == DType::F32 {
+        return Ok(TensorValue::Float(sampled));
+    }
+    let sampled = if uniform {
+        sampled
+            .mul_scalar(HALF_UNIT_STEPS)
+            .floor()
+            .mul_scalar(HALF_UNIT_STEPS.recip())
+    } else {
+        sampled
+    };
+    Ok(float16(sampled.cast(DType::F16)))
+}
+
+/// float16 resolves [0, 1) in steps of 2^-11 just below 1.0.
+const HALF_UNIT_STEPS: f64 = 2048.0;
 
 #[pyfunction(name = "rand")]
 #[pyo3(signature = (*shape, dtype="float32", device=None, requires_grad=false))]
@@ -258,12 +317,10 @@ pub(crate) fn rand_py(
     device: Option<PyRef<'_, PyDevice>>,
     requires_grad: bool,
 ) -> PyResult<PyTensor> {
-    if dtype != "float32" {
-        return Err(PyTypeError::new_err("rand supports only dtype='float32'"));
-    }
     random_float(
         shape_args(shape)?,
         Distribution::Default,
+        random_dtype(dtype, "rand")?,
         device,
         requires_grad,
     )
@@ -277,12 +334,10 @@ pub(crate) fn randn_py(
     device: Option<PyRef<'_, PyDevice>>,
     requires_grad: bool,
 ) -> PyResult<PyTensor> {
-    if dtype != "float32" {
-        return Err(PyTypeError::new_err("randn supports only dtype='float32'"));
-    }
     random_float(
         shape_args(shape)?,
         Distribution::Normal(0.0, 1.0),
+        random_dtype(dtype, "randn")?,
         device,
         requires_grad,
     )
@@ -342,6 +397,9 @@ pub(crate) fn arange_py(
     let (start, end) = end.map_or((0, start), |end| (start, end));
     let dtype = dtype.unwrap_or("int64");
     let device = select_device(device);
+    if dtype == "float16" {
+        storage::ensure_half_device(&device)?;
+    }
     if step == 0 {
         return Err(PyValueError::new_err("arange step must be nonzero"));
     }
@@ -365,8 +423,9 @@ pub(crate) fn arange_py(
             TensorValue::Float(values.to_float(DType::F32)),
             requires_grad,
         ),
+        "float16" => finish(float16(values.to_float(DType::F16)), requires_grad),
         other => Err(PyValueError::new_err(format!(
-            "arange supports dtype='int64' or 'float32', got {other:?}"
+            "arange supports dtype='int64', 'float32', or 'float16', got {other:?}"
         ))),
     }
 }
@@ -445,15 +504,11 @@ pub(crate) fn rand_like_py(
     requires_grad: bool,
 ) -> PyResult<PyTensor> {
     let (shape, dtype, device) = like_spec(&input, dtype, device)?;
-    if dtype != "float32" {
-        return Err(PyTypeError::new_err(
-            "rand_like supports only dtype='float32'",
-        ));
-    }
-    let value = DynTensor::random(&shape, Distribution::Default, &device, DType::F32)
-        .map(TensorValue::Float)
-        .map_err(to_python_error)?;
-    finish(value, requires_grad)
+    let dtype = random_dtype(&dtype, "rand_like")?;
+    finish(
+        random_value(&shape, Distribution::Default, dtype, &device)?,
+        requires_grad,
+    )
 }
 
 #[pyfunction(name = "randn_like")]
@@ -465,13 +520,9 @@ pub(crate) fn randn_like_py(
     requires_grad: bool,
 ) -> PyResult<PyTensor> {
     let (shape, dtype, device) = like_spec(&input, dtype, device)?;
-    if dtype != "float32" {
-        return Err(PyTypeError::new_err(
-            "randn_like supports only dtype='float32'",
-        ));
-    }
-    let value = DynTensor::random(&shape, Distribution::Normal(0.0, 1.0), &device, DType::F32)
-        .map(TensorValue::Float)
-        .map_err(to_python_error)?;
-    finish(value, requires_grad)
+    let dtype = random_dtype(&dtype, "randn_like")?;
+    finish(
+        random_value(&shape, Distribution::Normal(0.0, 1.0), dtype, &device)?,
+        requires_grad,
+    )
 }

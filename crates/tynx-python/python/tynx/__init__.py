@@ -107,7 +107,7 @@ def _inferred_tensor_dtype(data: _Any) -> _Optional[_Literal["float32", "int64",
 
 
 def _coerce_inferred_tensor_data(
-    data: _Any, dtype: _Optional[_Literal["float32", "int64", "bool"]]
+    data: _Any, dtype: _Optional[_Literal["float32", "float16", "int64", "bool"]]
 ) -> _Any:
     if dtype == "int64" and isinstance(data, _builtins.bool):
         return int(data)
@@ -121,7 +121,7 @@ def _coerce_inferred_tensor_data(
 def tensor(
     data: _Any,
     *,
-    dtype: _Optional[_Literal["float32", "int64", "bool"]] = None,
+    dtype: _Optional[_Literal["float32", "float16", "int64", "bool"]] = None,
     device: _Optional[Device] = None,
     requires_grad: _builtins.bool = False,
 ) -> Tensor:
@@ -194,6 +194,7 @@ def load(
 # These public sentinels remain the canonical strings accepted by the native
 # projection; they add PyTorch-style spelling without a second dtype system.
 float32: _Literal["float32"] = "float32"
+float16: _Literal["float16"] = "float16"
 int64: _Literal["int64"] = "int64"
 bool: _Literal["bool"] = "bool"
 
@@ -218,6 +219,7 @@ __all__ = [
     "empty",
     "empty_like",
     "experimental",
+    "float16",
     "float32",
     "full",
     "full_like",
