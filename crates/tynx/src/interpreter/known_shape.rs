@@ -14,7 +14,7 @@ use onnx_ir::{
     ir::{ArgType, Argument, TensorType},
 };
 
-use super::{resize::scaled_size, visit_graphs};
+use super::{extra, resize::scaled_size, visit_graphs};
 
 /// Domain of the nodes that pass a value on. Their inputs are the value, the input of the
 /// operator before it, and the settings of that operator that decide the shape.
@@ -180,6 +180,9 @@ impl CustomOpInference for NodeTypes {
     fn infer(&self, node: &CustomNode) -> Result<Option<Vec<ArgType>>, ProcessError> {
         if node.domain == DOMAIN {
             return Ok(Some(vec![passed_type(node)]));
+        }
+        if node.domain == extra::DOMAIN {
+            return Ok(extra::output_type(node).map(|ty| vec![ty]));
         }
         // An operator that Tynx does not run is an error of the run. Until then its type is the
         // declared one or a guess, as it is in the parser without a hook.

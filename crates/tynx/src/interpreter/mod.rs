@@ -16,6 +16,7 @@ mod deform_conv;
 mod dft;
 mod dropout;
 mod einsum;
+mod extra;
 mod extrema;
 mod eye_like;
 pub(crate) mod gather;
@@ -91,6 +92,7 @@ pub(crate) fn prepare_model(data: &[u8]) -> Result<Option<PreparedModel>> {
     let mut changed = has_placeholders;
     changed |= scatter::prepare_model(&mut model);
     changed |= pooling::prepare_model(&mut model)?;
+    changed |= extra::prepare_model(&mut model);
     changed |= known_shape::prepare_model(&mut model);
     if !changed {
         return Ok(None);
@@ -265,6 +267,7 @@ fn dispatch(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
         Node::ConvTranspose3d(node) => convolution::conv_transpose3d(node, env, device),
         Node::Cos(node) => unary::cos(node, env, device),
         Node::Cosh(node) => unary::cosh(node, env, device),
+        Node::Custom(node) if node.domain == extra::DOMAIN => extra::run(node, env, device),
         Node::Custom(node) if node.domain == known_shape::DOMAIN => {
             Ok(vec![resolve::unmoved(env, &node.inputs[0], 0, device)?])
         }
@@ -408,6 +411,11 @@ fn dispatch(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
 }
 
 pub(crate) fn operator_kind(node: &Node) -> String {
+    if let Node::Custom(node) = node
+        && node.domain == extra::DOMAIN
+    {
+        return node.op_type.clone();
+    }
     node.to_string()
         .split_whitespace()
         .next()
