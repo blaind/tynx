@@ -3,187 +3,18 @@
 //! Every graph numbers its own weights from zero. All weights here have one shape, so a mix-up
 //! changes the numbers and nothing else.
 
-use burn::tensor::{Device, TensorData};
-use protobuf::{Message, MessageField};
-use tynx::{
-    Env, Session, Value,
-    onnx_ir::{
-        AttributeProto, AttributeType, GraphProto, ModelProto, NodeProto, TensorProto,
-        TensorShapeProto, TypeProto, ValueInfoProto,
-    },
-};
+mod common;
 
-const FLOAT: i32 = 1;
-const INT64: i32 = 7;
-const BOOL: i32 = 9;
-
-/// A named tensor of a model: an input with its value, or a constant.
-#[derive(Clone)]
-struct Tensor {
-    name: &'static str,
-    data: TensorData,
-}
-
-fn floats(name: &'static str, dims: &[usize], values: &[f32]) -> Tensor {
-    Tensor {
-        name,
-        data: TensorData::new(values.to_vec(), dims),
-    }
-}
-
-fn int_matrix(name: &'static str, dims: &[usize], values: &[i64]) -> Tensor {
-    Tensor {
-        name,
-        data: TensorData::new(values.to_vec(), dims),
-    }
-}
-
-/// An output of a model with its element type and rank.
-type Output = (&'static str, i32, usize);
-
-struct Model {
-    name: &'static str,
-    inputs: Vec<Tensor>,
-    constants: Vec<Tensor>,
-    nodes: Vec<NodeProto>,
-    outputs: Vec<Output>,
-}
-
-fn node(op: &str, inputs: &[&str], outputs: &[&str]) -> NodeProto {
-    let mut node = NodeProto::new();
-    node.op_type = op.to_string();
-    node.name = format!("{op}_{}", outputs[0]);
-    node.input = inputs.iter().map(|name| name.to_string()).collect();
-    node.output = outputs.iter().map(|name| name.to_string()).collect();
-    node
-}
-
-trait Attributes {
-    fn attribute(
-        self,
-        name: &str,
-        kind: AttributeType,
-        set: impl FnOnce(&mut AttributeProto),
-    ) -> Self;
-    fn int(self, name: &str, value: i64) -> Self;
-    fn graph(self, name: &str, graph: GraphProto) -> Self;
-}
-
-impl Attributes for NodeProto {
-    fn attribute(
-        mut self,
-        name: &str,
-        kind: AttributeType,
-        set: impl FnOnce(&mut AttributeProto),
-    ) -> Self {
-        let mut attribute = AttributeProto::new();
-        attribute.name = name.to_string();
-        attribute.type_ = kind.into();
-        set(&mut attribute);
-        self.attribute.push(attribute);
-        self
-    }
-
-    fn int(self, name: &str, value: i64) -> Self {
-        self.attribute(name, AttributeType::INT, |attribute| attribute.i = value)
-    }
-
-    fn graph(self, name: &str, graph: GraphProto) -> Self {
-        self.attribute(name, AttributeType::GRAPH, |attribute| {
-            attribute.g = MessageField::some(graph);
-        })
-    }
-}
-
-fn value_info(name: &str, element: i32, dims: &[Option<usize>]) -> ValueInfoProto {
-    let mut shape = TensorShapeProto::new();
-    for (index, dim) in dims.iter().enumerate() {
-        shape.dim.push(Default::default());
-        match dim {
-            Some(dim) => shape.dim[index].set_dim_value(*dim as i64),
-            None => shape.dim[index].set_dim_param(format!("{name}_{index}")),
-        }
-    }
-    let mut ty = TypeProto::new();
-    ty.mut_tensor_type().elem_type = element;
-    ty.mut_tensor_type().shape = MessageField::some(shape);
-    let mut info = ValueInfoProto::new();
-    info.name = name.to_string();
-    info.type_ = MessageField::some(ty);
-    info
-}
-
-fn initializer(tensor: &Tensor) -> TensorProto {
-    let mut proto = TensorProto::new();
-    proto.name = tensor.name.to_string();
-    proto.dims = tensor.data.shape().iter().map(|&dim| dim as i64).collect();
-    proto.data_type = element(tensor);
-    match proto.data_type {
-        FLOAT => proto.float_data = tensor.data.iter::<f32>().collect(),
-        INT64 => proto.int64_data = tensor.data.iter::<i64>().collect(),
-        _ => proto.int32_data = tensor.data.iter::<bool>().map(i32::from).collect(),
-    }
-    proto
-}
-
-fn element(tensor: &Tensor) -> i32 {
-    match tensor.data.dtype() {
-        dtype if dtype.is_float() => FLOAT,
-        dtype if dtype.is_bool() => BOOL,
-        _ => INT64,
-    }
-}
-
-/// A body of a control-flow operator. Its inputs and outputs have the given ranks.
-fn body(inputs: &[Output], nodes: Vec<NodeProto>, outputs: &[Output]) -> GraphProto {
-    let info = |&(name, element, rank): &Output| value_info(name, element, &vec![None; rank]);
-    let mut graph = GraphProto::new();
-    graph.name = "body".to_string();
-    graph.input = inputs.iter().map(info).collect();
-    graph.output = outputs.iter().map(info).collect();
-    graph.node = nodes;
-    graph
-}
-
-impl Model {
-    fn bytes(&self) -> Vec<u8> {
-        let mut graph = body(&[], self.nodes.clone(), &self.outputs);
-        graph.name = self.name.to_string();
-        graph.input = self
-            .inputs
-            .iter()
-            .map(|input| {
-                let dims = input.data.shape().iter().map(|&dim| Some(dim));
-                value_info(input.name, element(input), &dims.collect::<Vec<_>>())
-            })
-            .collect();
-        graph.initializer = self.constants.iter().map(initializer).collect();
-        let mut model = ModelProto::new();
-        model.ir_version = 10;
-        model.graph = MessageField::some(graph);
-        model.opset_import.push(Default::default());
-        model.opset_import[0].version = 23;
-        model.write_to_bytes().unwrap()
-    }
-
-    fn env(&self, device: &Device) -> Env {
-        self.inputs
-            .iter()
-            .map(|input| {
-                let rank = input.data.rank();
-                let value = Value::from_tensor_data(input.data.clone(), rank, device).unwrap();
-                (input.name.to_string(), value)
-            })
-            .collect()
-    }
-}
+use burn::tensor::Device;
+use common::*;
+use tynx::{Session, onnx_ir::GraphProto};
 
 fn with_weights(mut graph: GraphProto, weights: &[Tensor]) -> GraphProto {
     graph.initializer = weights.iter().map(initializer).collect();
     graph
 }
 
-/// `y` of one run each: prepared and not prepared.
+/// `y` of one run each: prepared, prepared and asynchronous, and not prepared.
 fn runs(model: &Model, simplify: bool) -> Vec<(&'static str, Vec<f32>)> {
     let device = Device::flex();
     let session = Session::from_bytes_with(&model.bytes(), simplify)
@@ -191,6 +22,10 @@ fn runs(model: &Model, simplify: bool) -> Vec<(&'static str, Vec<f32>)> {
     let prepared = session.prepare(&device).unwrap();
     [
         ("prepared", prepared.run(model.env(&device))),
+        (
+            "asynchronous",
+            drive(prepared.run_async(model.env(&device))).0,
+        ),
         ("not prepared", session.run(&device, model.env(&device))),
     ]
     .into_iter()
@@ -199,7 +34,7 @@ fn runs(model: &Model, simplify: bool) -> Vec<(&'static str, Vec<f32>)> {
             .unwrap_or_else(|error| panic!("{} {kind}: {error}", model.name))
             .remove("y")
             .unwrap();
-        let data = y.into_tensor().unwrap().into_data();
+        let data = drive(y.into_data_async()).0.unwrap();
         (kind, data.iter::<f32>().collect())
     })
     .collect()

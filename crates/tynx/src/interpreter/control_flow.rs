@@ -2,17 +2,23 @@
 
 use burn::tensor::{Device, Slice};
 use onnx_ir::{
-    ir::{ArgType, Argument, OnnxGraph},
+    ir::{ArgType, Argument, Node, OnnxGraph},
     node::{if_node::IfNode, loop_node::LoopNode, scan_node::ScanNode},
 };
 
 use super::{Env, cast::cast_value, resolve, shape};
 use crate::{
-    DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value, host, initializer::is_env_key,
-    session::run_graph,
+    DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value, host,
+    initializer::is_env_key,
+    session::{BodyValues, run_graph},
 };
 
-pub(super) async fn if_node(node: &IfNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
+pub(super) async fn if_node(
+    node: &IfNode,
+    env: &Env,
+    device: &Device,
+    bodies: Option<&BodyValues>,
+) -> Result<Vec<Value>> {
     let condition =
         host::step(|| condition(resolve::first(env, &node.name, &node.inputs, device)?)).await?;
     let branch = if condition {
@@ -29,11 +35,16 @@ pub(super) async fn if_node(node: &IfNode, env: &Env, device: &Device) -> Result
         &node.config.scope_ref_names,
         device,
     )?;
-    run_graph(branch, &mut branch_env, device).await?;
+    run_graph(branch, &mut branch_env, device, bodies).await?;
     graph_outputs(branch, &branch_env)
 }
 
-pub(super) async fn loop_node(node: &LoopNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
+pub(super) async fn loop_node(
+    node: &LoopNode,
+    env: &Env,
+    device: &Device,
+    bodies: Option<&BodyValues>,
+) -> Result<Vec<Value>> {
     let body = &node.config.body;
     if body.inputs.len() < 2 {
         return Err(TynxError::Shape(
@@ -84,7 +95,7 @@ pub(super) async fn loop_node(node: &LoopNode, env: &Env, device: &Device) -> Re
         for (input, value) in body.inputs[2..].iter().zip(&carried) {
             inner_env.insert(input.name.clone(), value.clone());
         }
-        run_graph(body, &mut inner_env, device).await?;
+        run_graph(body, &mut inner_env, device, bodies).await?;
 
         keep_going = host::step(|| condition(output(&inner_env, &body.outputs[0])?)).await?;
         for (index, value) in carried.iter_mut().enumerate() {
@@ -106,7 +117,12 @@ pub(super) async fn loop_node(node: &LoopNode, env: &Env, device: &Device) -> Re
     Ok(values)
 }
 
-pub(super) async fn scan(node: &ScanNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
+pub(super) async fn scan(
+    node: &ScanNode,
+    env: &Env,
+    device: &Device,
+    bodies: Option<&BodyValues>,
+) -> Result<Vec<Value>> {
     let config = &node.config;
     let body = &config.body;
     let scan_input_count = usize::try_from(config.num_scan_inputs)
@@ -142,7 +158,17 @@ pub(super) async fn scan(node: &ScanNode, env: &Env, device: &Device) -> Result<
         })
         .collect::<Result<Vec<_>>>()?;
     if leading == 0 {
-        return scan_core(node, env, state, sequences, state_count, leading, device).await;
+        return scan_core(
+            node,
+            env,
+            state,
+            sequences,
+            state_count,
+            leading,
+            device,
+            bodies,
+        )
+        .await;
     }
 
     let batch = sequences
@@ -176,6 +202,7 @@ pub(super) async fn scan(node: &ScanNode, env: &Env, device: &Device) -> Result<
             state_count,
             leading,
             device,
+            bodies,
         )
         .await?;
         for (values, value) in batched_outputs.iter_mut().zip(outputs) {
@@ -189,6 +216,7 @@ pub(super) async fn scan(node: &ScanNode, env: &Env, device: &Device) -> Result<
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn scan_core(
     node: &ScanNode,
     env: &Env,
@@ -197,6 +225,7 @@ async fn scan_core(
     state_count: usize,
     leading: usize,
     device: &Device,
+    bodies: Option<&BodyValues>,
 ) -> Result<Vec<Value>> {
     let config = &node.config;
     let body = &config.body;
@@ -244,7 +273,7 @@ async fn scan_core(
                 host::step(|| scan_element(sequence, axes[index], sequence_index, device)).await?;
             inner_env.insert(body.inputs[state_count + index].name.clone(), element);
         }
-        run_graph(body, &mut inner_env, device).await?;
+        run_graph(body, &mut inner_env, device, bodies).await?;
         for (index, value) in state.iter_mut().enumerate() {
             *value = output(&inner_env, &body.outputs[index])?;
         }
@@ -270,6 +299,16 @@ async fn scan_core(
         values.push(stack(scan_values, axis, element, device)?);
     }
     Ok(values)
+}
+
+/// The bodies that a node may run.
+pub(crate) fn bodies(node: &Node) -> Vec<&OnnxGraph> {
+    match node {
+        Node::If(node) => vec![&node.config.then_branch, &node.config.else_branch],
+        Node::Loop(node) => vec![&node.config.body],
+        Node::Scan(node) => vec![&node.config.body],
+        _ => Vec::new(),
+    }
 }
 
 /// The values around a body, as it sees them.

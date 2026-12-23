@@ -25,7 +25,7 @@ use protobuf::Message;
 use crate::{
     Env, InitializerId, Result, TynxError, Value, host,
     initializer::env_key,
-    interpreter::{execute_async, resolve},
+    interpreter::{control_flow, execute_async, resolve},
 };
 
 /// A parsed ONNX model.
@@ -46,7 +46,63 @@ pub struct PreparedSession {
     session: Session,
     device: Device,
     initializers: Arc<HashMap<InitializerId, Value>>,
+    bodies: Arc<BodyValues>,
     plan: Arc<ExecutionPlan>,
+}
+
+/// The embedded values of a model's control-flow bodies on one device.
+#[derive(Debug, Default)]
+pub(crate) struct BodyValues {
+    // Each body is found by its address, which stays the same while a session holds the model.
+    graphs: HashMap<usize, HashMap<InitializerId, Value>>,
+}
+
+impl BodyValues {
+    /// Materialize the values of all bodies inside of `graph`.
+    fn prepare(graph: &OnnxGraph, device: &Device) -> Self {
+        let mut values = Self::default();
+        values.add_bodies(graph, device);
+        values
+    }
+
+    fn add_bodies(&mut self, graph: &OnnxGraph, device: &Device) {
+        for body in graph.nodes.iter().flat_map(control_flow::bodies) {
+            let mut own = HashMap::new();
+            for (id, input) in embedded_values(body) {
+                // A value that the device refuses is only an error if its branch runs.
+                if let Some(data) = input.value()
+                    && let Ok(value) = resolve::materialize(input, data, device)
+                {
+                    own.entry(id).or_insert(value);
+                }
+            }
+            self.graphs.insert(Self::address(body), own);
+            self.add_bodies(body, device);
+        }
+    }
+
+    fn of(&self, body: &OnnxGraph) -> Option<&HashMap<InitializerId, Value>> {
+        self.graphs.get(&Self::address(body))
+    }
+
+    fn address(body: &OnnxGraph) -> usize {
+        std::ptr::from_ref(body).addr()
+    }
+}
+
+/// The inputs of a graph's nodes that are embedded in the model.
+fn embedded_values(graph: &OnnxGraph) -> impl Iterator<Item = (InitializerId, &Argument)> {
+    graph
+        .nodes
+        .iter()
+        .enumerate()
+        .flat_map(|(node_index, node)| {
+            let inputs = node.inputs().iter().enumerate();
+            inputs.filter_map(move |(input_index, input)| {
+                let id = InitializerId::from_argument(input, node_index, input_index)?;
+                Some((id, input))
+            })
+        })
 }
 
 /// A flag that asks a run to stop.
@@ -420,17 +476,12 @@ impl Session {
     /// Materialize all unique embedded graph values on `device` for repeated inference.
     pub fn prepare(&self, device: &Device) -> Result<PreparedSession> {
         let mut initializers = HashMap::new();
-        for (node_index, node) in self.graph.nodes.iter().enumerate() {
-            for (input_index, input) in node.inputs().iter().enumerate() {
-                let Some(id) = InitializerId::from_argument(input, node_index, input_index) else {
-                    continue;
-                };
-                if initializers.contains_key(&id) {
-                    continue;
-                }
-                if let Some(data) = input.value() {
-                    initializers.insert(id, resolve::materialize(input, data, device)?);
-                }
+        for (id, input) in embedded_values(&self.graph) {
+            if initializers.contains_key(&id) {
+                continue;
+            }
+            if let Some(data) = input.value() {
+                initializers.insert(id, resolve::materialize(input, data, device)?);
             }
         }
 
@@ -438,6 +489,7 @@ impl Session {
             session: self.clone(),
             device: device.clone(),
             initializers: Arc::new(initializers),
+            bodies: Arc::new(BodyValues::prepare(&self.graph, device)),
             plan: Arc::new(ExecutionPlan::new(&self.graph)),
         })
     }
@@ -448,7 +500,7 @@ impl Session {
     /// running a model more than once.
     pub fn run(&self, device: &Device, mut env: Env) -> Result<Env> {
         self.internalize_inputs(&mut env)?;
-        host::waiting(run_graph(&self.graph, &mut env, device))?;
+        host::waiting(run_graph(&self.graph, &mut env, device, None))?;
         self.collect_outputs(&env)
     }
 
@@ -563,9 +615,10 @@ impl PreparedSession {
         &self.device
     }
 
-    /// Return the number of unique embedded values materialized during preparation.
+    /// Return the number of unique embedded values materialized during preparation, including
+    /// those of control-flow bodies.
     pub fn initializer_count(&self) -> usize {
-        self.initializers.len()
+        self.initializers.len() + self.bodies.graphs.values().map(HashMap::len).sum::<usize>()
     }
 
     /// Run inference using cached embedded values.
@@ -675,6 +728,7 @@ impl PreparedSession {
             &mut env,
             &self.device,
             &self.initializers,
+            &self.bodies,
             &self.plan,
             workspace.as_mut(),
         )
@@ -848,6 +902,7 @@ async fn run_graph_prepared(
     env: &mut Env,
     device: &Device,
     initializers: &HashMap<InitializerId, Value>,
+    bodies: &BodyValues,
     plan: &ExecutionPlan,
     mut workspace: Option<&mut Workspace>,
 ) -> Result<()> {
@@ -867,7 +922,7 @@ async fn run_graph_prepared(
             }
         }
 
-        execute_and_insert(node, env, device).await?;
+        execute_and_insert(node, env, device, Some(bodies)).await?;
 
         for (input_index, _) in &node_plan.unnamed_initializers {
             env.remove(&env_key(&InitializerId::Unnamed {
@@ -899,23 +954,49 @@ async fn run_graph_prepared(
 /// A run of a graph. It is boxed because a control-flow operator runs graphs inside of one.
 pub(crate) type GraphRun<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
+/// Run a graph that is not prepared, or a body with its values from `bodies`.
 pub(crate) fn run_graph<'a>(
     graph: &'a OnnxGraph,
     env: &'a mut Env,
     device: &'a Device,
+    bodies: Option<&'a BodyValues>,
 ) -> GraphRun<'a> {
     Box::pin(async move {
-        for node in &graph.nodes {
+        let own = bodies.and_then(|bodies| bodies.of(graph));
+        for (id, value) in own.into_iter().flatten() {
+            if !matches!(id, InitializerId::Unnamed { .. }) {
+                env.insert(env_key(id), value.clone());
+            }
+        }
+        for (node_index, node) in graph.nodes.iter().enumerate() {
             host::pause().await;
             check_cancelled()?;
-            execute_and_insert(node, env, device).await?;
+            let mut unnamed = Vec::new();
+            for (input_index, input) in node.inputs().iter().enumerate() {
+                let id = InitializerId::from_argument(input, node_index, input_index);
+                if let Some(id @ InitializerId::Unnamed { .. }) = id
+                    && let Some(value) = own.and_then(|own| own.get(&id))
+                {
+                    unnamed.push(env_key(&id));
+                    env.insert(env_key(&id), value.clone());
+                }
+            }
+            execute_and_insert(node, env, device, bodies).await?;
+            for name in unnamed {
+                env.remove(&name);
+            }
         }
         Ok(())
     })
 }
 
-async fn execute_and_insert(node: &Node, env: &mut Env, device: &Device) -> Result<()> {
-    let values = execute_async(node, env, device).await?;
+async fn execute_and_insert(
+    node: &Node,
+    env: &mut Env,
+    device: &Device,
+    bodies: Option<&BodyValues>,
+) -> Result<()> {
+    let values = execute_async(node, env, device, bodies).await?;
     if values.len() != node.outputs().len() {
         return Err(TynxError::Shape(format!(
             "node '{}' returned {} values for {} outputs",
@@ -1359,7 +1440,7 @@ mod tests {
             let _scope = CancelScope::enter(Some(CancelToken::cancelling_after(1)));
             let mut env = tensor_input();
             assert_eq!(
-                host::waiting(run_graph(&graph, &mut env, &device)),
+                host::waiting(run_graph(&graph, &mut env, &device, None)),
                 Err(TynxError::Cancelled)
             );
             assert!(env.contains_key("a") && !env.contains_key("b"));

@@ -9,7 +9,7 @@ mod clip;
 mod col2im;
 mod comparison;
 mod concat;
-mod control_flow;
+pub(crate) mod control_flow;
 pub(crate) mod convolution;
 mod cumsum;
 mod deform_conv;
@@ -59,7 +59,7 @@ use std::collections::HashMap;
 use burn::tensor::Device;
 use onnx_ir::ir::{Node, OnnxGraph};
 
-use crate::{Result, TynxError, Value, host};
+use crate::{Result, TynxError, Value, host, session::BodyValues};
 
 /// Values available to nodes, keyed by ONNX argument name.
 pub type Env = HashMap<String, Value>;
@@ -104,15 +104,20 @@ pub(crate) fn preserve_attributes(data: &[u8], graph: &mut OnnxGraph) -> Result<
 ///
 /// The call waits for device tensors that the operator reads on the host.
 pub fn execute(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
-    host::waiting(execute_async(node, env, device))
+    host::waiting(execute_async(node, env, device, None))
 }
 
 /// Execute one ONNX node, awaiting what it reads on the host if the run is asynchronous.
-pub(crate) async fn execute_async(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
+pub(crate) async fn execute_async(
+    node: &Node,
+    env: &Env,
+    device: &Device,
+    bodies: Option<&BodyValues>,
+) -> Result<Vec<Value>> {
     match node {
-        Node::If(node) => control_flow::if_node(node, env, device).await,
-        Node::Loop(node) => control_flow::loop_node(node, env, device).await,
-        Node::Scan(node) => control_flow::scan(node, env, device).await,
+        Node::If(node) => control_flow::if_node(node, env, device, bodies).await,
+        Node::Loop(node) => control_flow::loop_node(node, env, device, bodies).await,
+        Node::Scan(node) => control_flow::scan(node, env, device, bodies).await,
         node => host::step(|| execute_operator(node, env, device)).await,
     }
 }
