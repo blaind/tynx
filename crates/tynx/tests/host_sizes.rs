@@ -92,6 +92,21 @@ fn models() -> Vec<(Model, Vec<usize>)> {
         node("Concat", &["front", "target"], &["sizes"]).int("axis", 0),
         node("Resize", &["x", "", "", "sizes"], &["y"]).text("mode", "nearest"),
     ];
+    // Upsample of an old export: every dimension is a single number, Floor(size * scale).
+    let upsample = [vec![
+        node("Gather", &["shape", "two"], &["h"]).int("axis", 0),
+        node("Cast", &["h"], &["h_float"]).int("to", FLOAT.into()),
+        node("Mul", &["h_float", "scale"], &["h_scaled"]),
+        node("Floor", &["h_scaled"], &["h_floor"]),
+        node("Neg", &["h_floor"], &["h_negative"]),
+        node("Abs", &["h_negative"], &["h_positive"]),
+        node("Cast", &["h_positive"], &["h_int"]).int("to", INT64.into()),
+        node("Unsqueeze", &["h_int", "zero_list"], &["h_list"]),
+        node("Slice", &["shape", "zero_list", "two_list"], &["front"]),
+        node("Concat", &["front", "h_list", "h_list"], &["sizes"]).int("axis", 0),
+        node("Resize", &["x", "", "", "sizes"], &["y"]).text("mode", "nearest"),
+    ]]
+    .concat();
     // Positions 0..t as indices into a table on the device.
     let positions = [
         dimension("one", "t", "t_list").to_vec(),
@@ -114,6 +129,8 @@ fn models() -> Vec<(Model, Vec<usize>)> {
     interpolate
         .constants
         .extend([ints("four", &[4]), floats("scale", &[], &[1.5])]);
+    let mut old_upsample = model("upsample", ramp("x", &[1, 2, 3, 3]), upsample, &y(4));
+    old_upsample.constants.push(floats("scale", &[], &[2.5]));
     let mut table = model("positions", ramp("x", &[2, 5]), positions, &y(2));
     table.constants.push(ramp("table", &[8, 3]));
     vec![
@@ -130,6 +147,7 @@ fn models() -> Vec<(Model, Vec<usize>)> {
             vec![3, 3],
         ),
         (interpolate, vec![1, 2, 6, 9]),
+        (old_upsample, vec![1, 2, 7, 7]),
         (table, vec![5, 3]),
         (
             model("numel", ramp("x", &[2, 3, 4]), count, &y(1)),

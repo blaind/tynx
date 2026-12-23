@@ -172,6 +172,13 @@ pub(crate) fn runs_on_host(node: &Node, env: &Env, device: &Device) -> bool {
 }
 
 fn execute_operator(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
+    if let Some(value) = unary::on_number(node, env, device)? {
+        return Ok(vec![value]);
+    }
+    dispatch(node, env, device)
+}
+
+fn dispatch(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
     match node {
         Node::Abs(node) => unary::abs(node, env, device),
         Node::Acos(node) => unary::acos(node, env, device),
