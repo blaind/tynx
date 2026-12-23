@@ -17,7 +17,7 @@ use std::{
 
 use burn::tensor::{DType, Device, TensorData};
 use onnx_ir::{
-    ModelProto, OnnxGraphBuilder,
+    GraphProto, ModelProto, OnnxGraphBuilder,
     ir::{ArgType, Argument, Node, OnnxGraph},
 };
 use protobuf::Message;
@@ -558,8 +558,9 @@ impl Session {
 }
 
 fn validate_model(data: &[u8]) -> Result<()> {
-    // onnx-ir 0.22 supports default-domain ONNX opsets 1 through 24.
-    const MAX_DEFAULT_OPSET: i64 = 24;
+    // onnx-ir 0.22 knows the operators of opset 24. The newer versions up to this one were compared
+    // with their definitions, see `validate_newer_versions`.
+    const MAX_DEFAULT_OPSET: i64 = 27;
 
     let model =
         ModelProto::parse_from_bytes(data).map_err(|error| TynxError::Parse(error.to_string()))?;
@@ -586,6 +587,9 @@ fn validate_model(data: &[u8]) -> Result<()> {
             return Err(TynxError::Parse(format!(
                 "unsupported default-domain ONNX opset {opset}; this build supports opsets 1 through {MAX_DEFAULT_OPSET}"
             )));
+        }
+        if opset > 24 {
+            validate_newer_versions(graph)?;
         }
     }
     let mut values = graph
@@ -620,6 +624,32 @@ fn validate_model(data: &[u8]) -> Result<()> {
                 "graph output references unknown value '{}'",
                 output.name
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse what operators can do since an opset that the parser does not know.
+///
+/// Opset 25 lets 18 operators take 2-bit integers, which the parser refuses by their type, and
+/// gives Attention a window. Opset 26 has new operators only. Opset 27 has new operators and lets
+/// Range count in half precision, with the numbers computed in single precision by default.
+fn validate_newer_versions(graph: &GraphProto) -> Result<()> {
+    for node in &graph.node {
+        for attribute in &node.attribute {
+            let is_window = matches!(
+                attribute.name.as_str(),
+                "left_window_size" | "right_window_size"
+            );
+            if node.op_type == "Attention" && is_window && attribute.i != -1 {
+                return Err(TynxError::UnsupportedOp(format!(
+                    "Attention with {} (node '{}')",
+                    attribute.name, node.name
+                )));
+            }
+            if let Some(body) = attribute.g.as_ref() {
+                validate_newer_versions(body)?;
+            }
         }
     }
     Ok(())
@@ -1179,6 +1209,25 @@ mod tests {
                 .to_string()
                 .contains("unsupported default-domain ONNX opset 999")
         );
+    }
+
+    #[test]
+    fn rejects_what_attention_can_do_since_opset_25() {
+        let model = |window: i64| {
+            let mut model = ModelProto::parse_from_bytes(&identity_model_bytes("x", "y")).unwrap();
+            model.opset_import[0].version = 25;
+            let node = &mut model.graph.as_mut().unwrap().node[0];
+            node.op_type = "Attention".to_string();
+            node.attribute.push(Default::default());
+            node.attribute[0].name = "left_window_size".to_string();
+            node.attribute[0].i = window;
+            model.write_to_bytes().unwrap()
+        };
+
+        validate_model(&model(-1)).unwrap();
+        let error = validate_model(&model(4)).unwrap_err().to_string();
+
+        assert!(error.contains("Attention with left_window_size"), "{error}");
     }
 
     #[test]
