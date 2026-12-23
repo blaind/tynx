@@ -12,6 +12,7 @@ keywords = ["machine-learning", "neural-network", "onnx", "inference", "webgpu"]
 burn = { version = "0.22.1", default-features = false, features = ["extension", "linalg", "signal", "std"] }
 burn-fusion = { version = "0.22.1", optional = true, default-features = false, features = ["std"] }
 burn-ir = { version = "0.22.1", optional = true, default-features = false }
+burn-std = { version = "0.22.1", default-features = false }
 cubecl = { version = "0.11.4", optional = true, default-features = false }
 cubecl-runtime = { version = "0.11.4", optional = true, default-features = false }
 log = "0.4"
@@ -38,6 +39,7 @@ x86-v4 = ["burn/x86-v4"]
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
+wasm-bindgen-futures = "0.4"
 
 [dev-dependencies]
 burn-fusion = { version = "0.22.1", default-features = false }

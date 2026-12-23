@@ -18,7 +18,10 @@ use burn::tensor::{
     ops::{AvgPoolOptions, ConvOptions, MaxPoolOptions},
 };
 
-use crate::error::{Result, TynxError};
+use crate::{
+    error::{Result, TynxError},
+    host,
+};
 
 /// Highest tensor rank represented by Tynx.
 pub const MAX_RANK: usize = 6;
@@ -507,6 +510,31 @@ macro_rules! impl_metadata {
                     Self::R5(tensor) => tensor.into_data(),
                     Self::R6(tensor) => tensor.into_data(),
                 }
+            }
+
+            /// Read the tensor back into host data without waiting on the calling thread.
+            ///
+            /// The first poll queues the read. The future is not bound to an executor, so a
+            /// caller may also poll it once per frame.
+            pub fn into_data_async(self) -> impl Future<Output = Result<TensorData>> + Send {
+                host::DeviceRead::new(async move {
+                    match self {
+                        Self::R1(tensor) => tensor.into_data_async().await,
+                        Self::R2(tensor) => tensor.into_data_async().await,
+                        Self::R3(tensor) => tensor.into_data_async().await,
+                        Self::R4(tensor) => tensor.into_data_async().await,
+                        Self::R5(tensor) => tensor.into_data_async().await,
+                        Self::R6(tensor) => tensor.into_data_async().await,
+                    }
+                    .map_err(|error| TynxError::DeviceSynchronization(error.to_string()))
+                })
+            }
+
+            /// Read the tensor for an operator, which an asynchronous run may have to repeat.
+            pub(crate) fn read(self) -> Result<TensorData> {
+                host::read(self, Self::into_data, |tensor| {
+                    Box::pin(tensor.into_data_async())
+                })
             }
         }
     };
@@ -3241,6 +3269,33 @@ impl DynBool {
             Self::R6(tensor) => tensor.argwhere(),
         };
         DynInt::R2(coordinates.transpose().cast(DType::I64))
+    }
+
+    /// The coordinates of [`DynBool::nonzero`] for an operator, see [`DynBool::read`].
+    ///
+    /// Burn's own search reads the mask as well, but only a run that may wait can call it.
+    pub(crate) fn read_nonzero(self) -> Result<DynInt> {
+        let dims = self.dims();
+        let device = self.device();
+        let set = self
+            .read()?
+            .iter::<bool>()
+            .enumerate()
+            .filter_map(|(offset, set)| set.then_some(offset))
+            .collect::<Vec<_>>();
+        let mut coordinates = Vec::with_capacity(dims.len() * set.len());
+        for axis in 0..dims.len() {
+            let stride = dims[axis + 1..].iter().product::<usize>();
+            coordinates.extend(
+                set.iter()
+                    .map(|offset| (offset / stride % dims[axis]) as i64),
+            );
+        }
+        DynInt::from_data(
+            TensorData::new(coordinates, [dims.len(), set.len()]),
+            2,
+            &device,
+        )
     }
 
     /// Reshape the tensor while preserving its elements and dtype.

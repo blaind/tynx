@@ -202,7 +202,7 @@ fn spatial_values<'a, T: PartialEq>(
 
 fn float_values(value: Value, name: &str) -> Result<Vec<f32>> {
     match value {
-        Value::Tensor(tensor) => Ok(tensor.into_data().iter::<f32>().collect()),
+        Value::Tensor(tensor) => Ok(tensor.read()?.iter::<f32>().collect()),
         Value::Shape(values) => Ok(values.into_iter().map(|value| value as f32).collect()),
         other => Err(TynxError::TypeMismatch(format!(
             "Resize {name} must be a float tensor, got {other:?}"

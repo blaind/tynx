@@ -6478,6 +6478,7 @@ dependencies = [
  "burn",
  "burn-fusion",
  "burn-ir",
+ "burn-std",
  "cubecl",
  "cubecl-runtime",
  "getrandom 0.4.3",
@@ -6489,6 +6490,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.19",
+ "wasm-bindgen-futures",
  "wgpu",
 ]
 

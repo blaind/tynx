@@ -68,7 +68,7 @@ pub(super) fn sequence_lengths(
         return Ok(None);
     };
     let raw = match resolve::input_at(env, input, 4, device)? {
-        Value::Int(tensor) => tensor.into_data().iter::<i64>().collect(),
+        Value::Int(tensor) => tensor.read()?.iter::<i64>().collect(),
         Value::Shape(values) => values,
         Value::Scalar(Scalar::I64(value)) => vec![value],
         other => {

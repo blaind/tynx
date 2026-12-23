@@ -4,23 +4,27 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     fs,
+    future::{Future, poll_fn},
     path::Path,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
 };
 
-use burn::tensor::Device;
+use burn::tensor::{DType, Device, TensorData};
 use onnx_ir::{
     ModelProto, OnnxGraphBuilder,
-    ir::{Argument, Node, OnnxGraph},
+    ir::{ArgType, Argument, Node, OnnxGraph},
 };
 use protobuf::Message;
 
 use crate::{
-    Env, InitializerId, Result, TynxError, Value, execute, initializer::env_key,
-    interpreter::resolve,
+    Env, InitializerId, Result, TynxError, Value, host,
+    initializer::env_key,
+    interpreter::{execute_async, resolve},
 };
 
 /// A parsed ONNX model.
@@ -40,8 +44,8 @@ pub struct Session {
 pub struct PreparedSession {
     session: Session,
     device: Device,
-    initializers: HashMap<InitializerId, Value>,
-    plan: ExecutionPlan,
+    initializers: Arc<HashMap<InitializerId, Value>>,
+    plan: Arc<ExecutionPlan>,
 }
 
 /// A flag that asks a run to stop.
@@ -132,7 +136,7 @@ impl RunOptions {
 }
 
 thread_local! {
-    // The token of the run on this thread. Graph execution is synchronous, so nested graphs and
+    // The token of the run on this thread, for as long as the run is polled. Nested graphs and
     // recurrent loops find their run's token here without every operator carrying it.
     static CANCEL: RefCell<Option<CancelToken>> = const { RefCell::new(None) };
 }
@@ -416,8 +420,8 @@ impl Session {
         Ok(PreparedSession {
             session: self.clone(),
             device: device.clone(),
-            initializers,
-            plan: ExecutionPlan::new(&self.graph),
+            initializers: Arc::new(initializers),
+            plan: Arc::new(ExecutionPlan::new(&self.graph)),
         })
     }
 
@@ -427,7 +431,7 @@ impl Session {
     /// running a model more than once.
     pub fn run(&self, device: &Device, mut env: Env) -> Result<Env> {
         self.internalize_inputs(&mut env)?;
-        run_graph(&self.graph, &mut env, device)?;
+        host::waiting(run_graph(&self.graph, &mut env, device))?;
         self.collect_outputs(&env)
     }
 
@@ -557,18 +561,98 @@ impl PreparedSession {
     /// A run that stops for its options returns [`TynxError::Cancelled`] or
     /// [`TynxError::WorkspaceLimit`] and drops the values it had computed. The session is
     /// unchanged and can run again.
-    pub fn run_with(&self, mut env: Env, options: &RunOptions) -> Result<Env> {
+    pub fn run_with(&self, env: Env, options: &RunOptions) -> Result<Env> {
+        let _cancel = CancelScope::enter(options.cancel.clone());
+        host::waiting(self.execute(env, options.workspace_limit))
+    }
+
+    /// Run inference like [`PreparedSession::run`], without ever waiting on the calling thread.
+    ///
+    /// Where a model computes a setting that an operator needs on the host, such as a shape, the
+    /// future is pending until the device delivers it. A browser needs this, because a page
+    /// cannot wait for the graphics card.
+    ///
+    /// The future needs no runtime and does not borrow the session: any executor can run it, and
+    /// so can a caller that polls it once per frame. One poll queues all the work up to the next
+    /// value it has to await. The outputs stay on the device; read them with
+    /// [`Value::into_data_async`]. Dropping the future drops the run.
+    ///
+    /// An operator is called again after each value it awaited, so device work that it queued
+    /// before is queued once more.
+    pub fn run_async(&self, env: Env) -> impl Future<Output = Result<Env>> + Send + use<> {
+        self.run_async_with(env, &RunOptions::default())
+    }
+
+    /// Run inference like [`PreparedSession::run_with`], without ever waiting on the calling
+    /// thread. See [`PreparedSession::run_async`].
+    ///
+    /// The token is also checked after every value that the run awaited.
+    pub fn run_async_with(
+        &self,
+        env: Env,
+        options: &RunOptions,
+    ) -> impl Future<Output = Result<Env>> + Send + use<> {
+        let session = self.clone();
+        let workspace_limit = options.workspace_limit;
+        host::suspending(options.cancel.clone(), async move {
+            session.execute(env, workspace_limit).await
+        })
+    }
+
+    /// Read the outputs of a run into host data, without ever waiting on the calling thread.
+    ///
+    /// The data has the number types that the model declares, also where the device keeps a
+    /// value in another one. The first poll queues all the reads.
+    pub fn read_outputs(
+        &self,
+        outputs: Env,
+    ) -> impl Future<Output = Result<HashMap<String, TensorData>>> + Send + use<> {
+        let declared = self.session.outputs.clone();
+        async move {
+            let mut reads = outputs
+                .into_iter()
+                .map(|(name, value)| (name, Box::pin(value.into_data_async())))
+                .collect::<Vec<_>>();
+            let mut outputs = HashMap::new();
+            poll_fn(|context| -> Poll<Result<()>> {
+                let mut index = 0;
+                while index < reads.len() {
+                    let Poll::Ready(data) = reads[index].1.as_mut().poll(context) else {
+                        index += 1;
+                        continue;
+                    };
+                    let (name, _) = reads.swap_remove(index);
+                    outputs.insert(name, data?);
+                }
+                if reads.is_empty() {
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await?;
+            for output in declared.iter() {
+                let dtype = match &output.ty {
+                    ArgType::Shape(_) => DType::I64,
+                    ty => ty.elem_type(),
+                };
+                if let Some(data) = outputs.remove(&output.name) {
+                    outputs.insert(output.name.clone(), data.convert_dtype(dtype));
+                }
+            }
+            Ok(outputs)
+        }
+    }
+
+    async fn execute(&self, mut env: Env, workspace_limit: Option<u64>) -> Result<Env> {
         self.validate_input_devices(&env)?;
         self.session.internalize_inputs(&mut env)?;
-        let mut workspace = options
-            .workspace_limit
-            .map(|limit| Workspace::new(limit, &env));
-        for (id, value) in &self.initializers {
+        let mut workspace = workspace_limit.map(|limit| Workspace::new(limit, &env));
+        for (id, value) in self.initializers.iter() {
             if !matches!(id, InitializerId::Unnamed { .. }) {
                 env.insert(env_key(id), value.clone());
             }
         }
-        let _cancel = CancelScope::enter(options.cancel.clone());
         run_graph_prepared(
             &self.session.graph,
             &mut env,
@@ -576,7 +660,8 @@ impl PreparedSession {
             &self.initializers,
             &self.plan,
             workspace.as_mut(),
-        )?;
+        )
+        .await?;
         self.session.collect_outputs(&env)
     }
 
@@ -741,7 +826,7 @@ fn declared_initializer_names(data: &[u8]) -> Result<HashMap<InitializerId, Stri
     Ok(names)
 }
 
-fn run_graph_prepared(
+async fn run_graph_prepared(
     graph: &OnnxGraph,
     env: &mut Env,
     device: &Device,
@@ -764,7 +849,7 @@ fn run_graph_prepared(
             }
         }
 
-        execute_and_insert(node, env, device)?;
+        execute_and_insert(node, env, device).await?;
 
         for (input_index, _) in &node_plan.unnamed_initializers {
             env.remove(&env_key(&InitializerId::Unnamed {
@@ -793,16 +878,25 @@ fn run_graph_prepared(
     Ok(())
 }
 
-pub(crate) fn run_graph(graph: &OnnxGraph, env: &mut Env, device: &Device) -> Result<()> {
-    for node in &graph.nodes {
-        check_cancelled()?;
-        execute_and_insert(node, env, device)?;
-    }
-    Ok(())
+/// A run of a graph. It is boxed because a control-flow operator runs graphs inside of one.
+pub(crate) type GraphRun<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+
+pub(crate) fn run_graph<'a>(
+    graph: &'a OnnxGraph,
+    env: &'a mut Env,
+    device: &'a Device,
+) -> GraphRun<'a> {
+    Box::pin(async move {
+        for node in &graph.nodes {
+            check_cancelled()?;
+            execute_and_insert(node, env, device).await?;
+        }
+        Ok(())
+    })
 }
 
-fn execute_and_insert(node: &Node, env: &mut Env, device: &Device) -> Result<()> {
-    let values = execute(node, env, device)?;
+async fn execute_and_insert(node: &Node, env: &mut Env, device: &Device) -> Result<()> {
+    let values = execute_async(node, env, device).await?;
     if values.len() != node.outputs().len() {
         return Err(TynxError::Shape(format!(
             "node '{}' returned {} values for {} outputs",
@@ -821,13 +915,13 @@ fn execute_and_insert(node: &Node, env: &mut Env, device: &Device) -> Result<()>
 #[cfg(test)]
 mod tests {
     use onnx_ir::{
-        DType, GraphProto, ModelProto, Node, TypeProto, ValueInfoProto,
+        GraphProto, ModelProto, Node, TypeProto, ValueInfoProto,
         node::identity::{IdentityNode, IdentityNodeBuilder},
     };
     use protobuf::{Message, MessageField};
 
     use super::*;
-    use crate::{Scalar, TensorData, TynxError, Value};
+    use crate::{Scalar, TynxError, Value};
 
     fn session_from_graph(graph: OnnxGraph) -> Session {
         Session {
@@ -1246,7 +1340,7 @@ mod tests {
             let _scope = CancelScope::enter(Some(CancelToken::cancelling_after(1)));
             let mut env = tensor_input();
             assert_eq!(
-                run_graph(&graph, &mut env, &device),
+                host::waiting(run_graph(&graph, &mut env, &device)),
                 Err(TynxError::Cancelled)
             );
             assert!(env.contains_key("a") && !env.contains_key("b"));

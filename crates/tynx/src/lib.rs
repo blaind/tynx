@@ -5,6 +5,7 @@ mod error;
 mod external;
 #[cfg(all(feature = "external-wgpu", feature = "wgpu"))]
 mod external_wgpu;
+mod host;
 mod initializer;
 mod interpreter;
 mod session;

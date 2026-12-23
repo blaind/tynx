@@ -61,7 +61,7 @@ fn diagonal(node: &TriluNode, env: &Env, device: &Device) -> Result<i64> {
         Value::Scalar(Scalar::U64(value)) => i64::try_from(value)
             .map_err(|_| TynxError::Shape(format!("Trilu diagonal {value} exceeds i64"))),
         Value::Int(value) if value.dims().iter().product::<usize>() == 1 => value
-            .into_data()
+            .read()?
             .iter::<i64>()
             .next()
             .ok_or_else(|| TynxError::Shape("empty Trilu diagonal".to_string())),

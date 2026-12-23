@@ -59,7 +59,7 @@ use std::collections::HashMap;
 use burn::tensor::Device;
 use onnx_ir::ir::{Node, OnnxGraph};
 
-use crate::{Result, TynxError, Value};
+use crate::{Result, TynxError, Value, host};
 
 /// Values available to nodes, keyed by ONNX argument name.
 pub type Env = HashMap<String, Value>;
@@ -101,7 +101,23 @@ pub(crate) fn preserve_attributes(data: &[u8], graph: &mut OnnxGraph) -> Result<
 }
 
 /// Execute one ONNX node using values from the runtime environment.
+///
+/// The call waits for device tensors that the operator reads on the host.
 pub fn execute(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
+    host::waiting(execute_async(node, env, device))
+}
+
+/// Execute one ONNX node, awaiting what it reads on the host if the run is asynchronous.
+pub(crate) async fn execute_async(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
+    match node {
+        Node::If(node) => control_flow::if_node(node, env, device).await,
+        Node::Loop(node) => control_flow::loop_node(node, env, device).await,
+        Node::Scan(node) => control_flow::scan(node, env, device).await,
+        node => host::step(|| execute_operator(node, env, device)).await,
+    }
+}
+
+fn execute_operator(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
     match node {
         Node::Abs(node) => unary::abs(node, env, device),
         Node::Acos(node) => unary::acos(node, env, device),
@@ -177,7 +193,6 @@ pub fn execute(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
         Node::HammingWindow(node) => window::hamming_window(node, env, device),
         Node::HannWindow(node) => window::hann_window(node, env, device),
         Node::Identity(node) => Ok(vec![resolve::first(env, &node.name, &node.inputs, device)?]),
-        Node::If(node) => control_flow::if_node(node, env, device),
         Node::Imputer(node) => imputer::imputer(node, env, device),
         Node::InstanceNormalization(node) => {
             normalization::instance_normalization(node, env, device)
@@ -191,7 +206,6 @@ pub fn execute(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
         Node::Linear(node) => matrix::linear(node, env, device),
         Node::Log(node) => unary::log(node, env, device),
         Node::LogSoftmax(node) => softmax::log_softmax(node, env, device),
-        Node::Loop(node) => control_flow::loop_node(node, env, device),
         Node::Lstm(node) => recurrent::lstm(node, env, device),
         Node::LpNormalization(node) => normalization::lp_normalization(node, env, device),
         Node::LpPool1d(node) => pooling::lp_pool1d(node, env, device),
@@ -248,7 +262,6 @@ pub fn execute(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
         Node::ScatterElements(node) => scatter::scatter_elements(node, env, device),
         Node::ScatterND(node) => scatter::scatter_nd(node, env, device),
         Node::Scaler(node) => scaler::scaler(node, env, device),
-        Node::Scan(node) => control_flow::scan(node, env, device),
         Node::Shape(node) => shape::shape_of(node, env, device),
         Node::Shrink(node) => unary::shrink(node, env, device),
         Node::Size(node) => shape::size(node, env, device),

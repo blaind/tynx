@@ -8,12 +8,13 @@ use onnx_ir::{
 
 use super::{Env, cast::cast_value, resolve, shape};
 use crate::{
-    DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value, initializer::is_env_key,
+    DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value, host, initializer::is_env_key,
     session::run_graph,
 };
 
-pub(super) fn if_node(node: &IfNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
-    let condition = condition(resolve::first(env, &node.name, &node.inputs, device)?)?;
+pub(super) async fn if_node(node: &IfNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
+    let condition =
+        host::step(|| condition(resolve::first(env, &node.name, &node.inputs, device)?)).await?;
     let branch = if condition {
         &node.config.then_branch
     } else {
@@ -28,11 +29,11 @@ pub(super) fn if_node(node: &IfNode, env: &Env, device: &Device) -> Result<Vec<V
         &node.config.scope_ref_names,
         device,
     )?;
-    run_graph(branch, &mut branch_env, device)?;
+    run_graph(branch, &mut branch_env, device).await?;
     graph_outputs(branch, &branch_env)
 }
 
-pub(super) fn loop_node(node: &LoopNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
+pub(super) async fn loop_node(node: &LoopNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let body = &node.config.body;
     if body.inputs.len() < 2 {
         return Err(TynxError::Shape(
@@ -46,9 +47,9 @@ pub(super) fn loop_node(node: &LoopNode, env: &Env, device: &Device) -> Result<V
         ));
     }
     let scan_count = body.outputs.len() - carried_count - 1;
-    let max_trip = optional_i64(env, node.inputs.first(), 0, device)?;
+    let max_trip = host::step(|| optional_i64(env, node.inputs.first(), 0, device)).await?;
     let mut keep_going = match node.inputs.get(1).filter(|input| !input.is_optional()) {
-        Some(input) => condition(resolve::input_at(env, input, 1, device)?)?,
+        Some(input) => host::step(|| condition(resolve::input_at(env, input, 1, device)?)).await?,
         None => true,
     };
     let mut carried = (0..carried_count)
@@ -83,9 +84,9 @@ pub(super) fn loop_node(node: &LoopNode, env: &Env, device: &Device) -> Result<V
         for (input, value) in body.inputs[2..].iter().zip(&carried) {
             inner_env.insert(input.name.clone(), value.clone());
         }
-        run_graph(body, &mut inner_env, device)?;
+        run_graph(body, &mut inner_env, device).await?;
 
-        keep_going = condition(output(&inner_env, &body.outputs[0])?)?;
+        keep_going = host::step(|| condition(output(&inner_env, &body.outputs[0])?)).await?;
         for (index, value) in carried.iter_mut().enumerate() {
             *value = output(&inner_env, &body.outputs[index + 1])?;
         }
@@ -105,7 +106,7 @@ pub(super) fn loop_node(node: &LoopNode, env: &Env, device: &Device) -> Result<V
     Ok(values)
 }
 
-pub(super) fn scan(node: &ScanNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
+pub(super) async fn scan(node: &ScanNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let config = &node.config;
     let body = &config.body;
     let scan_input_count = usize::try_from(config.num_scan_inputs)
@@ -141,7 +142,7 @@ pub(super) fn scan(node: &ScanNode, env: &Env, device: &Device) -> Result<Vec<Va
         })
         .collect::<Result<Vec<_>>>()?;
     if leading == 0 {
-        return scan_core(node, env, state, sequences, state_count, leading, device);
+        return scan_core(node, env, state, sequences, state_count, leading, device).await;
     }
 
     let batch = sequences
@@ -153,14 +154,20 @@ pub(super) fn scan(node: &ScanNode, env: &Env, device: &Device) -> Result<Vec<Va
         })?;
     let mut batched_outputs = vec![Vec::new(); body.outputs.len()];
     for batch_index in 0..batch {
-        let batch_state = state
-            .iter()
-            .map(|value| scan_element(value, 0, batch_index, device))
-            .collect::<Result<Vec<_>>>()?;
-        let batch_sequences = sequences
-            .iter()
-            .map(|value| scan_element(value, 0, batch_index, device))
-            .collect::<Result<Vec<_>>>()?;
+        let batch_state = host::step(|| {
+            state
+                .iter()
+                .map(|value| scan_element(value, 0, batch_index, device))
+                .collect::<Result<Vec<_>>>()
+        })
+        .await?;
+        let batch_sequences = host::step(|| {
+            sequences
+                .iter()
+                .map(|value| scan_element(value, 0, batch_index, device))
+                .collect::<Result<Vec<_>>>()
+        })
+        .await?;
         let outputs = scan_core(
             node,
             env,
@@ -169,7 +176,8 @@ pub(super) fn scan(node: &ScanNode, env: &Env, device: &Device) -> Result<Vec<Va
             state_count,
             leading,
             device,
-        )?;
+        )
+        .await?;
         for (values, value) in batched_outputs.iter_mut().zip(outputs) {
             values.push(value);
         }
@@ -181,7 +189,7 @@ pub(super) fn scan(node: &ScanNode, env: &Env, device: &Device) -> Result<Vec<Va
         .collect()
 }
 
-fn scan_core(
+async fn scan_core(
     node: &ScanNode,
     env: &Env,
     mut state: Vec<Value>,
@@ -232,12 +240,11 @@ fn scan_core(
             } else {
                 iteration
             };
-            inner_env.insert(
-                body.inputs[state_count + index].name.clone(),
-                scan_element(sequence, axes[index], sequence_index, device)?,
-            );
+            let element =
+                host::step(|| scan_element(sequence, axes[index], sequence_index, device)).await?;
+            inner_env.insert(body.inputs[state_count + index].name.clone(), element);
         }
-        run_graph(body, &mut inner_env, device)?;
+        run_graph(body, &mut inner_env, device).await?;
         for (index, value) in state.iter_mut().enumerate() {
             *value = output(&inner_env, &body.outputs[index])?;
         }
@@ -310,7 +317,7 @@ fn optional_i64(
         Value::Scalar(Scalar::U64(value)) => i64::try_from(value)
             .map_err(|_| TynxError::Shape("Loop trip count exceeds i64".to_string()))?,
         Value::Int(value) => value
-            .into_data()
+            .read()?
             .iter::<i64>()
             .next()
             .ok_or_else(|| TynxError::Shape("Loop trip count is empty".to_string()))?,
@@ -327,21 +334,13 @@ fn condition(value: Value) -> Result<bool> {
     match value {
         Value::Scalar(Scalar::Bool(value)) => Ok(value),
         Value::Bool(value) => value
-            .into_data()
+            .read()?
             .iter::<bool>()
             .next()
             .ok_or_else(|| TynxError::Shape("condition tensor is empty".to_string())),
         Value::Scalar(value) => Ok(value.as_f64() != 0.0),
-        Value::Int(value) => Ok(value
-            .into_data()
-            .iter::<i64>()
-            .next()
-            .is_some_and(|v| v != 0)),
-        Value::Tensor(value) => Ok(value
-            .into_data()
-            .iter::<f64>()
-            .next()
-            .is_some_and(|v| v != 0.0)),
+        Value::Int(value) => Ok(value.read()?.iter::<i64>().next().is_some_and(|v| v != 0)),
+        Value::Tensor(value) => Ok(value.read()?.iter::<f64>().next().is_some_and(|v| v != 0.0)),
         Value::Shape(value) => Ok(value.first().is_some_and(|value| *value != 0)),
     }
 }

@@ -341,7 +341,7 @@ fn nonpadding_bias(
     dtype: burn::tensor::DType,
     device: &Device,
 ) -> Result<DynTensor> {
-    let lengths = lengths.into_data().iter::<i64>().collect::<Vec<_>>();
+    let lengths = lengths.read()?.iter::<i64>().collect::<Vec<_>>();
     if lengths.len() != batch_size {
         return Err(TynxError::Shape(format!(
             "Attention nonpad_kv_seqlen has {} values for batch size {batch_size}",

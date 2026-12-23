@@ -75,6 +75,34 @@ impl Value {
         })
     }
 
+    /// Read the value into host data without waiting on the calling thread.
+    ///
+    /// A scalar becomes data of rank 0 and a shape becomes `i64` data of rank 1. The number type
+    /// is the one of this value, which can be wider than the one that the model declares.
+    pub async fn into_data_async(self) -> Result<TensorData> {
+        match self {
+            Self::Tensor(tensor) => tensor.into_data_async().await,
+            Self::Int(tensor) => tensor.into_data_async().await,
+            Self::Bool(tensor) => tensor.into_data_async().await,
+            Self::Scalar(Scalar::F64(value)) => {
+                Ok(TensorData::new(vec![value], Vec::<usize>::new()))
+            }
+            Self::Scalar(Scalar::I64(value)) => {
+                Ok(TensorData::new(vec![value], Vec::<usize>::new()))
+            }
+            Self::Scalar(Scalar::U64(value)) => {
+                Ok(TensorData::new(vec![value], Vec::<usize>::new()))
+            }
+            Self::Scalar(Scalar::Bool(value)) => {
+                Ok(TensorData::new(vec![value], Vec::<usize>::new()))
+            }
+            Self::Shape(values) => {
+                let length = values.len();
+                Ok(TensorData::new(values, [length]))
+            }
+        }
+    }
+
     /// Borrow the value as a floating-point tensor.
     pub fn as_tensor(&self) -> Result<&DynTensor> {
         match self {

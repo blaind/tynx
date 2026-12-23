@@ -151,7 +151,7 @@ pub(super) fn nonzero(node: &NonZeroNode, env: &Env, device: &Device) -> Result<
             )));
         }
     };
-    Ok(vec![Value::Int(mask.nonzero())])
+    Ok(vec![Value::Int(mask.read_nonzero()?)])
 }
 
 fn normalize_one_hot_axis(axis: i64, output_rank: usize) -> Result<usize> {
@@ -200,9 +200,9 @@ fn one_hot_depth(value: Value) -> Result<usize> {
 
 fn value_pair(value: Value) -> Result<(f64, f64)> {
     let data = match value {
-        Value::Tensor(tensor) => tensor.into_data(),
-        Value::Int(tensor) => tensor.into_data(),
-        Value::Bool(tensor) => tensor.into_data(),
+        Value::Tensor(tensor) => tensor.read()?,
+        Value::Int(tensor) => tensor.read()?,
+        Value::Bool(tensor) => tensor.read()?,
         Value::Shape(values) if values.len() == 2 => {
             return Ok((values[0] as f64, values[1] as f64));
         }

@@ -115,7 +115,7 @@ fn integer_input(
         Value::Scalar(Scalar::U64(value)) => {
             i64::try_from(value).map_err(|_| TynxError::Shape(format!("{name} exceeds i64")))
         }
-        Value::Int(value) => one(value.into_data().iter::<i64>(), name),
+        Value::Int(value) => one(value.read()?.iter::<i64>(), name),
         other => Err(TynxError::TypeMismatch(format!(
             "{name} must be an integer scalar, got {other:?}"
         ))),
@@ -132,7 +132,7 @@ fn float_input(
     let value = resolve::at(env, &node.name, &node.inputs, index, device)?;
     match value {
         Value::Scalar(Scalar::F64(value)) => Ok(value),
-        Value::Tensor(value) => one(value.into_data().iter::<f64>(), name),
+        Value::Tensor(value) => one(value.read()?.iter::<f64>(), name),
         other => Err(TynxError::TypeMismatch(format!(
             "{name} must be a floating-point scalar, got {other:?}"
         ))),

@@ -218,8 +218,14 @@ fn volumetric_grid_sample(
         ));
     }
     let dtype = input.dtype();
-    let input = input.into_data().iter::<f64>().collect::<Vec<_>>();
-    let grid = grid.into_data().iter::<f64>().collect::<Vec<_>>();
+    let input = DynTensor::R5(input)
+        .read()?
+        .iter::<f64>()
+        .collect::<Vec<_>>();
+    let grid = DynTensor::R5(grid)
+        .read()?
+        .iter::<f64>()
+        .collect::<Vec<_>>();
     let mut output =
         Vec::with_capacity(batch * channels * output_depth * output_height * output_width);
 
@@ -379,8 +385,14 @@ fn bicubic_grid_sample(
         ));
     }
     let dtype = input.dtype();
-    let input = input.into_data().iter::<f64>().collect::<Vec<_>>();
-    let grid = grid.into_data().iter::<f64>().collect::<Vec<_>>();
+    let input = DynTensor::R4(input)
+        .read()?
+        .iter::<f64>()
+        .collect::<Vec<_>>();
+    let grid = DynTensor::R4(grid)
+        .read()?
+        .iter::<f64>()
+        .collect::<Vec<_>>();
     let mut output = Vec::with_capacity(batch * channels * output_height * output_width);
 
     for n in 0..batch {
