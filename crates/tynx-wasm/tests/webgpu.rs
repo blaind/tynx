@@ -2,10 +2,24 @@
 
 mod common;
 
-use tynx_wasm::WasmSession;
+use std::{
+    pin::pin,
+    task::{Context, Poll, Waker},
+};
+
+use tynx_wasm::{WasmSession, WasmTensor};
 use wasm_bindgen_test::*;
 
 wasm_bindgen_test_configure!(run_in_browser);
+
+/// `y = NonZero(x)`, whose run waits for the values of `x`.
+const NON_ZERO_MODEL: &[u8] = &[
+    0x08, 0x07, 0x3a, 0x42, 0x0a, 0x0f, 0x0a, 0x01, 0x78, 0x12, 0x01, 0x79, 0x22, 0x07, 0x4e, 0x6f,
+    0x6e, 0x5a, 0x65, 0x72, 0x6f, 0x12, 0x08, 0x6e, 0x6f, 0x6e, 0x5f, 0x7a, 0x65, 0x72, 0x6f, 0x5a,
+    0x0f, 0x0a, 0x01, 0x78, 0x12, 0x0a, 0x0a, 0x08, 0x08, 0x01, 0x12, 0x04, 0x0a, 0x02, 0x08, 0x03,
+    0x62, 0x14, 0x0a, 0x01, 0x79, 0x12, 0x0f, 0x0a, 0x0d, 0x08, 0x07, 0x12, 0x09, 0x0a, 0x02, 0x08,
+    0x01, 0x0a, 0x03, 0x12, 0x01, 0x6e, 0x42, 0x04, 0x0a, 0x00, 0x10, 0x0d,
+];
 
 #[wasm_bindgen_test]
 async fn runs_onnx_on_swiftshader_webgpu() {
@@ -30,4 +44,32 @@ async fn runs_named_tensors_on_webgpu() {
         .expect("create WebGPU session");
 
     common::runs_named_tensors(&session).await;
+}
+
+/// A dropped read must not leave its staging buffer behind for the next read of that size.
+#[wasm_bindgen_test]
+async fn a_dropped_run_does_not_break_later_ones() {
+    let session = WasmSession::with_webgpu(NON_ZERO_MODEL)
+        .await
+        .expect("create WebGPU session");
+    let run = || {
+        let bytes = [2.0_f32, 0.0, 3.0].iter().flat_map(|x| x.to_le_bytes());
+        let input = WasmTensor::new("float32", bytes.collect(), &[3]).unwrap();
+        session.run_tensors(vec!["x".to_string()], vec![input])
+    };
+
+    for _ in 0..5 {
+        let mut dropped = pin!(run());
+        let mut context = Context::from_waker(Waker::noop());
+        if let Poll::Ready(outputs) = dropped.as_mut().poll(&mut context) {
+            panic!("a run ended without waiting: {:?}", outputs.err());
+        }
+    }
+
+    for _ in 0..2 {
+        let outputs = run().await.expect("run after dropped ones");
+        let positions = [0_i64, 2].iter().flat_map(|x| x.to_le_bytes());
+        assert_eq!(outputs[0].dims(), [1, 2]);
+        assert_eq!(outputs[0].bytes(), positions.collect::<Vec<_>>());
+    }
 }
