@@ -3,7 +3,7 @@
 use burn::tensor::{DType, Device, TensorData};
 
 use crate::{
-    device::is_host,
+    device::{host_device, is_host},
     error::{Result, TynxError},
     tensor::{DynBool, DynInt, DynTensor, ensure_dtype_supported},
 };
@@ -105,6 +105,34 @@ impl Value {
             dtype if is_integer(dtype) => Self::Int(DynInt::from_data(data, rank, device)?),
             _ => Self::Tensor(DynTensor::from_data(data, rank, device)?),
         })
+    }
+
+    /// Materialize the data of an input, also 8- and 16-bit integers that the device does not have.
+    ///
+    /// Such a value stays on the host. The operators that commonly come first behind an image take
+    /// it from there: Cast, DequantizeLinear and those that only look at the shape or change it.
+    /// Any other operator is an error of the run. Without the CPU backend this is an error, as in
+    /// [`Self::from_tensor_data`].
+    pub fn from_input_data(data: TensorData, rank: usize, device: &Device) -> Result<Self> {
+        let is_missing = rank > 0 && ensure_dtype_supported(data.dtype(), device).is_err();
+        match host_device().filter(|_| is_missing) {
+            Some(host) => Self::from_tensor_data(data, rank, &host),
+            None => Self::from_tensor_data(data, rank, device),
+        }
+    }
+
+    /// Whether this value is on the host because `device` does not have its number type.
+    pub(crate) fn is_missing_on(&self, device: &Device) -> bool {
+        matches!(self, Self::Int(tensor) if is_host(&tensor.device())
+            && ensure_dtype_supported(tensor.dtype(), device).is_err())
+    }
+
+    /// This value on `device`, or still on the host if the device does not have its number type.
+    pub(crate) fn moved_to(self, device: &Device) -> Result<Option<Self>> {
+        if self.is_missing_on(device) {
+            return Ok(Some(self));
+        }
+        self.on_device(device)
     }
 
     /// Read the value into host data without waiting on the calling thread.

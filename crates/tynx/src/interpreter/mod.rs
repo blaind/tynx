@@ -72,6 +72,7 @@ use crate::{
     InitializerId, Result, TynxError, Value,
     device::{host_device, is_host},
     host,
+    initializer::env_key,
     session::BodyValues,
 };
 
@@ -226,6 +227,42 @@ pub(crate) fn runs_on_host(node: &Node, env: &Env, device: &Device) -> bool {
         && !node.inputs().is_empty()
         && node.outputs().iter().all(|output| is_small(&output.ty))
         && node.inputs().iter().enumerate().all(is_known)
+}
+
+/// Whether a node takes integers from the host that the device does not have.
+///
+/// An image often comes as 8-bit integers, and one of these operators turns it into floats.
+pub(crate) fn takes_missing_integers(node: &Node, env: &Env, device: &Device) -> bool {
+    let can_run = matches!(
+        node,
+        Node::Cast(_)
+            | Node::CastLike(_)
+            | Node::Constant(_)
+            | Node::DequantizeLinear(_)
+            | Node::Flatten(_)
+            | Node::Reshape(_)
+            | Node::Shape(_)
+            | Node::Size(_)
+            | Node::Squeeze(_)
+            | Node::Transpose(_)
+            | Node::Unsqueeze(_)
+    );
+    let embedded = |(index, input): (usize, &Argument)| {
+        InitializerId::from_argument(input, 0, index).map(|id| env_key(&id))
+    };
+    let mut inputs = node.inputs().iter().enumerate();
+    let is_missing = |input: (usize, &Argument)| {
+        let value = env.get(&input.1.name);
+        let value = value.or_else(|| env.get(&embedded(input)?));
+        value.is_some_and(|value| value.is_missing_on(device))
+    };
+    can_run
+        && inputs.next().is_some_and(is_missing)
+        && inputs.all(|input| {
+            input.1.is_optional()
+                || embedded(input).is_some()
+                || env.get(&input.1.name).is_some_and(Value::is_known)
+        })
 }
 
 fn execute_operator(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {

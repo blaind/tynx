@@ -27,7 +27,10 @@ use crate::{
     device::host_device,
     host,
     initializer::env_key,
-    interpreter::{NodeTypes, control_flow, execute_async, operator_kind, resolve, runs_on_host},
+    interpreter::{
+        NodeTypes, control_flow, execute_async, operator_kind, resolve, runs_on_host,
+        takes_missing_integers,
+    },
 };
 
 /// A parsed ONNX model.
@@ -518,7 +521,7 @@ impl Session {
         for (name, value) in &mut outputs {
             *value = value
                 .clone()
-                .on_device(device)?
+                .moved_to(device)?
                 .ok_or_else(|| TynxError::MissingValue(name.clone()))?;
         }
         Ok(outputs)
@@ -811,6 +814,7 @@ impl PreparedSession {
             let compatible = match value {
                 Value::Int(_) | Value::Bool(_) => {
                     actual.clone().inner() == self.device.clone().inner()
+                        || value.is_missing_on(&self.device)
                 }
                 Value::Tensor(_) => {
                     actual == self.device && actual.is_autodiff() == self.device.is_autodiff()
@@ -1133,9 +1137,10 @@ async fn execute_and_insert(
     device: &Device,
     bodies: Option<&BodyValues>,
 ) -> Result<()> {
-    let host = runs_on_host(node, env, device).then(host_device).flatten();
-    let device = host.as_ref().unwrap_or(device);
-    let values = execute_async(node, env, device, bodies)
+    let is_missing = takes_missing_integers(node, env, device);
+    let runs_on_host = is_missing || runs_on_host(node, env, device);
+    let host = runs_on_host.then(host_device).flatten();
+    let values = execute_async(node, env, host.as_ref().unwrap_or(device), bodies)
         .await
         .map_err(|error| match error {
             TynxError::Cancelled => error,
@@ -1154,7 +1159,13 @@ async fn execute_and_insert(
         )));
     }
 
-    for (output, value) in node.outputs().iter().zip(values) {
+    for (output, mut value) in node.outputs().iter().zip(values) {
+        if is_missing && !matches!(output.ty, ArgType::Shape(_)) {
+            // It is data, so upload it once and not for every node that uses it.
+            value = value
+                .moved_to(device)?
+                .ok_or_else(|| TynxError::MissingValue(output.name.clone()))?;
+        }
         env.insert(output.name.clone(), value);
     }
     Ok(())

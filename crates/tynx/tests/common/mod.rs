@@ -182,6 +182,10 @@ pub fn body(inputs: &[Output], nodes: Vec<NodeProto>, outputs: &[Output]) -> Gra
 
 impl Model {
     pub fn bytes(&self) -> Vec<u8> {
+        self.proto().write_to_bytes().unwrap()
+    }
+
+    pub fn proto(&self) -> ModelProto {
         let mut graph = body(&[], self.nodes.clone(), &self.outputs);
         graph.name = self.name.to_string();
         graph.input = self
@@ -198,7 +202,7 @@ impl Model {
         model.graph = MessageField::some(graph);
         model.opset_import.push(Default::default());
         model.opset_import[0].version = 23;
-        model.write_to_bytes().unwrap()
+        model
     }
 
     pub fn prepare(&self, device: &Device) -> PreparedSession {
