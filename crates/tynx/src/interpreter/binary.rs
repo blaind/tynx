@@ -155,10 +155,27 @@ fn scalar_binary(left: Scalar, right: Scalar, operation: BinaryOp) -> Result<Sca
             Ok(Scalar::$kind(value))
         }};
     }
+    // Rust panics on an integer division by zero.
+    macro_rules! whole {
+        ($left:expr, $right:expr, $kind:ident) => {{
+            let value = match operation {
+                BinaryOp::Add => Some($left.wrapping_add($right)),
+                BinaryOp::Sub => Some($left.wrapping_sub($right)),
+                BinaryOp::Mul => Some($left.wrapping_mul($right)),
+                BinaryOp::Div => $left.checked_div($right),
+            };
+            value.map(Scalar::$kind).ok_or_else(|| {
+                TynxError::Shape(format!(
+                    "{operation:?} of {} and {} has no result",
+                    $left, $right
+                ))
+            })
+        }};
+    }
     match (left, right) {
         (Scalar::F64(left), Scalar::F64(right)) => apply!(left, right, F64),
-        (Scalar::I64(left), Scalar::I64(right)) => apply!(left, right, I64),
-        (Scalar::U64(left), Scalar::U64(right)) => apply!(left, right, U64),
+        (Scalar::I64(left), Scalar::I64(right)) => whole!(left, right, I64),
+        (Scalar::U64(left), Scalar::U64(right)) => whole!(left, right, U64),
         (left, right) => Err(scalar_kind_error(left, right)),
     }
 }

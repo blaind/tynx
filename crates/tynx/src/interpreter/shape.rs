@@ -75,6 +75,7 @@ pub(super) fn constant_of_shape(
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    check_output("ConstantOfShape", &dims)?;
     let fill_data = node
         .config
         .value
@@ -284,6 +285,49 @@ pub(super) fn reshape_value(value: Value, dims: Vec<usize>, device: &Device) -> 
             "shape operation expects a tensor, got {other:?}"
         ))),
     }
+}
+
+/// Refuse an axis that the input does not have.
+pub(super) fn check_axis(operator: &str, axis: usize, dims: &[usize]) -> Result<()> {
+    if axis < dims.len() {
+        return Ok(());
+    }
+    Err(TynxError::Shape(format!(
+        "{operator} axis {axis} is outside of input {dims:?}"
+    )))
+}
+
+/// Refuse an input without elements for an operator that cannot compute anything from it.
+pub(super) fn check_not_empty(operator: &str, dims: &[usize]) -> Result<()> {
+    if dims.contains(&0) {
+        return Err(TynxError::Shape(format!(
+            "{operator} needs an input with elements, got {dims:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Largest output whose size a model decides with a setting, in elements.
+///
+/// An allocation that fails ends the program. Tensor indices have 32 bits on a graphics card, and
+/// a 32-bit program cannot address more than 2 GiB at once.
+const MAX_OUTPUT_ELEMENTS: usize = if cfg!(target_pointer_width = "64") {
+    i32::MAX as usize
+} else {
+    i32::MAX as usize / size_of::<f64>()
+};
+
+/// Refuse an output that is too large, before anything is allocated for it.
+pub(super) fn check_output(operator: &str, dims: &[usize]) -> Result<()> {
+    let elements = dims
+        .iter()
+        .try_fold(1_usize, |elements, &dim| elements.checked_mul(dim));
+    if elements.is_some_and(|elements| elements <= MAX_OUTPUT_ELEMENTS) {
+        return Ok(());
+    }
+    Err(TynxError::Shape(format!(
+        "{operator} output {dims:?} exceeds {MAX_OUTPUT_ELEMENTS} elements"
+    )))
 }
 
 fn scalar_data(scalar: Scalar, dims: &[usize]) -> TensorData {

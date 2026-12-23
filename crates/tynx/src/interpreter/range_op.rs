@@ -3,7 +3,7 @@
 use burn::tensor::{Device, TensorData};
 use onnx_ir::node::range::{RangeInput, RangeNode};
 
-use super::{Env, resolve};
+use super::{Env, resolve, shape};
 use crate::{DynInt, DynTensor, Result, Scalar, TynxError, Value};
 
 pub(super) fn range(node: &RangeNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
@@ -13,6 +13,14 @@ pub(super) fn range(node: &RangeNode, env: &Env, device: &Device) -> Result<Vec<
     if delta == 0.0 {
         return Err(TynxError::Shape("Range delta must not be zero".to_string()));
     }
+
+    let count = ((limit - start) / delta).ceil().max(0.0);
+    if !count.is_finite() {
+        return Err(TynxError::Shape(format!(
+            "Range from {start} to {limit} by {delta} has no end"
+        )));
+    }
+    shape::check_output("Range", &[count as usize])?;
 
     let mut values = Vec::new();
     let mut current = start;

@@ -3,16 +3,18 @@
 use burn::tensor::Device;
 use onnx_ir::node::{log_softmax::LogSoftmaxNode, softmax::SoftmaxNode};
 
-use super::{Env, resolve};
+use super::{Env, resolve, shape};
 use crate::{Result, Value};
 
 pub(super) fn softmax(node: &SoftmaxNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let input = resolve::first(env, &node.name, &node.inputs, device)?.into_tensor()?;
+    shape::check_axis("Softmax", node.config.axis, &input.dims())?;
     Ok(vec![Value::Tensor(input.softmax(node.config.axis))])
 }
 
 pub(super) fn log_softmax(node: &LogSoftmaxNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let input = resolve::first(env, &node.name, &node.inputs, device)?.into_tensor()?;
+    shape::check_axis("LogSoftmax", node.config.axis, &input.dims())?;
     Ok(vec![Value::Tensor(input.log_softmax(node.config.axis))])
 }
 

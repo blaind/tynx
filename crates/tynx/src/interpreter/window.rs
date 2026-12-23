@@ -80,7 +80,7 @@ fn generate(
     device: &Device,
 ) -> Result<Vec<Value>> {
     let size = resolve_size(node_name, inputs, size, env, device)?;
-    i64::try_from(size).map_err(|_| TynxError::Shape(format!("window size {size} exceeds i64")))?;
+    shape::check_output("window", &[size])?;
     let output = match kind {
         WindowKind::Hann => signal::hann_window(size, periodic, (device, dtype)),
         WindowKind::Hamming => signal::hamming_window(size, periodic, (device, dtype)),

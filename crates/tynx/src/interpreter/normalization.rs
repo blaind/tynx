@@ -14,7 +14,7 @@ use onnx_ir::{
     },
 };
 
-use super::{Env, resolve};
+use super::{Env, resolve, shape};
 use crate::{DynTensor, Result, TynxError, Value};
 
 pub(super) fn batch_normalization(
@@ -302,6 +302,7 @@ pub(super) fn lp_normalization(
     device: &Device,
 ) -> Result<Vec<Value>> {
     let input = resolve::first(env, &node.name, &node.inputs, device)?.into_tensor()?;
+    shape::check_axis("LpNormalization", node.config.axis, &input.dims())?;
     let norm = match node.config.p {
         1 => input.clone().abs().sum_dims(&[node.config.axis]),
         2 => input
@@ -326,6 +327,9 @@ pub(super) fn mean_variance_normalization(
     device: &Device,
 ) -> Result<Vec<Value>> {
     let input = resolve::first(env, &node.name, &node.inputs, device)?.into_tensor()?;
+    for &axis in &node.config.axes {
+        shape::check_axis("MeanVarianceNormalization", axis, &input.dims())?;
+    }
     let mean = input.clone().mean_dims(&node.config.axes);
     let centered = input.sub_broadcast(mean)?;
     let variance = centered.clone().powi_scalar(2).mean_dims(&node.config.axes);

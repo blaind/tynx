@@ -19,7 +19,7 @@ use burn::tensor::{
 };
 
 use crate::{
-    device::supports_dtype,
+    device::{is_host, supports_dtype},
     error::{Result, TynxError},
     host,
 };
@@ -138,6 +138,34 @@ fn broadcast_shape(left: &[usize], right: &[usize]) -> Result<Vec<usize>> {
     Ok(output)
 }
 
+/// Refuse a reshape that changes the number of elements, on which Burn panics.
+fn check_reshape(from: &[usize], to: &[usize]) -> Result<()> {
+    let elements = |dims: &[usize]| {
+        dims.iter()
+            .try_fold(1_usize, |all, &dim| all.checked_mul(dim))
+    };
+    if elements(from) == elements(to) {
+        return Ok(());
+    }
+    Err(TynxError::Shape(format!(
+        "cannot reshape {from:?} into {to:?}"
+    )))
+}
+
+/// Refuse to expand a dimension that is neither one nor the wanted size, on which Burn panics.
+fn check_expand(from: &[usize], to: &[usize]) -> Result<()> {
+    if from
+        .iter()
+        .zip(to)
+        .all(|(from, to)| from == to || *from == 1)
+    {
+        return Ok(());
+    }
+    Err(TynxError::Shape(format!(
+        "cannot expand {from:?} to {to:?}"
+    )))
+}
+
 fn validate_matmul_shapes(left: &[usize], right: &[usize]) -> Result<()> {
     if left.len() != right.len() || left.len() < 2 {
         return Err(TynxError::Shape(format!(
@@ -215,6 +243,18 @@ fn validate_pool2d(
         }
     }
     Ok(())
+}
+
+/// Refuse an ONNX index outside of `-size..size`.
+pub(crate) fn check_index(index: i64, size: usize) -> Result<()> {
+    let size = i64::try_from(size)
+        .map_err(|_| TynxError::Shape("indexed dimension exceeds i64".into()))?;
+    if (-size..size).contains(&index) {
+        return Ok(());
+    }
+    Err(TynxError::Index(format!(
+        "index {index} is out of bounds for a dimension of size {size}"
+    )))
 }
 
 /// Indices in the type of an ONNX index, as far as their device has it.
@@ -322,17 +362,19 @@ macro_rules! map_int_bool {
 }
 
 macro_rules! reshape_dyn {
-    ($tensor:expr, $dims:expr, $kind:ident) => {
+    ($tensor:expr, $dims:expr, $kind:ident) => {{
+        let tensor = $tensor;
+        check_reshape(&tensor.dims(), &$dims)?;
         match $dims.as_slice() {
-            [d0] => $kind::R1($tensor.reshape([*d0])),
-            [d0, d1] => $kind::R2($tensor.reshape([*d0, *d1])),
-            [d0, d1, d2] => $kind::R3($tensor.reshape([*d0, *d1, *d2])),
-            [d0, d1, d2, d3] => $kind::R4($tensor.reshape([*d0, *d1, *d2, *d3])),
-            [d0, d1, d2, d3, d4] => $kind::R5($tensor.reshape([*d0, *d1, *d2, *d3, *d4])),
-            [d0, d1, d2, d3, d4, d5] => $kind::R6($tensor.reshape([*d0, *d1, *d2, *d3, *d4, *d5])),
+            [d0] => $kind::R1(tensor.reshape([*d0])),
+            [d0, d1] => $kind::R2(tensor.reshape([*d0, *d1])),
+            [d0, d1, d2] => $kind::R3(tensor.reshape([*d0, *d1, *d2])),
+            [d0, d1, d2, d3] => $kind::R4(tensor.reshape([*d0, *d1, *d2, *d3])),
+            [d0, d1, d2, d3, d4] => $kind::R5(tensor.reshape([*d0, *d1, *d2, *d3, *d4])),
+            [d0, d1, d2, d3, d4, d5] => $kind::R6(tensor.reshape([*d0, *d1, *d2, *d3, *d4, *d5])),
             _ => return Err(rank_overflow($dims.len())),
         }
-    };
+    }};
 }
 
 macro_rules! zip_float {
@@ -1519,6 +1561,11 @@ impl DynTensor {
                 self.rank()
             )));
         }
+        check_expand(&self.dims(), dims)?;
+        // Burn cannot expand to an empty dimension.
+        if dims.contains(&0) {
+            return Self::empty(dims, &self.device(), self.dtype());
+        }
         Ok(match self {
             Self::R1(tensor) => Self::R1(tensor.expand([dims[0] as i64])),
             Self::R2(tensor) => Self::R2(tensor.expand([dims[0] as i64, dims[1] as i64])),
@@ -2592,6 +2639,11 @@ impl DynInt {
                 self.rank()
             )));
         }
+        check_expand(&self.dims(), dims)?;
+        // Burn cannot expand to an empty dimension.
+        if dims.contains(&0) {
+            return Self::empty(dims, &self.device(), self.dtype());
+        }
         Ok(match self {
             Self::R1(tensor) => Self::R1(tensor.expand([dims[0] as i64])),
             Self::R2(tensor) => Self::R2(tensor.expand([dims[0] as i64, dims[1] as i64])),
@@ -2640,6 +2692,39 @@ impl DynInt {
     /// Reverse one dimension.
     pub fn flip_dim(self, dim: usize) -> Self {
         map_int!(self, |tensor| tensor.flip([dim as isize]))
+    }
+
+    /// Refuse a divisor of zero if the data is on the host anyway. The CPU backend panics on it.
+    fn check_divisor(&self) -> Result<()> {
+        let count = self.dims().iter().product::<usize>();
+        if count == 0 || !is_host(&self.device()) {
+            return Ok(());
+        }
+        let Self::R1(flat) = self.clone().reshape(vec![count])? else {
+            unreachable!("the reshape gives rank 1");
+        };
+        if flat.equal_elem(0).any().into_scalar::<bool>() {
+            return Err(TynxError::Index("integer division by zero".to_string()));
+        }
+        Ok(())
+    }
+
+    /// Refuse an index outside of `-size..size` if the data is on the host anyway.
+    ///
+    /// The CPU backend panics on such an index. A graphics card does not, and reading its
+    /// indices back for a check would cost more than the operator.
+    pub(crate) fn check_indices(&self, size: usize) -> Result<()> {
+        let count = self.dims().iter().product::<usize>();
+        if count == 0 || !is_host(&self.device()) {
+            return Ok(());
+        }
+        let Self::R1(flat) = self.clone().reshape(vec![count])? else {
+            unreachable!("the reshape gives rank 1");
+        };
+        let lowest = flat.clone().min().into_scalar::<i64>();
+        let highest = flat.max().into_scalar::<i64>();
+        check_index(lowest, size)?;
+        check_index(highest, size)
     }
 
     /// Map negative indices into the corresponding positive dimension indices.
@@ -3050,12 +3135,14 @@ impl DynInt {
 
     /// Divide two integer tensors with multidirectional broadcasting.
     pub fn div_broadcast(self, other: Self) -> Result<Self> {
+        other.check_divisor()?;
         let (left, right) = Self::broadcast_pair(self, other)?;
         Ok(zip_int!(left, right, |left, right| left.div(right)))
     }
 
     /// Apply ONNX modulo or fmod semantics with multidirectional broadcasting.
     pub fn modulo_broadcast(self, other: Self, fmod: bool) -> Result<Self> {
+        other.check_divisor()?;
         let (left, right) = Self::broadcast_pair(self, other)?;
         Ok(zip_int!(left, right, |left, right| {
             if fmod {
@@ -3408,6 +3495,11 @@ impl DynBool {
                 dims.len(),
                 self.rank()
             )));
+        }
+        check_expand(&self.dims(), dims)?;
+        // Burn cannot expand to an empty dimension.
+        if dims.contains(&0) {
+            return Self::empty(dims, &self.device());
         }
         Ok(match self {
             Self::R1(tensor) => Self::R1(tensor.expand([dims[0] as i64])),

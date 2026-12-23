@@ -6,7 +6,7 @@ use onnx_ir::node::{
 };
 
 use super::{Env, resolve, shape};
-use crate::{DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value};
+use crate::{DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value, tensor::check_index};
 
 pub(super) fn gather(node: &GatherNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let data = resolve::first(env, &node.name, &node.inputs, device)?;
@@ -43,9 +43,8 @@ pub fn gather_values(data: Value, indices: Value, axis: usize, device: &Device) 
             data_dims.len()
         ))
     })?;
-    let indices = indices_tensor(indices, device)?
-        .reshape(vec![indices_dims.iter().product::<usize>().max(1)])?
-        .normalize_indices(axis_size)?;
+    let indices = indices_in(indices, axis_size, device)?
+        .reshape(vec![indices_dims.iter().product::<usize>()])?;
     let selected = match data {
         Value::Tensor(data) => Value::Tensor(data.select(axis, indices)?),
         Value::Int(data) => Value::Int(data.select(axis, indices)?),
@@ -86,7 +85,7 @@ pub(super) fn gather_elements(
             data_dims.len()
         ))
     })?;
-    let indices = indices_tensor(indices, device)?.normalize_indices(axis_size)?;
+    let indices = indices_in(indices, axis_size, device)?;
     let output = match data {
         Value::Tensor(data) => Value::Tensor(data.gather(node.config.axis, indices)?),
         Value::Int(data) => Value::Int(data.gather(node.config.axis, indices)?),
@@ -169,6 +168,27 @@ pub(super) fn gather_nd(node: &GatherNDNode, env: &Env, device: &Device) -> Resu
     Ok(vec![output])
 }
 
+/// Indices into a dimension of `size` elements as a tensor without negative values.
+///
+/// An index outside of the dimension is an error if it is known on the host.
+pub(super) fn indices_in(value: Value, size: usize, device: &Device) -> Result<DynInt> {
+    match &value {
+        Value::Int(indices) => indices.check_indices(size)?,
+        Value::Shape(indices) => {
+            for &index in indices {
+                check_index(index, size)?;
+            }
+        }
+        Value::Scalar(Scalar::I64(index)) => check_index(*index, size)?,
+        _ => {}
+    }
+    let indices = indices_tensor(value, device)?;
+    if indices.dims().contains(&0) {
+        return Ok(indices);
+    }
+    indices.normalize_indices(size)
+}
+
 pub(super) fn indices_tensor(value: Value, device: &Device) -> Result<DynInt> {
     match value {
         Value::Int(indices) => Ok(indices),
@@ -192,10 +212,9 @@ fn gather_shape(values: &[i64], indices: Vec<i64>) -> Result<Vec<i64>> {
     indices
         .into_iter()
         .map(|index| {
+            check_index(index, values.len())?;
             let index = if index < 0 { index + size } else { index };
-            values.get(index as usize).copied().ok_or_else(|| {
-                TynxError::Shape(format!("Gather index {index} is outside dimension {size}"))
-            })
+            Ok(values[index as usize])
         })
         .collect()
 }
@@ -238,7 +257,8 @@ pub(super) fn normalize_coordinate_tuples(
     for (coordinate, &size) in data_dims.iter().take(tuple_size).enumerate() {
         let mut slices = vec![Slice::full(); rank];
         slices[last_axis] = Slice::new(coordinate as isize, Some(coordinate as isize + 1), 1);
-        coordinates.push(indices.clone().slice(&slices).normalize_indices(size)?);
+        let coordinate = Value::Int(indices.clone().slice(&slices));
+        coordinates.push(indices_in(coordinate, size, &indices.device())?);
     }
     DynInt::concat(coordinates, last_axis)
 }

@@ -8,9 +8,6 @@ use onnx_ir::node::resize::{
 use super::{Env, resolve, shape};
 use crate::{DynInt, DynTensor, Result, TynxError, Value};
 
-/// Largest Resize output, in elements.
-const MAX_OUTPUT_ELEMENTS: usize = i32::MAX as usize;
-
 pub(super) fn resize(node: &ResizeNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let mut value = resolve::first(env, &node.name, &node.inputs, device)?;
     let dims = shape::value_dims(&value);
@@ -86,20 +83,10 @@ fn resolve_geometry(
     dims: &[usize],
 ) -> Result<Vec<(usize, f64)>> {
     let geometry = resolve_unbounded_geometry(node, env, device, dims)?;
-    // Bound the whole output before any index buffer is allocated: an allocation that fails
-    // aborts the process, and tensor indices are 32-bit on GPU backends.
-    let elements = geometry
-        .iter()
-        .try_fold(
-            dims[0].max(1) * dims[1].max(1),
-            |total: usize, &(size, _)| total.checked_mul(size),
-        )
-        .filter(|&total| total <= MAX_OUTPUT_ELEMENTS);
-    if elements.is_none() {
-        return Err(TynxError::Shape(format!(
-            "Resize output exceeds {MAX_OUTPUT_ELEMENTS} elements"
-        )));
-    }
+    // Bound the whole output before any index buffer is allocated.
+    let mut output = vec![dims[0].max(1), dims[1].max(1)];
+    output.extend(geometry.iter().map(|(size, _)| size));
+    shape::check_output("Resize", &output)?;
     Ok(geometry)
 }
 
