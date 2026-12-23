@@ -12,7 +12,7 @@ pub(super) fn cumsum(node: &CumSumNode, env: &Env, device: &Device) -> Result<Ve
     let axis = match &node.config.axis {
         CumSumAxis::Static(axis) => *axis,
         CumSumAxis::Runtime(reference) => {
-            let values = shape::value_to_i64s(resolve::at(
+            let values = shape::value_to_i64s(resolve::setting(
                 env,
                 &node.name,
                 &node.inputs,

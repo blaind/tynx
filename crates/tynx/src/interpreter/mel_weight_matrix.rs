@@ -109,7 +109,7 @@ fn integer_input(
     device: &Device,
     name: &str,
 ) -> Result<i64> {
-    let value = resolve::at(env, &node.name, &node.inputs, index, device)?;
+    let value = resolve::setting(env, &node.name, &node.inputs, index, device)?;
     match value {
         Value::Scalar(Scalar::I64(value)) => Ok(value),
         Value::Scalar(Scalar::U64(value)) => {
@@ -129,7 +129,7 @@ fn float_input(
     device: &Device,
     name: &str,
 ) -> Result<f64> {
-    let value = resolve::at(env, &node.name, &node.inputs, index, device)?;
+    let value = resolve::setting(env, &node.name, &node.inputs, index, device)?;
     match value {
         Value::Scalar(Scalar::F64(value)) => Ok(value),
         Value::Tensor(value) => one(value.read()?.iter::<f64>(), name),

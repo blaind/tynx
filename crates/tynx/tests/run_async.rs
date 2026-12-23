@@ -458,7 +458,7 @@ fn control_flow_matches_a_synchronous_run() {
     let pending = assert_same(&model, &device);
 
     println!("{}: pending {pending} times", model.name);
-    assert!(pending > 5 || !has_late_reads(&device));
+    assert!(pending > 0 || !has_late_reads(&device));
 }
 
 #[test]

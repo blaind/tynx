@@ -89,7 +89,7 @@ pub(super) fn attention(node: &AttentionNode, env: &Env, device: &Device) -> Res
         scores = scores.add_broadcast(bias)?;
     }
     if has_input(node, 6) {
-        let lengths = resolve::at(env, &node.name, &node.inputs, 6, device)?.into_int()?;
+        let lengths = resolve::setting(env, &node.name, &node.inputs, 6, device)?.into_int()?;
         let bias = nonpadding_bias(lengths, query_dims[0], kv_length, scores.dtype(), device)?;
         scores = scores.add_broadcast(bias)?;
     }

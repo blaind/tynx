@@ -20,7 +20,8 @@ pub(super) async fn if_node(
     bodies: Option<&BodyValues>,
 ) -> Result<Vec<Value>> {
     let condition =
-        host::step(|| condition(resolve::first(env, &node.name, &node.inputs, device)?)).await?;
+        host::step(|| condition(resolve::setting(env, &node.name, &node.inputs, 0, device)?))
+            .await?;
     let branch = if condition {
         &node.config.then_branch
     } else {
@@ -58,9 +59,12 @@ pub(super) async fn loop_node(
         ));
     }
     let scan_count = body.outputs.len() - carried_count - 1;
-    let max_trip = host::step(|| optional_i64(env, node.inputs.first(), 0, device)).await?;
+    let max_trip = host::step(|| optional_i64(env, &node.name, &node.inputs, 0, device)).await?;
     let mut keep_going = match node.inputs.get(1).filter(|input| !input.is_optional()) {
-        Some(input) => host::step(|| condition(resolve::input_at(env, input, 1, device)?)).await?,
+        Some(_) => {
+            host::step(|| condition(resolve::setting(env, &node.name, &node.inputs, 1, device)?))
+                .await?
+        }
         None => true,
     };
     let mut carried = (0..carried_count)
@@ -333,7 +337,7 @@ fn bind_scope(
 ) -> Result<()> {
     for (index, name) in names.iter().enumerate() {
         if let Some(input) = inputs.get(offset + index)
-            && let Ok(value) = resolve::input_at(outer, input, offset + index, device)
+            && let Ok(value) = resolve::unmoved(outer, input, offset + index, device)
         {
             inner.insert(name.clone(), value);
         }
@@ -343,14 +347,15 @@ fn bind_scope(
 
 fn optional_i64(
     env: &Env,
-    input: Option<&Argument>,
-    input_index: usize,
+    node_name: &str,
+    inputs: &[Argument],
+    index: usize,
     device: &Device,
 ) -> Result<Option<i64>> {
-    let Some(input) = input.filter(|input| !input.is_optional()) else {
+    if inputs.get(index).is_none_or(Argument::is_optional) {
         return Ok(None);
-    };
-    let value = resolve::input_at(env, input, input_index, device)?;
+    }
+    let value = resolve::setting(env, node_name, inputs, index, device)?;
     let value = match value {
         Value::Scalar(Scalar::I64(value)) => value,
         Value::Scalar(Scalar::U64(value)) => i64::try_from(value)
@@ -432,6 +437,9 @@ fn stack(values: Vec<Value>, axis: usize, element: &Argument, device: &Device) -
     let expanded = values
         .into_iter()
         .map(|value| {
+            let value = value.on_device(device)?.ok_or_else(|| {
+                TynxError::Shape("a scan output is on another device".to_string())
+            })?;
             let mut dims = shape::value_dims(&value);
             if axis > dims.len() {
                 return Err(TynxError::Shape(format!(

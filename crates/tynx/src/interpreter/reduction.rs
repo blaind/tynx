@@ -169,7 +169,7 @@ fn reduce(
             .get(1)
             .is_some_and(|argument| !argument.is_optional())
     {
-        let raw_axes = shape::value_to_i64s(resolve::at(env, node_name, inputs, 1, device)?)?;
+        let raw_axes = shape::value_to_i64s(resolve::setting(env, node_name, inputs, 1, device)?)?;
         if raw_axes.is_empty() {
             if node_name.starts_with(NOOP_EMPTY_PREFIX) {
                 return Ok(vec![input]);

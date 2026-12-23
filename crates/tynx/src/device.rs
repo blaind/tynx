@@ -209,6 +209,21 @@ pub fn supports_dtype(device: &burn::tensor::Device, dtype: DType) -> bool {
     device.supports_dtype(dtype)
 }
 
+/// The device whose tensors live in host memory, so that reading one waits for nothing.
+///
+/// A build without the CPU backend has none.
+pub(crate) fn host_device() -> Option<burn::tensor::Device> {
+    #[cfg(feature = "flex")]
+    return Some(burn::tensor::Device::flex());
+    #[cfg(not(feature = "flex"))]
+    return None;
+}
+
+/// Whether tensors of `device` live in host memory.
+pub(crate) fn is_host(device: &burn::tensor::Device) -> bool {
+    host_device().is_some_and(|host| device.clone().inner() == host)
+}
+
 /// Return the maximum single storage allocation for the selected default GPU.
 ///
 /// CPU devices and builds without the WGPU-backed default return `None`. This limit catches

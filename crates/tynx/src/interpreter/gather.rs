@@ -10,7 +10,12 @@ use crate::{DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value};
 
 pub(super) fn gather(node: &GatherNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let data = resolve::first(env, &node.name, &node.inputs, device)?;
-    let indices = resolve::at(env, &node.name, &node.inputs, 1, device)?;
+    // Indices into a size are a setting. Those into data are data.
+    let indices = if matches!(data, Value::Shape(_)) {
+        resolve::setting(env, &node.name, &node.inputs, 1, device)?
+    } else {
+        resolve::at(env, &node.name, &node.inputs, 1, device)?
+    };
     gather_values(data, indices, node.config.axis, device).map(|value| vec![value])
 }
 

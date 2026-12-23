@@ -23,9 +23,11 @@ use onnx_ir::{
 use protobuf::Message;
 
 use crate::{
-    Env, InitializerId, Result, TynxError, Value, host,
+    Env, InitializerId, Result, TynxError, Value,
+    device::host_device,
+    host,
     initializer::env_key,
-    interpreter::{control_flow, execute_async, resolve},
+    interpreter::{control_flow, execute_async, resolve, runs_on_host},
 };
 
 /// A parsed ONNX model.
@@ -501,7 +503,19 @@ impl Session {
     pub fn run(&self, device: &Device, mut env: Env) -> Result<Env> {
         self.internalize_inputs(&mut env)?;
         host::waiting(run_graph(&self.graph, &mut env, device, None))?;
-        self.collect_outputs(&env)
+        self.outputs_on(&env, device)
+    }
+
+    /// The outputs of a run on its device, also those that were computed on the host.
+    fn outputs_on(&self, env: &Env, device: &Device) -> Result<Env> {
+        let mut outputs = self.collect_outputs(env)?;
+        for (name, value) in &mut outputs {
+            *value = value
+                .clone()
+                .on_device(device)?
+                .ok_or_else(|| TynxError::MissingValue(name.clone()))?;
+        }
+        Ok(outputs)
     }
 
     /// Collect internal execution values under the model's declared output names.
@@ -733,7 +747,7 @@ impl PreparedSession {
             workspace.as_mut(),
         )
         .await?;
-        self.session.collect_outputs(&env)
+        self.session.outputs_on(&env, &self.device)
     }
 
     fn validate_input_devices(&self, env: &Env) -> Result<()> {
@@ -996,6 +1010,8 @@ async fn execute_and_insert(
     device: &Device,
     bodies: Option<&BodyValues>,
 ) -> Result<()> {
+    let host = runs_on_host(node, env, device).then(host_device).flatten();
+    let device = host.as_ref().unwrap_or(device);
     let values = execute_async(node, env, device, bodies).await?;
     if values.len() != node.outputs().len() {
         return Err(TynxError::Shape(format!(

@@ -57,9 +57,14 @@ mod window;
 use std::collections::HashMap;
 
 use burn::tensor::Device;
-use onnx_ir::ir::{Node, OnnxGraph};
+use onnx_ir::ir::{ArgType, Argument, Node, OnnxGraph};
 
-use crate::{Result, TynxError, Value, host, session::BodyValues};
+use crate::{
+    InitializerId, Result, TynxError, Value,
+    device::{host_device, is_host},
+    host,
+    session::BodyValues,
+};
 
 /// Values available to nodes, keyed by ONNX argument name.
 pub type Env = HashMap<String, Value>;
@@ -120,6 +125,50 @@ pub(crate) async fn execute_async(
         Node::Scan(node) => control_flow::scan(node, env, device, bodies).await,
         node => host::step(|| execute_operator(node, env, device)).await,
     }
+}
+
+/// Largest embedded list that counts as a setting of a node on the host, in elements.
+const MAX_SETTING_ELEMENTS: usize = 1024;
+
+/// Whether a node runs on the host although the session is on another device.
+///
+/// Models compute sizes with the same operators as data. If the host knows all inputs of a node,
+/// then computing a list or a number on the device would upload the inputs, and whoever needs the
+/// result as a setting would have to wait for it. A result that a node needs on the device is
+/// uploaded there.
+pub(crate) fn runs_on_host(node: &Node, env: &Env, device: &Device) -> bool {
+    let is_small = |ty: &ArgType| match ty {
+        ArgType::Tensor(tensor) => tensor.rank <= 1,
+        ArgType::Shape(_) | ArgType::ScalarNative(_) | ArgType::ScalarTensor(_) => true,
+    };
+    let is_known = |(index, input): (usize, &Argument)| {
+        if input.is_optional() {
+            return true;
+        }
+        if InitializerId::from_argument(input, 0, index).is_none() {
+            return env.get(&input.name).is_some_and(Value::is_known);
+        }
+        let dims = input.ty.static_shape();
+        let elements = dims.and_then(|dims| dims.iter().copied().product::<Option<usize>>());
+        is_small(&input.ty) && elements.is_none_or(|count| count <= MAX_SETTING_ELEMENTS)
+    };
+    // A session has its constants on the device already, and random numbers come from its seed.
+    let stays = matches!(
+        node,
+        Node::Constant(_)
+            | Node::Bernoulli(_)
+            | Node::RandomNormalLike(_)
+            | Node::RandomUniformLike(_)
+            | Node::If(_)
+            | Node::Loop(_)
+            | Node::Scan(_)
+    );
+    !stays
+        && host_device().is_some()
+        && !is_host(device)
+        && !node.inputs().is_empty()
+        && node.outputs().iter().all(|output| is_small(&output.ty))
+        && node.inputs().iter().enumerate().all(is_known)
 }
 
 fn execute_operator(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {

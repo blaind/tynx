@@ -99,7 +99,7 @@ fn resolve_size(
     match size {
         WindowSize::Static(size) => Ok(*size),
         WindowSize::Runtime(reference) => {
-            let values = shape::value_to_i64s(resolve::at(
+            let values = shape::value_to_i64s(resolve::setting(
                 env,
                 node_name,
                 inputs,

@@ -7,20 +7,15 @@ use super::{Env, cast, resolve, shape};
 use crate::{Result, Scalar, TynxError, Value};
 
 pub(super) fn concat(node: &ConcatNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
-    let values = node
-        .inputs
-        .iter()
-        .enumerate()
-        .map(|(index, input)| resolve::input_at(env, input, index, device))
-        .collect::<Result<Vec<_>>>()?;
-
     if matches!(
         node.outputs.first().map(|output| &output.ty),
         Some(ArgType::Shape(_))
     ) {
-        let output = values
-            .into_iter()
-            .map(shape::value_to_i64s)
+        let output = (0..node.inputs.len())
+            .map(|index| {
+                let value = resolve::setting(env, &node.name, &node.inputs, index, device)?;
+                shape::value_to_i64s(value)
+            })
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .flatten()
@@ -28,6 +23,12 @@ pub(super) fn concat(node: &ConcatNode, env: &Env, device: &Device) -> Result<Ve
         return Ok(vec![Value::Shape(output)]);
     }
 
+    let values = node
+        .inputs
+        .iter()
+        .enumerate()
+        .map(|(index, input)| resolve::input_at(env, input, index, device))
+        .collect::<Result<Vec<_>>>()?;
     let target = node
         .outputs
         .first()

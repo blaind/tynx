@@ -72,7 +72,7 @@ fn resolve_input(
 ) -> Result<Vec<i64>> {
     match input {
         SliceInput::Static(values) => Ok(values.clone()),
-        SliceInput::Runtime(reference) => shape::value_to_i64s(resolve::at(
+        SliceInput::Runtime(reference) => shape::value_to_i64s(resolve::setting(
             env,
             &node.name,
             &node.inputs,

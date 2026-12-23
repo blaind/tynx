@@ -57,7 +57,7 @@ pub(super) fn constant_of_shape(
 ) -> Result<Vec<Value>> {
     let raw_shape = match &node.config.shape {
         ConstantOfShapeShape::Static(shape) => shape.clone(),
-        ConstantOfShapeShape::Runtime(reference) => value_to_i64s(resolve::at(
+        ConstantOfShapeShape::Runtime(reference) => value_to_i64s(resolve::setting(
             env,
             &node.name,
             &node.inputs,
@@ -120,7 +120,7 @@ pub(super) fn reshape(node: &ReshapeNode, env: &Env, device: &Device) -> Result<
     let input_dims = value_dims(&input);
     let requested = match &node.config.shape {
         ReshapeInput::Static(shape) => shape.clone(),
-        ReshapeInput::Runtime(reference) => value_to_i64s(resolve::at(
+        ReshapeInput::Runtime(reference) => value_to_i64s(resolve::setting(
             env,
             &node.name,
             &node.inputs,
@@ -179,7 +179,7 @@ pub(super) fn squeeze(node: &SqueezeNode, env: &Env, device: &Device) -> Result<
             .collect(),
         Some(SqueezeInput::Static(axes)) => normalize_axes(axes, input_dims.len())?,
         Some(SqueezeInput::Runtime(reference)) => normalize_axes(
-            &value_to_i64s(resolve::at(
+            &value_to_i64s(resolve::setting(
                 env,
                 &node.name,
                 &node.inputs,
@@ -211,7 +211,7 @@ pub(super) fn unsqueeze(node: &UnsqueezeNode, env: &Env, device: &Device) -> Res
     let mut dims = value_dims(&input);
     let raw_axes = match &node.config {
         UnsqueezeConfig::Static(axes) => axes.clone(),
-        UnsqueezeConfig::Runtime(reference) => value_to_i64s(resolve::at(
+        UnsqueezeConfig::Runtime(reference) => value_to_i64s(resolve::setting(
             env,
             &node.name,
             &node.inputs,

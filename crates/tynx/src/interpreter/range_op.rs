@@ -57,7 +57,7 @@ fn input_value(
         RangeInput::Static(value) => Ok(*value as f64),
         RangeInput::StaticFloat(value) => Ok(*value),
         RangeInput::Runtime(reference) => {
-            let value = resolve::at(env, node_name, inputs, reference.input_index, device)?;
+            let value = resolve::setting(env, node_name, inputs, reference.input_index, device)?;
             match value {
                 Value::Scalar(Scalar::F64(value)) => Ok(value),
                 Value::Scalar(Scalar::I64(value)) => Ok(value as f64),

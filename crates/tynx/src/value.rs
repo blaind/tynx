@@ -3,6 +3,7 @@
 use burn::tensor::{DType, Device, TensorData};
 
 use crate::{
+    device::is_host,
     error::{Result, TynxError},
     tensor::{DynBool, DynInt, DynTensor, ensure_dtype_supported},
 };
@@ -56,6 +57,34 @@ impl Value {
             Self::Bool(tensor) => Some(tensor.device()),
             Self::Scalar(_) | Self::Shape(_) => None,
         }
+    }
+
+    /// Whether the host knows this value without reading it from a device.
+    pub(crate) fn is_known(&self) -> bool {
+        self.device().is_none_or(|device| is_host(&device))
+    }
+
+    /// This value for a node on `device`, or `None` if it had to be read from another one.
+    ///
+    /// Sizes that were computed on the host are uploaded for a node that needs them on the device.
+    pub(crate) fn on_device(self, device: &Device) -> Result<Option<Self>> {
+        let Some(actual) = self.device() else {
+            return Ok(Some(self));
+        };
+        match (is_host(&actual), is_host(device)) {
+            (true, false) => {}
+            (false, true) => return Ok(None),
+            _ => return Ok(Some(self)),
+        }
+        // Reading host memory waits for nothing.
+        let data = match self {
+            Self::Tensor(tensor) => tensor.into_data(),
+            Self::Int(tensor) => tensor.into_data(),
+            Self::Bool(tensor) => tensor.into_data(),
+            Self::Scalar(_) | Self::Shape(_) => return Ok(Some(self)),
+        };
+        let rank = data.rank();
+        Self::from_tensor_data(data, rank, device).map(Some)
     }
 
     /// Materialize tensor data as the corresponding runtime value.

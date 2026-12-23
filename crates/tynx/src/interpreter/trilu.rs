@@ -56,7 +56,7 @@ fn diagonal(node: &TriluNode, env: &Env, device: &Device) -> Result<i64> {
             )),
         };
     }
-    match resolve::at(env, &node.name, &node.inputs, 1, device)? {
+    match resolve::setting(env, &node.name, &node.inputs, 1, device)? {
         Value::Scalar(Scalar::I64(value)) => Ok(value),
         Value::Scalar(Scalar::U64(value)) => i64::try_from(value)
             .map_err(|_| TynxError::Shape(format!("Trilu diagonal {value} exceeds i64"))),
