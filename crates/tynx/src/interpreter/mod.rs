@@ -61,7 +61,7 @@ use std::collections::HashMap;
 
 use burn::tensor::Device;
 use onnx_ir::{
-    GraphProto, ModelProto,
+    CustomNode, GraphProto, ModelProto,
     ir::{ArgType, Argument, Node, OnnxGraph},
 };
 use protobuf::Message;
@@ -94,6 +94,9 @@ pub(crate) fn prepare_model(data: &[u8]) -> Result<Option<PreparedModel>> {
     changed |= scatter::prepare_model(&mut model);
     changed |= pooling::prepare_model(&mut model)?;
     changed |= extra::prepare_model(&mut model);
+    visit_graphs(&mut model, &mut |graph| {
+        changed |= recurrent::lengths::prepare_graph(graph);
+    });
     changed |= known_shape::prepare_model(&mut model);
     if !changed {
         return Ok(None);
@@ -121,17 +124,23 @@ fn visit_graphs(model: &mut ModelProto, visit: &mut dyn FnMut(&mut GraphProto)) 
     }
 }
 
+/// Whether a node only passes its first input on, see [`known_shape`] and [`recurrent::lengths`].
+fn is_passing(node: &CustomNode) -> bool {
+    [known_shape::DOMAIN, recurrent::lengths::DOMAIN].contains(&node.domain.as_str())
+}
+
 /// Whether a node that Tynx added for the parser returns its first input unchanged.
 pub fn passes_input_on(node: &Node) -> bool {
-    matches!(node, Node::Custom(node) if node.domain == known_shape::DOMAIN)
+    matches!(node, Node::Custom(node) if is_passing(node))
 }
 
 /// Undo in a parsed graph what [`prepare_model`] did only for the parser.
 pub(crate) fn finish_model(graph: &mut OnnxGraph) {
+    recurrent::lengths::restore(graph);
     for node in &mut graph.nodes {
         match node {
             // The settings behind the value would only stay alive longer in a run.
-            Node::Custom(node) if node.domain == known_shape::DOMAIN => node.inputs.truncate(1),
+            Node::Custom(node) if is_passing(node) => node.inputs.truncate(1),
             Node::If(node) => {
                 finish_model(&mut node.config.then_branch);
                 finish_model(&mut node.config.else_branch);
@@ -269,7 +278,7 @@ fn dispatch(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
         Node::Cos(node) => unary::cos(node, env, device),
         Node::Cosh(node) => unary::cosh(node, env, device),
         Node::Custom(node) if node.domain == extra::DOMAIN => extra::run(node, env, device),
-        Node::Custom(node) if node.domain == known_shape::DOMAIN => {
+        Node::Custom(node) if is_passing(node) => {
             Ok(vec![resolve::unmoved(env, &node.inputs[0], 0, device)?])
         }
         Node::CumSum(node) => cumsum::cumsum(node, env, device),
