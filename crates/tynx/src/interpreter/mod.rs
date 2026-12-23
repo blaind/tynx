@@ -28,6 +28,7 @@ mod known_shape;
 mod logical;
 pub(crate) mod matrix;
 mod mel_weight_matrix;
+mod non_max_suppression;
 pub(crate) mod normalization;
 mod pad;
 mod pooling;
@@ -341,6 +342,9 @@ fn dispatch(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
         Node::Mul(node) => binary::mul(node, env, device),
         Node::Neg(node) => unary::neg(node, env, device),
         Node::Not(node) => logical::not(node, env, device),
+        Node::NonMaxSuppression(node) => {
+            non_max_suppression::non_max_suppression(node, env, device)
+        }
         Node::NonZero(node) => selection::nonzero(node, env, device),
         Node::OneHot(node) => selection::one_hot(node, env, device),
         Node::Or(node) => logical::or(node, env, device),
