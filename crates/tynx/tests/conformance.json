@@ -1759,7 +1759,7 @@
     "test_unsqueeze_three_axes": "parse_unsupported",
     "test_unsqueeze_two_axes": "parse_unsupported",
     "test_unsqueeze_unsorted_axes": "parse_unsupported",
-    "test_upsample_nearest": "runtime_unsupported",
+    "test_upsample_nearest": "pass",
     "test_where_example": "pass",
     "test_where_long_example": "pass",
     "test_wrap_pad": "parse_unsupported",

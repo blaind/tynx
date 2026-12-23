@@ -351,6 +351,8 @@ fn dispatch(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
         Node::Transpose(node) => shape::transpose(node, env, device),
         Node::Trilu(node) => trilu::trilu(node, env, device),
         Node::Unsqueeze(node) => shape::unsqueeze(node, env, device),
+        // The parser gives the older operator the configuration of a Resize.
+        Node::Upsample(node) => resize::resize(node, env, device),
         Node::Where(node) => where_op::where_op(node, env, device),
         Node::Xor(node) => logical::xor(node, env, device),
         _ => Err(TynxError::UnsupportedOp(operator_kind(node))),
