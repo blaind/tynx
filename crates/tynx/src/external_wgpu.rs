@@ -184,8 +184,13 @@ macro_rules! copy_rank {
             ));
         }
         let client = source.client.clone();
+        let written = destination.handle.clone();
         cubecl::std::tensor::copy_into(&client, source.binding(), destination.binding(), $element);
-        Ok(())
+        // CubeCL skips a copy whose source was never computed, and keeps the reason with the
+        // destination. This asks for it without waiting for the device.
+        client
+            .check([&written])
+            .map_err(|error| external_error(format!("nothing was copied: {error}")))
     }};
 }
 
@@ -680,6 +685,10 @@ impl ExternalWgpuContext {
     /// CubeCL copy; it never maps either allocation or stages through host memory. A training
     /// result should be detached and converted with [`DynTensor::inner`] before calling this
     /// method.
+    ///
+    /// If an operation before the copy could not be queued, for example because its kernel did not
+    /// compile, the destination keeps its content and this returns the reason. The call does not
+    /// wait for the device, so a fault while the device works is not part of the answer.
     pub fn copy_f32_into(&self, source: DynTensor, destination: DynTensor) -> Result<()> {
         self.ensure_copy(
             DType::F32,
@@ -1431,6 +1440,33 @@ mod tests {
         let values = destination.into_data().iter::<f32>().collect::<Vec<_>>();
 
         assert_eq!(values, [1.5, -2.0, 3.25, 8.0]);
+    }
+
+    #[test]
+    fn reports_a_copy_of_a_tensor_that_was_never_computed() {
+        let (context, buffer) = context_and_buffer();
+        let device = context.device();
+        let destination = context
+            .adopt_f32_write(writable_descriptor(&context, buffer))
+            .unwrap();
+        let tensor = |dtype| {
+            let data = crate::TensorData::new(vec![1.5_f32, -2.0, 3.25, 8.0], [4]);
+            Tensor::<1>::from_data(data.convert_dtype(dtype), (&device, dtype))
+        };
+        // The device has no `SHADER_F16`, so a kernel with half precision does not compile. Tynx
+        // keeps such numbers as f32 there, and a tensor made with Burn does not.
+        let failed = DynTensor::R1(tensor(DType::F16).exp().cast(DType::F32));
+
+        let error = context
+            .copy_f32_into(failed, destination.clone())
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("nothing was copied"), "{error}");
+        // The next good result is copied again.
+        context
+            .copy_f32_into(DynTensor::R1(tensor(DType::F32).exp()), destination)
+            .unwrap();
     }
 
     #[cfg(feature = "training")]
