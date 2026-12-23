@@ -350,7 +350,7 @@ fn execute_operator(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value
     }
 }
 
-fn operator_kind(node: &Node) -> String {
+pub(crate) fn operator_kind(node: &Node) -> String {
     node.to_string()
         .split_whitespace()
         .next()

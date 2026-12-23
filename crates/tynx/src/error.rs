@@ -78,6 +78,17 @@ pub enum TynxError {
     #[error("state is busy: {0}")]
     StateBusy(String),
 
+    /// An operator failed during a run.
+    #[error("{operator} node '{node}': {source}")]
+    Node {
+        /// Name of the node in the model, or the parser's name if the model's is unknown.
+        node: String,
+        /// Operator that failed.
+        operator: String,
+        /// What went wrong. A failure inside a control-flow body names that node in turn.
+        source: Box<TynxError>,
+    },
+
     /// A run stopped because its cancel token was cancelled.
     #[error("run cancelled")]
     Cancelled,
@@ -99,6 +110,16 @@ pub enum TynxError {
 impl From<onnx_ir::Error> for TynxError {
     fn from(error: onnx_ir::Error) -> Self {
         Self::Parse(error.to_string())
+    }
+}
+
+impl TynxError {
+    /// The error itself, without the nodes that [`TynxError::Node`] adds around it.
+    pub fn cause(&self) -> &Self {
+        match self {
+            Self::Node { source, .. } => source.cause(),
+            error => error,
+        }
     }
 }
 
