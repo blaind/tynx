@@ -23,6 +23,7 @@ pub(crate) mod grid_sample;
 mod hardmax;
 mod imputer;
 mod integer;
+mod known_shape;
 mod logical;
 pub(crate) mod matrix;
 mod mel_weight_matrix;
@@ -57,7 +58,13 @@ mod window;
 use std::collections::HashMap;
 
 use burn::tensor::Device;
-use onnx_ir::ir::{ArgType, Argument, Node, OnnxGraph};
+use onnx_ir::{
+    GraphProto, ModelProto,
+    ir::{ArgType, Argument, Node, OnnxGraph},
+};
+use protobuf::Message;
+
+pub(crate) use known_shape::NodeTypes;
 
 use crate::{
     InitializerId, Result, TynxError, Value,
@@ -69,29 +76,67 @@ use crate::{
 /// Values available to nodes, keyed by ONNX argument name.
 pub type Env = HashMap<String, Value>;
 
-pub(crate) fn prepare_model(data: &[u8]) -> Result<(Vec<u8>, bool)> {
-    let (convolution_data, convolution_changed) = convolution::prepare_model(data)?;
-    let prepared = if convolution_changed {
-        convolution_data.as_slice()
-    } else {
-        data
-    };
-    let (scatter_data, scatter_changed) = scatter::prepare_model(prepared)?;
-    let prepared = if scatter_changed {
-        scatter_data.as_slice()
-    } else {
-        prepared
-    };
-    let (pooling_data, pooling_changed) = pooling::prepare_model(prepared)?;
+/// A model rewritten for the parser.
+pub(crate) struct PreparedModel {
+    pub(crate) data: Vec<u8>,
+    /// Whether [`restore_dynamic_conv_inputs`] has to put weights back.
+    pub(crate) has_placeholders: bool,
+}
 
-    if pooling_changed {
-        Ok((pooling_data, true))
-    } else if scatter_changed {
-        Ok((scatter_data, true))
-    } else if convolution_changed {
-        Ok((convolution_data, true))
-    } else {
-        Ok((Vec::new(), false))
+/// Rewrite what the parser refuses or gets wrong, or return `None` if there is nothing.
+pub(crate) fn prepare_model(data: &[u8]) -> Result<Option<PreparedModel>> {
+    let mut model =
+        ModelProto::parse_from_bytes(data).map_err(|error| TynxError::Parse(error.to_string()))?;
+    let has_placeholders = convolution::prepare_model(&mut model);
+    let mut changed = has_placeholders;
+    changed |= scatter::prepare_model(&mut model);
+    changed |= pooling::prepare_model(&mut model)?;
+    changed |= known_shape::prepare_model(&mut model);
+    if !changed {
+        return Ok(None);
+    }
+    let data = model
+        .write_to_bytes()
+        .map_err(|error| TynxError::Parse(error.to_string()))?;
+    Ok(Some(PreparedModel {
+        data,
+        has_placeholders,
+    }))
+}
+
+/// Visit the graph of a model and the bodies inside of it.
+fn visit_graphs(model: &mut ModelProto, visit: &mut dyn FnMut(&mut GraphProto)) {
+    fn visit_graph(graph: &mut GraphProto, visit: &mut dyn FnMut(&mut GraphProto)) {
+        visit(graph);
+        let attributes = graph.node.iter_mut().flat_map(|node| &mut node.attribute);
+        for body in attributes.filter_map(|attribute| attribute.g.as_mut()) {
+            visit_graph(body, visit);
+        }
+    }
+    if let Some(graph) = model.graph.as_mut() {
+        visit_graph(graph, visit);
+    }
+}
+
+/// Whether a node that Tynx added for the parser returns its first input unchanged.
+pub fn passes_input_on(node: &Node) -> bool {
+    matches!(node, Node::Custom(node) if node.domain == known_shape::DOMAIN)
+}
+
+/// Undo in a parsed graph what [`prepare_model`] did only for the parser.
+pub(crate) fn finish_model(graph: &mut OnnxGraph) {
+    for node in &mut graph.nodes {
+        match node {
+            // The settings behind the value would only stay alive longer in a run.
+            Node::Custom(node) if node.domain == known_shape::DOMAIN => node.inputs.truncate(1),
+            Node::If(node) => {
+                finish_model(&mut node.config.then_branch);
+                finish_model(&mut node.config.else_branch);
+            }
+            Node::Loop(node) => finish_model(&mut node.config.body),
+            Node::Scan(node) => finish_model(&mut node.config.body),
+            _ => {}
+        }
     }
 }
 
@@ -220,6 +265,9 @@ fn dispatch(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
         Node::ConvTranspose3d(node) => convolution::conv_transpose3d(node, env, device),
         Node::Cos(node) => unary::cos(node, env, device),
         Node::Cosh(node) => unary::cosh(node, env, device),
+        Node::Custom(node) if node.domain == known_shape::DOMAIN => {
+            Ok(vec![resolve::unmoved(env, &node.inputs[0], 0, device)?])
+        }
         Node::CumSum(node) => cumsum::cumsum(node, env, device),
         Node::DequantizeLinear(node) => quantization::dequantize_linear(node, env, device),
         Node::DeformConv(node) => deform_conv::deform_conv(node, env, device),

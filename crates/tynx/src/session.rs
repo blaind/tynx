@@ -27,7 +27,7 @@ use crate::{
     device::host_device,
     host,
     initializer::env_key,
-    interpreter::{control_flow, execute_async, operator_kind, resolve, runs_on_host},
+    interpreter::{NodeTypes, control_flow, execute_async, operator_kind, resolve, runs_on_host},
 };
 
 /// A parsed ONNX model.
@@ -339,15 +339,17 @@ impl Session {
         validate_model(data)?;
         let declared_input_names = declared_input_names(data)?;
         let declared_output_names = declared_output_names(data)?;
-        let (prepared, changed) = crate::interpreter::prepare_model(data)?;
-        let parse_data = if changed { prepared.as_slice() } else { data };
+        let prepared = crate::interpreter::prepare_model(data)?;
+        let parse_data = prepared.as_ref().map_or(data, |model| &model.data);
         let initializer_names = declared_initializer_names(parse_data)?;
         let mut graph = OnnxGraphBuilder::new()
             .simplify(simplify)
+            .with_custom_op_inference(Arc::new(NodeTypes))
             .parse_bytes(parse_data)?;
-        if changed {
+        if prepared.is_some_and(|model| model.has_placeholders) {
             crate::interpreter::restore_dynamic_conv_inputs(data, &mut graph)?;
         }
+        crate::interpreter::finish_model(&mut graph);
         let node_names = node_names(data, &graph, &initializer_names)?;
         crate::interpreter::preserve_attributes(data, &mut graph)?;
 

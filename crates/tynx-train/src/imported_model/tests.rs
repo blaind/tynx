@@ -299,6 +299,41 @@ fn imported_conv2d_learns_with_live_weight_and_bias_slots() {
     );
 }
 
+/// Tynx puts a node of its own behind an operator that changes dimensions.
+#[test]
+fn imported_weights_learn_through_an_operator_that_changes_dimensions() {
+    let mut proto = ModelProto::parse_from_bytes(&conv_model_bytes()).unwrap();
+    let graph = proto.graph.as_mut().unwrap();
+    graph.node[0].output = vec!["small".to_string()];
+    graph.node.push(Default::default());
+    let tile = graph.node.last_mut().unwrap();
+    tile.op_type = "Tile".to_string();
+    tile.input = vec!["small".to_string(), "repeats".to_string()];
+    tile.output = vec!["y".to_string()];
+    let mut repeats = TensorProto::new();
+    repeats.name = "repeats".to_string();
+    repeats.dims = vec![4];
+    repeats.data_type = 7;
+    repeats.int64_data = vec![1, 1, 2, 2];
+    graph.initializer.push(repeats);
+    graph.output[0] = value_info_with_shape("y", &[Some(1), Some(1), Some(4), Some(4)]);
+    let session = Session::from_bytes(&proto.write_to_bytes().unwrap()).unwrap();
+    let device = Device::autodiff(Device::default());
+    let model = ImportedModel::from_session(session, device.clone()).unwrap();
+    let selected = model.trainability_for_outputs(Some(&["y"]));
+    selected.require_trainable().unwrap();
+
+    let input = tensor(vec![1.0, 2.0, 3.0, 4.0], &[1, 1, 2, 2], &device);
+    let mut outputs = model.run(env_with_input(input)).unwrap();
+    let prediction = outputs.remove("y").unwrap().into_tensor().unwrap();
+
+    assert_eq!(prediction.dims(), [1, 1, 4, 4]);
+    let target = tensor(vec![0.0; 16], &[1, 1, 4, 4], &device);
+    let loss = mse(prediction, target).unwrap();
+    let report = backward(&loss, model.parameters()).unwrap();
+    assert_eq!(report.parameters_with_grad(), 2);
+}
+
 #[test]
 fn imported_remaining_convolution_variants_train_live_slots() {
     let cases = [

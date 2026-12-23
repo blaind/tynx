@@ -8,7 +8,6 @@ use onnx_ir::{
         scatter_nd::{ScatterNDNode, ScatterNDReduction},
     },
 };
-use protobuf::Message;
 
 use super::{Env, gather, resolve, shape};
 use crate::{DynInt, Result, TynxError, Value};
@@ -16,11 +15,9 @@ use crate::{DynInt, Result, TynxError, Value};
 // Scatter was renamed to ScatterElements in opset 11 without changing the
 // update semantics used by the legacy operator. Rewrite it before onnx-ir
 // parsing so the typed ScatterElements processor retains the axis attribute.
-pub(super) fn prepare_model(data: &[u8]) -> Result<(Vec<u8>, bool)> {
-    let mut model =
-        ModelProto::parse_from_bytes(data).map_err(|error| TynxError::Parse(error.to_string()))?;
+pub(super) fn prepare_model(model: &mut ModelProto) -> bool {
     let Some(graph) = model.graph.as_mut() else {
-        return Ok((Vec::new(), false));
+        return false;
     };
     let mut changed = false;
     for node in &mut graph.node {
@@ -30,17 +27,14 @@ pub(super) fn prepare_model(data: &[u8]) -> Result<(Vec<u8>, bool)> {
         }
     }
     if !changed {
-        return Ok((Vec::new(), false));
+        return false;
     }
     for opset in &mut model.opset_import {
         if (opset.domain.is_empty() || opset.domain == "ai.onnx") && opset.version < 11 {
             opset.version = 11;
         }
     }
-    model
-        .write_to_bytes()
-        .map(|bytes| (bytes, true))
-        .map_err(|error| TynxError::Parse(error.to_string()))
+    true
 }
 
 pub(super) fn scatter_elements(

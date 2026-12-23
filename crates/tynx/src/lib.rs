@@ -46,6 +46,7 @@ pub use interpreter::{
         instance_normalization_values as execute_onnx_instance_normalization,
         layer_normalization_values as execute_onnx_layer_normalization,
     },
+    passes_input_on,
     spatial::padding2d as resolve_onnx_padding2d,
 };
 pub use onnx_ir;
