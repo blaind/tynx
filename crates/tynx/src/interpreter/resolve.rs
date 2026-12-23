@@ -1,10 +1,13 @@
 //! Resolution of runtime and embedded ONNX inputs.
 
-use burn::tensor::Device;
+use burn::tensor::{DType, Device};
 use onnx_ir::ir::{ArgType, Argument};
 
 use super::Env;
-use crate::{InitializerId, Result, TynxError, Value, device::host_device, initializer::env_key};
+use crate::{
+    InitializerId, Result, TynxError, Value, device::host_device, initializer::env_key,
+    tensor::stored_dtype,
+};
 
 pub(super) fn first(
     env: &Env,
@@ -110,12 +113,23 @@ pub(crate) fn materialize(
         return Ok(Value::Shape(data.iter::<i64>().collect()));
     }
     let rank = data.rank();
+    // Exporters write an open end of a slice as the largest i64. Such a list stays on the host if
+    // the device has only 32 bits for it.
+    if rank == 1
+        && data.dtype() == DType::I64
+        && stored_dtype(DType::I64, device) != DType::I64
+        && data
+            .iter::<i64>()
+            .any(|value| i32::try_from(value).is_err())
+    {
+        return Ok(Value::Shape(data.iter::<i64>().collect()));
+    }
     Value::from_tensor_data(data, rank, device)
 }
 
 #[cfg(test)]
 mod tests {
-    use onnx_ir::{ArgType, DType};
+    use onnx_ir::ArgType;
 
     use super::*;
     use crate::Scalar;

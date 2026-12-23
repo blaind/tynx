@@ -27,7 +27,7 @@ use super::{
     Env, resolve,
     spatial::{padding1d, padding2d, padding3d, rank3, rank4, rank5},
 };
-use crate::{DynInt, DynTensor, Result, TynxError, Value};
+use crate::{DynInt, DynTensor, Result, TynxError, Value, tensor::stored_dtype};
 
 const COLUMN_MAJOR_PREFIX: &str = "__tynx_maxpool_column_major__";
 const LP_POOL3D_PREFIX: &str = "__tynx_lppool3d_p";
@@ -329,14 +329,15 @@ pub(super) fn max_pool1d(node: &MaxPool1dNode, env: &Env, device: &Device) -> Re
         );
         let [batch, channels, length] = dims;
         let indices_device = indices.device();
+        let index_type = stored_dtype(DType::I64, &indices_device);
         let offsets =
-            Tensor::<1, Int>::arange(0..(batch * channels) as i64, (&indices_device, DType::I64))
+            Tensor::<1, Int>::arange(0..(batch * channels) as i64, (&indices_device, index_type))
                 .reshape([batch, channels, 1])
                 .mul_scalar(length as i64);
-        let indices = indices.cast(DType::I64).add(offsets);
+        let indices = indices.cast(index_type).add(offsets);
         return Ok(vec![
             restore_max_pool(DynTensor::R3(output), integer_dtype),
-            Value::Int(DynInt::R3(indices.cast(DType::I64))),
+            Value::Int(DynInt::R3(indices.cast(index_type))),
         ]);
     }
     let padding = padding1d(
@@ -393,11 +394,12 @@ pub(super) fn max_pool2d(node: &MaxPool2dNode, env: &Env, device: &Device) -> Re
         );
         let [batch, channels, height, width] = dims;
         let indices_device = indices.device();
+        let index_type = stored_dtype(DType::I64, &indices_device);
         let offsets =
-            Tensor::<1, Int>::arange(0..(batch * channels) as i64, (&indices_device, DType::I64))
+            Tensor::<1, Int>::arange(0..(batch * channels) as i64, (&indices_device, index_type))
                 .reshape([batch, channels, 1, 1])
                 .mul_scalar((height * width) as i64);
-        let indices = indices.cast(DType::I64);
+        let indices = indices.cast(index_type);
         let indices = if node.name.starts_with(COLUMN_MAJOR_PREFIX) {
             let row = indices.clone().div_scalar(width as i64);
             let column = indices.remainder_scalar(width as i64);
@@ -408,7 +410,7 @@ pub(super) fn max_pool2d(node: &MaxPool2dNode, env: &Env, device: &Device) -> Re
         let indices = indices.add(offsets);
         return Ok(vec![
             restore_max_pool(DynTensor::R4(output), integer_dtype),
-            Value::Int(DynInt::R4(indices.cast(DType::I64))),
+            Value::Int(DynInt::R4(indices.cast(index_type))),
         ]);
     }
     let padding = padding2d(

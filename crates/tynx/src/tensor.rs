@@ -19,6 +19,7 @@ use burn::tensor::{
 };
 
 use crate::{
+    device::supports_dtype,
     error::{Result, TynxError},
     host,
 };
@@ -47,6 +48,52 @@ pub(crate) fn ensure_dtype_supported(dtype: DType, device: &Device) -> Result<()
         )));
     }
     Ok(())
+}
+
+/// The number type that keeps `dtype` on `device`.
+///
+/// A WebGPU device has no 64-bit numbers and may have no half precision. Burn accepts them
+/// anyway and queues shaders that do not compile, which leaves wrong numbers without an error.
+/// Such a device keeps the 32-bit type of the same kind instead.
+pub(crate) fn stored_dtype(dtype: DType, device: &Device) -> DType {
+    let stored = match dtype {
+        DType::I64 => DType::I32,
+        DType::U64 => DType::U32,
+        DType::F64 | DType::F16 | DType::BF16 => DType::F32,
+        _ => return dtype,
+    };
+    // This also knows a device that an engine created without the types its adapter has.
+    if supports_dtype(device, dtype) {
+        dtype
+    } else {
+        stored
+    }
+}
+
+/// Convert host data to the type that its device keeps, or refuse a value that does not fit.
+fn stored_data(data: TensorData, stored: DType) -> Result<TensorData> {
+    let dtype = data.dtype();
+    if stored == dtype {
+        return Ok(data);
+    }
+    let fits = match dtype {
+        DType::I64 => data.iter::<i64>().all(|value| i32::try_from(value).is_ok()),
+        DType::U64 => data.iter::<u64>().all(|value| u32::try_from(value).is_ok()),
+        DType::F64 => data
+            .iter::<f64>()
+            .all(|value| !value.is_finite() || (value as f32).is_finite()),
+        _ => true,
+    };
+    if !fits {
+        return Err(does_not_fit(dtype, stored));
+    }
+    Ok(data.convert_dtype(stored))
+}
+
+fn does_not_fit(dtype: DType, stored: DType) -> TynxError {
+    TynxError::UnsupportedOp(format!(
+        "the device has no {dtype:?}, and a value does not fit into {stored:?}"
+    ))
 }
 
 fn ensure_same_device(operation: &str, left: &Device, right: &Device) -> Result<()> {
@@ -168,6 +215,12 @@ fn validate_pool2d(
         }
     }
     Ok(())
+}
+
+/// Indices in the type of an ONNX index, as far as their device has it.
+fn as_index<const D: usize>(indices: Tensor<D, Int>) -> Tensor<D, Int> {
+    let dtype = stored_dtype(DType::I64, &indices.device());
+    indices.cast(dtype)
 }
 
 /// A floating-point tensor with a runtime rank.
@@ -482,7 +535,12 @@ macro_rules! impl_metadata {
             }
 
             /// Create a rank-erased tensor from host data.
+            ///
+            /// A device without the data's number type keeps the 32-bit type of the same kind. A
+            /// value that does not fit it is an error.
             pub fn from_data(data: TensorData, rank: usize, device: &Device) -> Result<Self> {
+                let stored = stored_dtype(data.dtype(), device);
+                let data = stored_data(data, stored)?;
                 let dtype = data.dtype();
                 Ok(match rank {
                     1 => Self::R1(Tensor::from_data(data, (device, dtype))),
@@ -1095,6 +1153,7 @@ impl_concat!(DynBool);
 impl DynTensor {
     /// Create an uninitialized floating-point tensor with an explicit shape and dtype.
     pub fn empty(dims: &[usize], device: &Device, dtype: DType) -> Result<Self> {
+        let dtype = stored_dtype(dtype, device);
         Ok(match dims {
             [d0] => Self::R1(Tensor::<1>::empty([*d0], (device, dtype))),
             [d0, d1] => Self::R2(Tensor::<2>::empty([*d0, *d1], (device, dtype))),
@@ -1328,7 +1387,7 @@ impl DynTensor {
                 "embedding weight must have rank 2, got {weight_shape:?}"
             )));
         }
-        if indices.dtype() != DType::I64 {
+        if indices.dtype() != stored_dtype(DType::I64, &indices.device()) {
             return Err(TynxError::TypeMismatch(format!(
                 "embedding indices must use I64 storage, got {:?}",
                 indices.dtype()
@@ -1381,6 +1440,7 @@ impl DynTensor {
         device: &Device,
         dtype: DType,
     ) -> Result<Self> {
+        let dtype = stored_dtype(dtype, device);
         Ok(match dims {
             [d0] => Self::R1(Tensor::<1>::random([*d0], distribution, (device, dtype))),
             [d0, d1] => Self::R2(Tensor::<2>::random(
@@ -1414,6 +1474,7 @@ impl DynTensor {
 
     /// Create a floating-point tensor filled with one value and an explicit dtype.
     pub fn full(dims: &[usize], value: f64, device: &Device, dtype: DType) -> Result<Self> {
+        let dtype = stored_dtype(dtype, device);
         Ok(match dims {
             [d0] => Self::R1(Tensor::<1>::full([*d0], value, (device, dtype))),
             [d0, d1] => Self::R2(Tensor::<2>::full([*d0, *d1], value, (device, dtype))),
@@ -1579,7 +1640,7 @@ impl DynTensor {
                 } else {
                     $tensor.sort_with_indices(dim)
                 };
-                (Self::$rank(values), DynInt::$rank(indices.cast(DType::I64)))
+                (Self::$rank(values), DynInt::$rank(as_index(indices)))
             }};
         }
         match self {
@@ -1614,27 +1675,27 @@ impl DynTensor {
         match self {
             Self::R1(tensor) => {
                 let (values, indices) = tensor.topk_with_indices(k, dim);
-                (Self::R1(values), DynInt::R1(indices.cast(DType::I64)))
+                (Self::R1(values), DynInt::R1(as_index(indices)))
             }
             Self::R2(tensor) => {
                 let (values, indices) = tensor.topk_with_indices(k, dim);
-                (Self::R2(values), DynInt::R2(indices.cast(DType::I64)))
+                (Self::R2(values), DynInt::R2(as_index(indices)))
             }
             Self::R3(tensor) => {
                 let (values, indices) = tensor.topk_with_indices(k, dim);
-                (Self::R3(values), DynInt::R3(indices.cast(DType::I64)))
+                (Self::R3(values), DynInt::R3(as_index(indices)))
             }
             Self::R4(tensor) => {
                 let (values, indices) = tensor.topk_with_indices(k, dim);
-                (Self::R4(values), DynInt::R4(indices.cast(DType::I64)))
+                (Self::R4(values), DynInt::R4(as_index(indices)))
             }
             Self::R5(tensor) => {
                 let (values, indices) = tensor.topk_with_indices(k, dim);
-                (Self::R5(values), DynInt::R5(indices.cast(DType::I64)))
+                (Self::R5(values), DynInt::R5(as_index(indices)))
             }
             Self::R6(tensor) => {
                 let (values, indices) = tensor.topk_with_indices(k, dim);
-                (Self::R6(values), DynInt::R6(indices.cast(DType::I64)))
+                (Self::R6(values), DynInt::R6(as_index(indices)))
             }
         }
     }
@@ -2026,11 +2087,13 @@ impl DynTensor {
 
     /// Cast the tensor while preserving its rank.
     pub fn cast(self, dtype: DType) -> Self {
+        let dtype = stored_dtype(dtype, &self.device());
         map_float!(self, |tensor| tensor.cast(dtype))
     }
 
     /// Convert the tensor to an integer tensor with an explicit dtype.
     pub fn to_int(self, dtype: DType) -> DynInt {
+        let dtype = stored_dtype(dtype, &self.device());
         match self {
             Self::R1(tensor) => DynInt::R1(tensor.int().cast(dtype)),
             Self::R2(tensor) => DynInt::R2(tensor.int().cast(dtype)),
@@ -2336,7 +2399,7 @@ impl DynTensor {
                 } else {
                     tensor.argmin(dim)
                 };
-                indices.cast(DType::I64)
+                as_index(indices)
             }};
         }
 
@@ -2379,6 +2442,7 @@ impl DynTensor {
 impl DynInt {
     /// Create an uninitialized integer tensor with an explicit shape and dtype.
     pub fn empty(dims: &[usize], device: &Device, dtype: DType) -> Result<Self> {
+        let dtype = stored_dtype(dtype, device);
         ensure_dtype_supported(dtype, device)?;
         Ok(match dims {
             [d0] => Self::R1(Tensor::<1, Int>::empty([*d0], (device, dtype))),
@@ -2407,6 +2471,7 @@ impl DynInt {
         device: &Device,
         dtype: DType,
     ) -> Result<Self> {
+        let dtype = stored_dtype(dtype, device);
         ensure_dtype_supported(dtype, device)?;
         Ok(match dims {
             [d0] => Self::R1(Tensor::<1, Int>::random(
@@ -2445,6 +2510,7 @@ impl DynInt {
 
     /// Create a rank-one integer range with a nonzero signed step.
     pub fn arange(start: i64, end: i64, step: i64, device: &Device, dtype: DType) -> Result<Self> {
+        let dtype = stored_dtype(dtype, device);
         ensure_dtype_supported(dtype, device)?;
         if step == 0 {
             return Err(TynxError::Shape("arange step must be nonzero".to_string()));
@@ -2467,6 +2533,16 @@ impl DynInt {
 
     /// Create an integer tensor filled with one value and an explicit dtype.
     pub fn full(dims: &[usize], value: i64, device: &Device, dtype: DType) -> Result<Self> {
+        let declared = dtype;
+        let dtype = stored_dtype(dtype, device);
+        let fits = match dtype {
+            DType::I32 => i32::try_from(value).is_ok(),
+            DType::U32 => u32::try_from(value).is_ok(),
+            _ => true,
+        };
+        if dtype != declared && !fits {
+            return Err(does_not_fit(declared, dtype));
+        }
         ensure_dtype_supported(dtype, device)?;
         Ok(match dims {
             [d0] => Self::R1(Tensor::<1, Int>::full([*d0], value, (device, dtype))),
@@ -2684,7 +2760,7 @@ impl DynInt {
                 } else {
                     $tensor.sort_with_indices(dim)
                 };
-                (Self::$rank(values), Self::$rank(indices.cast(DType::I64)))
+                (Self::$rank(values), Self::$rank(as_index(indices)))
             }};
         }
         match self {
@@ -2719,27 +2795,27 @@ impl DynInt {
         match self {
             Self::R1(tensor) => {
                 let (values, indices) = tensor.topk_with_indices(k, dim);
-                (Self::R1(values), Self::R1(indices.cast(DType::I64)))
+                (Self::R1(values), Self::R1(as_index(indices)))
             }
             Self::R2(tensor) => {
                 let (values, indices) = tensor.topk_with_indices(k, dim);
-                (Self::R2(values), Self::R2(indices.cast(DType::I64)))
+                (Self::R2(values), Self::R2(as_index(indices)))
             }
             Self::R3(tensor) => {
                 let (values, indices) = tensor.topk_with_indices(k, dim);
-                (Self::R3(values), Self::R3(indices.cast(DType::I64)))
+                (Self::R3(values), Self::R3(as_index(indices)))
             }
             Self::R4(tensor) => {
                 let (values, indices) = tensor.topk_with_indices(k, dim);
-                (Self::R4(values), Self::R4(indices.cast(DType::I64)))
+                (Self::R4(values), Self::R4(as_index(indices)))
             }
             Self::R5(tensor) => {
                 let (values, indices) = tensor.topk_with_indices(k, dim);
-                (Self::R5(values), Self::R5(indices.cast(DType::I64)))
+                (Self::R5(values), Self::R5(as_index(indices)))
             }
             Self::R6(tensor) => {
                 let (values, indices) = tensor.topk_with_indices(k, dim);
-                (Self::R6(values), Self::R6(indices.cast(DType::I64)))
+                (Self::R6(values), Self::R6(as_index(indices)))
             }
         }
     }
@@ -2814,6 +2890,7 @@ impl DynInt {
 
     /// Cast the tensor while preserving its rank.
     pub fn cast(self, dtype: DType) -> Self {
+        let dtype = stored_dtype(dtype, &self.device());
         map_int!(self, |tensor| tensor.cast(dtype))
     }
 
@@ -2834,6 +2911,7 @@ impl DynInt {
 
     /// Convert the tensor to a floating-point tensor with an explicit dtype.
     pub fn to_float(self, dtype: DType) -> DynTensor {
+        let dtype = stored_dtype(dtype, &self.device());
         match self {
             Self::R1(tensor) => DynTensor::R1(tensor.float().cast(dtype)),
             Self::R2(tensor) => DynTensor::R2(tensor.float().cast(dtype)),
@@ -2881,7 +2959,7 @@ impl DynInt {
                 } else {
                     tensor.argmin(dim)
                 };
-                indices.cast(DType::I64)
+                as_index(indices)
             }};
         }
 
@@ -3157,9 +3235,16 @@ impl DynInt {
 
     /// Clamp every element to the optional lower and upper bounds.
     pub fn clip(self, min: Option<crate::Scalar>, max: Option<crate::Scalar>) -> Self {
-        if self.dtype().is_uint() {
-            let min = min.map(scalar_as_u64);
-            let max = max.map(scalar_as_u64);
+        // A bound outside of the stored type must not wrap around.
+        let dtype = self.dtype();
+        if dtype.is_uint() {
+            let limit = if dtype == DType::U32 {
+                u32::MAX.into()
+            } else {
+                u64::MAX
+            };
+            let min = min.map(|bound| scalar_as_u64(bound).min(limit));
+            let max = max.map(|bound| scalar_as_u64(bound).min(limit));
             match (min, max) {
                 (Some(min), Some(max)) => {
                     map_int!(self, |tensor| tensor.clamp_min(min).clamp_max(max))
@@ -3169,8 +3254,13 @@ impl DynInt {
                 (None, None) => self,
             }
         } else {
-            let min = min.map(scalar_as_i64);
-            let max = max.map(scalar_as_i64);
+            let (low, high) = if dtype == DType::I32 {
+                (i32::MIN.into(), i32::MAX.into())
+            } else {
+                (i64::MIN, i64::MAX)
+            };
+            let min = min.map(|bound| scalar_as_i64(bound).clamp(low, high));
+            let max = max.map(|bound| scalar_as_i64(bound).clamp(low, high));
             match (min, max) {
                 (Some(min), Some(max)) => {
                     map_int!(self, |tensor| tensor.clamp_min(min).clamp_max(max))
@@ -3268,7 +3358,7 @@ impl DynBool {
             Self::R5(tensor) => tensor.argwhere(),
             Self::R6(tensor) => tensor.argwhere(),
         };
-        DynInt::R2(coordinates.transpose().cast(DType::I64))
+        DynInt::R2(as_index(coordinates.transpose()))
     }
 
     /// The coordinates of [`DynBool::nonzero`] for an operator, see [`DynBool::read`].
@@ -3496,13 +3586,13 @@ impl DynBool {
     pub fn full_like(self, value: bool) -> Self {
         map_bool!(self, |tensor| tensor
             .int()
-            .cast(DType::I64)
             .full_like(i64::from(value))
             .equal_elem(1))
     }
 
     /// Convert the boolean tensor to an integer tensor with an explicit dtype.
     pub fn to_int(self, dtype: DType) -> DynInt {
+        let dtype = stored_dtype(dtype, &self.device());
         match self {
             Self::R1(tensor) => DynInt::R1(tensor.int().cast(dtype)),
             Self::R2(tensor) => DynInt::R2(tensor.int().cast(dtype)),
@@ -3515,6 +3605,7 @@ impl DynBool {
 
     /// Convert the boolean tensor to a floating-point tensor with an explicit dtype.
     pub fn to_float(self, dtype: DType) -> DynTensor {
+        let dtype = stored_dtype(dtype, &self.device());
         match self {
             Self::R1(tensor) => DynTensor::R1(tensor.float().cast(dtype)),
             Self::R2(tensor) => DynTensor::R2(tensor.float().cast(dtype)),
@@ -3777,5 +3868,39 @@ mod tests {
 
         assert!(minimum.is_nan());
         assert!(maximum.is_nan());
+    }
+
+    #[test]
+    fn data_for_a_device_without_its_type_is_converted_or_refused() {
+        let longs = |values: Vec<i64>| {
+            let count = values.len();
+            stored_data(TensorData::new(values, [count]), DType::I32)
+        };
+        let converted = longs(vec![i32::MIN.into(), -1, i32::MAX.into()]).unwrap();
+        assert_eq!(
+            converted,
+            TensorData::new(vec![i32::MIN, -1, i32::MAX], [3])
+        );
+        let error = longs(vec![1, i64::from(i32::MAX) + 1]).unwrap_err();
+        assert!(error.to_string().contains("does not fit into I32"));
+
+        let doubles = |value: f64| stored_data(TensorData::new(vec![value], [1]), DType::F32);
+        assert_eq!(doubles(0.5).unwrap(), TensorData::new(vec![0.5_f32], [1]));
+        assert!(doubles(f64::INFINITY).is_ok());
+        assert!(doubles(1e300).is_err());
+
+        let unsigned = TensorData::new(vec![u64::from(u32::MAX) + 1], [1]);
+        assert!(stored_data(unsigned, DType::U32).is_err());
+    }
+
+    #[test]
+    fn a_device_keeps_the_types_that_it_has() {
+        for device in device_support::test_devices() {
+            for dtype in [DType::I64, DType::U64, DType::F64, DType::F16, DType::I32] {
+                let stored = stored_dtype(dtype, &device);
+                assert!(device.supports_dtype(stored), "{dtype:?} on {device:?}");
+                assert_eq!(stored == dtype, supports_dtype(&device, dtype));
+            }
+        }
     }
 }
