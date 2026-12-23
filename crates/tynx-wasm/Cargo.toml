@@ -25,7 +25,9 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
-burn = { version = "0.22.1", default-features = false, features = ["autotune", "wgpu"] }
+# Without `autotune`: in a browser it picks matrix kernels that need subgroups, which wgpu does not
+# offer there, and it makes the first run of a model several times slower.
+burn = { version = "0.22.1", default-features = false, features = ["wgpu"] }
 
 [dev-dependencies]
 wasm-bindgen-test = "0.3"

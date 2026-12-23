@@ -22,3 +22,12 @@ async fn runs_onnx_on_swiftshader_webgpu() {
         assert_eq!(output, [-1.0, 0.0, 1.0]);
     }
 }
+
+#[wasm_bindgen_test]
+async fn runs_named_tensors_on_webgpu() {
+    let session = WasmSession::with_webgpu(common::SIGN_MODEL)
+        .await
+        .expect("create WebGPU session");
+
+    common::runs_named_tensors(&session).await;
+}
