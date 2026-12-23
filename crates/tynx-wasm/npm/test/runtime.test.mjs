@@ -24,5 +24,17 @@ test("runs an ONNX model through the npm API", async () => {
     Array.from(await session.run([-2, 0, 3], [3])),
     [-1, 0, 1],
   );
+
+  assert.deepEqual(session.inputTypes, ["float32"]);
+  // A view into a larger buffer: only its own elements may arrive.
+  const data = new Float32Array([9, -2, 0, 3]).subarray(1);
+  const { y } = await session.runTensors({
+    x: { type: "float32", data, dims: [3] },
+  });
+  assert.deepEqual(y, {
+    type: "float32",
+    data: new Float32Array([-1, 0, 1]),
+    dims: [3],
+  });
   session.free();
 });
