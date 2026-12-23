@@ -8,15 +8,17 @@
 //! operators read their settings first.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     future::{Future, poll_fn},
     pin::{Pin, pin},
     sync::{Mutex, PoisonError},
     task::{Context, Poll, Waker},
+    time::Duration,
 };
 
 use burn::tensor::TensorData;
 use burn_std::{RuntimeKind, runtime_kind, set_runtime_kind};
+use web_time::Instant;
 
 use crate::{
     Result, TynxError,
@@ -48,6 +50,44 @@ struct Log {
 
 thread_local! {
     static MODE: RefCell<Mode> = const { RefCell::new(Mode::Wait) };
+    // When the budget of the poll on this thread is used up.
+    static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Makes a deadline the calling thread's until dropped, then restores the one before it.
+struct DeadlineScope {
+    previous: Option<Instant>,
+}
+
+impl DeadlineScope {
+    fn enter(deadline: Option<Instant>) -> Self {
+        Self {
+            previous: DEADLINE.replace(deadline),
+        }
+    }
+}
+
+impl Drop for DeadlineScope {
+    fn drop(&mut self) {
+        DEADLINE.set(self.previous);
+    }
+}
+
+/// Hand the thread back once if the budget of this poll is used up, and ask for the next poll.
+pub(crate) async fn pause() {
+    let mut paused = false;
+    poll_fn(|context| {
+        let spent = DEADLINE
+            .get()
+            .is_some_and(|deadline| Instant::now() >= deadline);
+        if paused || !spent {
+            return Poll::Ready(());
+        }
+        paused = true;
+        context.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
 }
 
 /// Makes a mode the calling thread's until dropped, then restores the one before it.
@@ -153,15 +193,19 @@ pub(crate) async fn step<T>(mut operator: impl FnMut() -> Result<T>) -> Result<T
 
 /// Run a graph without ever waiting on the calling thread, under `cancel`.
 ///
-/// Runs may take turns on one thread, so the thread's mode and token are set for each poll.
+/// Runs may take turns on one thread, so the thread's mode, token and deadline are set for each
+/// poll. A poll has `budget` time until [`pause`] hands the thread back.
 pub(crate) async fn suspending<T>(
     cancel: Option<CancelToken>,
+    budget: Option<Duration>,
     run: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     let mut run = pin!(run);
     poll_fn(|context| {
         let _mode = ModeScope::enter(Mode::Refuse);
         let _cancel = CancelScope::enter(cancel.clone());
+        let deadline = budget.and_then(|budget| Instant::now().checked_add(budget));
+        let _deadline = DeadlineScope::enter(deadline);
         run.as_mut().poll(context)
     })
     .await
@@ -269,6 +313,7 @@ fn finish_alone(read: Read) {
 /// Finish a run whose reads wait, so that its future never does.
 pub(crate) fn waiting<T>(run: impl Future<Output = Result<T>>) -> Result<T> {
     let _mode = ModeScope::enter(Mode::Wait);
+    let _deadline = DeadlineScope::enter(None);
     match pin!(run).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(result) => result,
         Poll::Pending => Err(TynxError::DeviceSynchronization(
@@ -279,7 +324,14 @@ pub(crate) fn waiting<T>(run: impl Future<Output = Result<T>>) -> Result<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::{
+        cell::Cell,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::Wake,
+    };
 
     use super::*;
 
@@ -323,7 +375,7 @@ mod tests {
     fn an_operator_is_called_again_after_each_read() {
         let calls = Cell::new(0);
 
-        let (sum, polls) = poll_to_end(suspending(None, step(|| sum_of_two(&calls))));
+        let (sum, polls) = poll_to_end(suspending(None, None, step(|| sum_of_two(&calls))));
 
         assert_eq!((sum, polls, calls.get()), (Ok(42), 3, 3));
     }
@@ -335,7 +387,7 @@ mod tests {
             Ok(value)
         };
 
-        let (value, _) = poll_to_end(suspending(None, step(operator)));
+        let (value, _) = poll_to_end(suspending(None, None, step(operator)));
 
         assert_eq!(value, Ok(7));
     }
@@ -358,7 +410,7 @@ mod tests {
     fn an_asynchronous_run_refuses_a_read_that_cannot_be_repeated() {
         let run = async { read(1, block, late) };
 
-        let (result, _) = poll_to_end(suspending(None, run));
+        let (result, _) = poll_to_end(suspending(None, None, run));
 
         assert!(
             result
@@ -412,11 +464,47 @@ mod tests {
     }
 
     #[test]
+    fn a_run_without_time_left_pauses_once_and_asks_for_the_next_poll() {
+        struct Count(AtomicUsize);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(count.clone());
+        let mut context = Context::from_waker(&waker);
+        let steps = async {
+            pause().await;
+            // A synchronous run inside of a poll has no budget.
+            let inner = waiting(async {
+                pause().await;
+                Ok(())
+            });
+            assert!(inner.is_ok());
+            pause().await;
+            Ok(())
+        };
+
+        let mut run = pin!(suspending(None, Some(Duration::ZERO), steps));
+
+        assert!(run.as_mut().poll(&mut context).is_pending());
+        assert!(run.as_mut().poll(&mut context).is_pending());
+        assert_eq!(run.as_mut().poll(&mut context), Poll::Ready(Ok(())));
+        assert_eq!(count.0.load(Ordering::Relaxed), 2);
+        assert_eq!(DEADLINE.get(), None);
+    }
+
+    #[test]
     fn runs_that_take_turns_keep_their_own_reads_and_tokens() {
         let token = CancelToken::new();
         let calls = Cell::new(0);
-        let mut cancelled = pin!(suspending(Some(token.clone()), step(|| sum_of_two(&calls))));
-        let mut other = pin!(suspending(None, step(|| sum_of_two(&calls))));
+        let mut cancelled = pin!(suspending(
+            Some(token.clone()),
+            None,
+            step(|| sum_of_two(&calls))
+        ));
+        let mut other = pin!(suspending(None, None, step(|| sum_of_two(&calls))));
         let mut context = Context::from_waker(Waker::noop());
 
         assert!(cancelled.as_mut().poll(&mut context).is_pending());

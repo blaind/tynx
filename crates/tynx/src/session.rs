@@ -12,6 +12,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::Poll,
+    time::Duration,
 };
 
 use burn::tensor::{DType, Device, TensorData};
@@ -104,6 +105,7 @@ impl CancelToken {
 pub struct RunOptions {
     cancel: Option<CancelToken>,
     workspace_limit: Option<u64>,
+    poll_budget: Option<Duration>,
 }
 
 impl RunOptions {
@@ -131,6 +133,21 @@ impl RunOptions {
     #[must_use]
     pub fn with_workspace_limit(mut self, bytes: u64) -> Self {
         self.workspace_limit = Some(bytes);
+        self
+    }
+
+    /// Hand the thread back between two nodes once a poll of an asynchronous run took `budget`.
+    ///
+    /// The future is then pending although it waits for nothing, and it wakes its task at once.
+    /// Without a budget a poll goes on until the run has to await a value. A synchronous run
+    /// ignores the budget.
+    ///
+    /// A poll can take longer: a node is never interrupted, and the first use of an operator may
+    /// compile programs for the device. A task of a browser that is woken runs again before the
+    /// page is drawn, so a page has to poll the future from its frames or timers.
+    #[must_use]
+    pub fn with_poll_budget(mut self, budget: Duration) -> Self {
+        self.poll_budget = Some(budget);
         self
     }
 }
@@ -594,7 +611,7 @@ impl PreparedSession {
     ) -> impl Future<Output = Result<Env>> + Send + use<> {
         let session = self.clone();
         let workspace_limit = options.workspace_limit;
-        host::suspending(options.cancel.clone(), async move {
+        host::suspending(options.cancel.clone(), options.poll_budget, async move {
             session.execute(env, workspace_limit).await
         })
     }
@@ -835,6 +852,7 @@ async fn run_graph_prepared(
     mut workspace: Option<&mut Workspace>,
 ) -> Result<()> {
     for (node_index, node) in graph.nodes.iter().enumerate() {
+        host::pause().await;
         check_cancelled()?;
         let node_plan = &plan.nodes[node_index];
         for (input_index, id) in &node_plan.unnamed_initializers {
@@ -888,6 +906,7 @@ pub(crate) fn run_graph<'a>(
 ) -> GraphRun<'a> {
     Box::pin(async move {
         for node in &graph.nodes {
+            host::pause().await;
             check_cancelled()?;
             execute_and_insert(node, env, device).await?;
         }

@@ -524,6 +524,45 @@ fn runs_of_one_session_can_take_turns() {
 }
 
 #[test]
+fn a_run_with_a_budget_pauses_between_nodes() {
+    let device = tynx::default_device();
+    let model = control_flow_model();
+    let session = model.prepare(&device);
+    let expected = data(session.run(model.env(&device)).unwrap());
+    let run = |budget| {
+        let options = RunOptions::new().with_poll_budget(budget);
+        drive(session.run_async_with(model.env(&device), &options))
+    };
+
+    let (outputs, pending) = run(Duration::ZERO);
+    assert_eq!(data(outputs.unwrap()), expected);
+    // The bodies of the loop and the scan pause as well.
+    assert!(pending > session.graph().nodes.len(), "{pending} pauses");
+
+    let (outputs, pending) = run(Duration::from_secs(3600));
+    assert_eq!(data(outputs.unwrap()), expected);
+    assert!(pending == 0 || has_late_reads(&device), "{pending} pauses");
+}
+
+#[test]
+fn a_run_can_be_dropped_in_the_middle() {
+    let device = tynx::default_device();
+    let model = control_flow_model();
+    let session = model.prepare(&device);
+    let expected = data(session.run(model.env(&device)).unwrap());
+    let options = RunOptions::new().with_poll_budget(Duration::ZERO);
+
+    for polls in [0, 1, 2, 5, 9, 17] {
+        let mut run = Box::pin(session.run_async_with(model.env(&device), &options));
+        for _ in 0..polls {
+            assert!(poll(run.as_mut()).is_pending());
+        }
+        drop(run);
+        assert_eq!(data(session.run(model.env(&device)).unwrap()), expected);
+    }
+}
+
+#[test]
 fn a_run_outlives_its_session_and_moves_between_threads() {
     let device = tynx::default_device();
     let model = control_flow_model();
