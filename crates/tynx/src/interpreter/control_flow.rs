@@ -7,7 +7,10 @@ use onnx_ir::{
 };
 
 use super::{Env, cast::cast_value, resolve, shape};
-use crate::{DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value, session::run_graph};
+use crate::{
+    DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value, initializer::is_env_key,
+    session::run_graph,
+};
 
 pub(super) fn if_node(node: &IfNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let condition = condition(resolve::first(env, &node.name, &node.inputs, device)?)?;
@@ -16,7 +19,7 @@ pub(super) fn if_node(node: &IfNode, env: &Env, device: &Device) -> Result<Vec<V
     } else {
         &node.config.else_branch
     };
-    let mut branch_env = env.clone();
+    let mut branch_env = body_env(env);
     bind_scope(
         env,
         &mut branch_env,
@@ -60,34 +63,37 @@ pub(super) fn loop_node(node: &LoopNode, env: &Env, device: &Device) -> Result<V
                 "Loop exceeded the runtime limit of 1000000 iterations".to_string(),
             ));
         }
-        let mut body_env = env.clone();
+        let mut inner_env = body_env(env);
         bind_scope(
             env,
-            &mut body_env,
+            &mut inner_env,
             &node.inputs,
             2 + carried_count,
             &node.config.scope_ref_names,
             device,
         )?;
-        body_env.insert(
+        inner_env.insert(
             body.inputs[0].name.clone(),
             Value::Scalar(Scalar::I64(iteration)),
         );
-        body_env.insert(
+        inner_env.insert(
             body.inputs[1].name.clone(),
             Value::Scalar(Scalar::Bool(keep_going)),
         );
         for (input, value) in body.inputs[2..].iter().zip(&carried) {
-            body_env.insert(input.name.clone(), value.clone());
+            inner_env.insert(input.name.clone(), value.clone());
         }
-        run_graph(body, &mut body_env, device)?;
+        run_graph(body, &mut inner_env, device)?;
 
-        keep_going = condition(output(&body_env, &body.outputs[0])?)?;
+        keep_going = condition(output(&inner_env, &body.outputs[0])?)?;
         for (index, value) in carried.iter_mut().enumerate() {
-            *value = output(&body_env, &body.outputs[index + 1])?;
+            *value = output(&inner_env, &body.outputs[index + 1])?;
         }
         for (index, values) in scans.iter_mut().enumerate() {
-            values.push(output(&body_env, &body.outputs[1 + carried_count + index])?);
+            values.push(output(
+                &inner_env,
+                &body.outputs[1 + carried_count + index],
+            )?);
         }
         iteration += 1;
     }
@@ -208,17 +214,17 @@ fn scan_core(
     }
 
     for iteration in 0..iterations {
-        let mut body_env = env.clone();
+        let mut inner_env = body_env(env);
         bind_scope(
             env,
-            &mut body_env,
+            &mut inner_env,
             &node.inputs,
             leading + state_count + sequences.len(),
             &config.scope_ref_names,
             device,
         )?;
         for (input, value) in body.inputs.iter().take(state_count).zip(&state) {
-            body_env.insert(input.name.clone(), value.clone());
+            inner_env.insert(input.name.clone(), value.clone());
         }
         for (index, sequence) in sequences.iter().enumerate() {
             let sequence_index = if config.scan_input_directions.get(index) == Some(&1) {
@@ -226,17 +232,17 @@ fn scan_core(
             } else {
                 iteration
             };
-            body_env.insert(
+            inner_env.insert(
                 body.inputs[state_count + index].name.clone(),
                 scan_element(sequence, axes[index], sequence_index, device)?,
             );
         }
-        run_graph(body, &mut body_env, device)?;
+        run_graph(body, &mut inner_env, device)?;
         for (index, value) in state.iter_mut().enumerate() {
-            *value = output(&body_env, &body.outputs[index])?;
+            *value = output(&inner_env, &body.outputs[index])?;
         }
         for (index, values) in outputs.iter_mut().enumerate() {
-            values.push(output(&body_env, &body.outputs[state_count + index])?);
+            values.push(output(&inner_env, &body.outputs[state_count + index])?);
         }
     }
 
@@ -257,6 +263,18 @@ fn scan_core(
         values.push(stack(scan_values, axis, element, device)?);
     }
     Ok(values)
+}
+
+/// The values around a body, as it sees them.
+///
+/// Every graph numbers its embedded values from zero, so those of the outer graph stay outside.
+/// The body gets the ones it refers to under their names, see [`bind_scope`].
+fn body_env(outer: &Env) -> Env {
+    outer
+        .iter()
+        .filter(|(name, _)| !is_env_key(name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
 }
 
 fn bind_scope(
