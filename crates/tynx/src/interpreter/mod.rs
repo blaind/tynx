@@ -37,6 +37,7 @@ mod recurrent;
 mod reduction;
 mod resize;
 pub(crate) mod resolve;
+mod results;
 mod scaler;
 mod scatter;
 mod selection;
@@ -64,7 +65,7 @@ use crate::{
     device::{host_device, is_host},
     host,
     session::BodyValues,
-    workspace::Workspace,
+    workspace::{RoomScope, Workspace},
 };
 
 /// Values available to nodes, keyed by ONNX argument name.
@@ -125,7 +126,14 @@ pub(crate) async fn execute_async(
         Node::If(node) => control_flow::if_node(node, env, device, bodies, workspace).await,
         Node::Loop(node) => control_flow::loop_node(node, env, device, bodies, workspace).await,
         Node::Scan(node) => control_flow::scan(node, env, device, bodies, workspace).await,
-        node => host::step(|| execute_operator(node, env, device)).await,
+        node => {
+            let room = workspace.map(Workspace::room);
+            host::step(|| {
+                let _room = RoomScope::enter(room);
+                execute_operator(node, env, device)
+            })
+            .await
+        }
     }
 }
 
@@ -177,6 +185,7 @@ fn execute_operator(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value
     if let Some(value) = unary::on_number(node, env, device)? {
         return Ok(vec![value]);
     }
+    results::check(node, env, device)?;
     dispatch(node, env, device)
 }
 

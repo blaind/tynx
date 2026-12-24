@@ -6,7 +6,7 @@ use onnx_ir::node::svmregressor::{
 };
 
 use super::{Env, resolve};
-use crate::{DynTensor, Result, TynxError, Value};
+use crate::{DynTensor, Result, TynxError, Value, workspace::check_result};
 
 pub(super) fn svm_regressor(
     node: &SVMRegressorNode,
@@ -31,6 +31,7 @@ pub(super) fn svm_regressor(
         )));
     }
 
+    check_result(&input_dims[..1], DType::F32, device)?;
     let mut prediction = match svm_parameters(&node.config, input_dims[1], device)? {
         Some((coefficients, support_vectors)) => {
             let kernel = kernel_values(input, support_vectors, &node.config)?;

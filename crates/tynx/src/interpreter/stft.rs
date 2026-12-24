@@ -7,7 +7,11 @@ use burn::tensor::{
 use onnx_ir::node::stft::StftNode;
 
 use super::{Env, resolve};
-use crate::{DynTensor, Result, TynxError, Value, tensor::stored_dtype};
+use crate::{
+    DynTensor, Result, TynxError, Value,
+    tensor::stored_dtype,
+    workspace::{check_result, check_step},
+};
 
 pub(super) fn stft_node(node: &StftNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let signal = resolve::first(env, &node.name, &node.inputs, device)?.into_tensor()?;
@@ -48,7 +52,12 @@ pub(super) fn stft_node(node: &StftNode, env: &Env, device: &Device) -> Result<V
         )?)]);
     }
 
-    let output = if node.config.frame_length.is_power_of_two() {
+    let length = node.config.frame_length;
+    let frames = (signal_length - length) / node.config.frame_step + 1;
+    let frequencies = frequency_count(node);
+    check_result(&[batch, frames, frequencies, 2], dtype, device)?;
+    check_step(&[batch, frames, length], dtype, device)?;
+    let output = if length.is_power_of_two() {
         DynTensor::R4(stft(
             signal,
             window,
@@ -117,6 +126,7 @@ fn matrix_dft(
 ) -> Result<DynTensor> {
     let n_fft = node.config.frame_length;
     let n_freqs = frequency_count(node);
+    check_step(&[n_freqs, n_fft], DType::F64, device)?;
     let frames = signal.unfold(1, n_fft, node.config.frame_step);
     let window = window.unwrap_or_else(|| Tensor::<1>::ones([n_fft], (device, output_dtype)));
     let precise = stored_dtype(DType::F64, device);

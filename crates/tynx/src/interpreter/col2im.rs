@@ -4,7 +4,10 @@ use burn::tensor::{DType, Device, IndexingUpdateOp, Slice, TensorData};
 use onnx_ir::node::col2im::{Col2ImConfig, Col2ImNode, Col2ImShape};
 
 use super::{Env, resolve};
-use crate::{DynInt, DynTensor, Result, TynxError, Value};
+use crate::{
+    DynInt, DynTensor, Result, TynxError, Value,
+    workspace::{check_result, check_step},
+};
 
 pub(super) fn col2im(node: &Col2ImNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let input = resolve::first(env, &node.name, &node.inputs, device)?.into_tensor()?;
@@ -31,13 +34,18 @@ pub(super) fn col2im(node: &Col2ImNode, env: &Env, device: &Device) -> Result<Ve
 
     let batch = input_dims[0];
     let channels = input_dims[1] / geometry.block_product;
+    let mut output_dims = vec![batch, channels];
+    output_dims.extend(geometry.image_shape);
+    check_result(&output_dims, input.dtype(), device)?;
+    let padded_dims = [batch, channels, geometry.padded_size];
+    check_step(&padded_dims, input.dtype(), device)?;
     let flattened = geometry
         .block_product
         .checked_mul(geometry.total_windows)
         .ok_or_else(|| TynxError::Shape("Col2Im flattened input size overflows".to_string()))?;
     let input = input.reshape(vec![batch, channels, flattened])?;
     let dtype = input.dtype();
-    let canvas = DynTensor::full(&[batch, channels, geometry.padded_size], 0.0, device, dtype)?;
+    let canvas = DynTensor::full(&padded_dims, 0.0, device, dtype)?;
     let indices = DynInt::from_data(TensorData::new(geometry.indices()?, [flattened]), 1, device)?
         .cast(DType::I64)
         .reshape(vec![1, 1, flattened])?

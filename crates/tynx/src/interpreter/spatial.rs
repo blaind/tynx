@@ -152,7 +152,7 @@ fn resolve_axis(
     (start, end)
 }
 
-/// Refuse a kernel that does not fit into the padded input.
+/// Count the positions of a kernel, or refuse one that does not fit into the padded input.
 ///
 /// Burn panics on some of them and returns made-up values for others.
 pub(super) fn check_windows(
@@ -161,7 +161,8 @@ pub(super) fn check_windows(
     stride: &[usize],
     dilation: &[usize],
     padding: &[(usize, usize)],
-) -> Result<()> {
+) -> Result<Vec<usize>> {
+    let mut output = Vec::with_capacity(padding.len());
     for (axis, &(before, after)) in padding.iter().enumerate() {
         if kernel[axis] == 0 || stride[axis] == 0 || dilation[axis] == 0 {
             return Err(TynxError::Shape(
@@ -177,8 +178,9 @@ pub(super) fn check_windows(
                 "a kernel over {extent} elements does not fit into {padded} elements of spatial axis {axis} for spatial size {input:?}"
             )));
         }
+        output.push((padded - extent) / stride[axis] + 1);
     }
-    Ok(())
+    Ok(output)
 }
 
 pub(super) fn rank3(tensor: DynTensor) -> Result<Tensor<3>> {

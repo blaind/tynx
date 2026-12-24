@@ -4,7 +4,7 @@ use burn::tensor::{Device, Tensor, module::deform_conv2d, ops::DeformConvOptions
 use onnx_ir::{ir::Argument, node::deform_conv::DeformConvNode};
 
 use super::{Env, resolve};
-use crate::{DynTensor, Result, TynxError, Value};
+use crate::{DynTensor, Result, TynxError, Value, workspace::check_result};
 
 pub(super) fn deform_conv(node: &DeformConvNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     validate_nonzero(node)?;
@@ -88,6 +88,8 @@ pub(super) fn deform_conv(node: &DeformConvNode, env: &Env, device: &Device) -> 
             bias.dims()
         )));
     }
+    let output_dims = [batch, output_channels, output_height, output_width];
+    check_result(&output_dims, dtype, device)?;
     let options = DeformConvOptions::new(
         node.config.stride,
         [top, left],

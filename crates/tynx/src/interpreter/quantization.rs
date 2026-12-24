@@ -7,7 +7,11 @@ use onnx_ir::node::{
 };
 
 use super::{Env, matrix, resolve, shape};
-use crate::{DynInt, DynTensor, Result, TynxError, Value, tensor::ensure_dtype_supported};
+use crate::{
+    DynInt, DynTensor, Result, TynxError, Value,
+    tensor::{broadcast_shape, ensure_dtype_supported},
+    workspace::check_result,
+};
 
 pub(super) fn dequantize_linear(
     node: &DequantizeLinearNode,
@@ -18,7 +22,14 @@ pub(super) fn dequantize_linear(
     let scale = resolve::at(env, &node.name, &node.inputs, 1, device)?;
     let zero = optional_input(&node.name, &node.inputs, 2, env, device)?;
     let dtype = node.outputs[0].ty.elem_type();
-
+    let axis = node.config.axis;
+    check_scaled(
+        &input.dims(),
+        [Some(&scale), zero.as_ref()],
+        axis,
+        dtype,
+        device,
+    )?;
     Ok(vec![Value::Tensor(dequantize(
         input,
         scale,
@@ -37,7 +48,14 @@ pub(super) fn quantize_linear(
     let scale = resolve::at(env, &node.name, &node.inputs, 1, device)?;
     let zero = optional_input(&node.name, &node.inputs, 2, env, device)?;
     let dtype = node.outputs[0].ty.elem_type();
-
+    let axis = node.config.axis;
+    check_scaled(
+        &input.dims(),
+        [Some(&scale), zero.as_ref()],
+        axis,
+        dtype,
+        device,
+    )?;
     Ok(vec![Value::Int(quantize(
         input,
         scale,
@@ -52,15 +70,20 @@ pub(super) fn qlinear_matmul(
     env: &Env,
     device: &Device,
 ) -> Result<Vec<Value>> {
+    let a = resolve::at(env, &node.name, &node.inputs, 0, device)?.into_int()?;
+    let b = resolve::at(env, &node.name, &node.inputs, 3, device)?.into_int()?;
+    if let Some(dims) = matrix::product_dims(&a.dims(), &b.dims()) {
+        check_result(&dims, node.outputs[0].ty.elem_type(), device)?;
+    }
     let a = dequantize(
-        resolve::at(env, &node.name, &node.inputs, 0, device)?.into_int()?,
+        a,
         resolve::at(env, &node.name, &node.inputs, 1, device)?,
         Some(resolve::at(env, &node.name, &node.inputs, 2, device)?),
         None,
         DType::F32,
     )?;
     let b = dequantize(
-        resolve::at(env, &node.name, &node.inputs, 3, device)?.into_int()?,
+        b,
         resolve::at(env, &node.name, &node.inputs, 4, device)?,
         Some(resolve::at(env, &node.name, &node.inputs, 5, device)?),
         None,
@@ -77,6 +100,33 @@ pub(super) fn qlinear_matmul(
     )?;
 
     Ok(vec![Value::Int(output)])
+}
+
+/// Refuse a result that does not fit into the run: the input, broadcast to its parameters.
+///
+/// Parameters that do not fit the input are left to the operator.
+fn check_scaled(
+    input: &[usize],
+    parameters: [Option<&Value>; 2],
+    axis: Option<i64>,
+    dtype: DType,
+    device: &Device,
+) -> Result<()> {
+    let mut dims = input.to_vec();
+    for parameter in parameters.into_iter().flatten() {
+        let mut parameter = shape::value_dims(parameter);
+        if let [length] = parameter[..]
+            && input.len() > 1
+        {
+            parameter = vec![1; input.len()];
+            parameter[normalize_axis(axis.unwrap_or(1), input.len())?] = length;
+        }
+        match broadcast_shape(&dims, &parameter) {
+            Ok(shape) => dims = shape,
+            Err(_) => return Ok(()),
+        }
+    }
+    check_result(&dims, dtype, device)
 }
 
 fn dequantize(

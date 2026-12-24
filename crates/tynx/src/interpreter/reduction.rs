@@ -14,7 +14,7 @@ use onnx_ir::{
 };
 use protobuf::Message;
 
-use super::{Env, resolve, shape};
+use super::{Env, resolve, results, shape};
 use crate::{DynTensor, Result, TynxError, Value};
 
 const NOOP_EMPTY_PREFIX: &str = "__tynx_reduce_noop_empty__";
@@ -172,6 +172,7 @@ fn reduce(
         let raw_axes = shape::value_to_i64s(resolve::setting(env, node_name, inputs, 1, device)?)?;
         if raw_axes.is_empty() {
             if node_name.starts_with(NOOP_EMPTY_PREFIX) {
+                results::check_from(&input, &input_dims, device)?;
                 return Ok(vec![input]);
             }
             (0..input_dims.len()).collect()
@@ -188,6 +189,21 @@ fn reduce(
         .map(|(axis, &dim)| if axes.contains(&axis) { 1 } else { dim })
         .collect::<Vec<_>>();
     let has_empty_reduced_axis = axes.iter().any(|&axis| input_dims[axis] == 0);
+    let output_dims: Vec<usize> = if config.keepdims {
+        input_dims
+            .iter()
+            .enumerate()
+            .map(|(axis, &dim)| if axes.contains(&axis) { 1 } else { dim })
+            .collect()
+    } else {
+        input_dims
+            .into_iter()
+            .enumerate()
+            .filter_map(|(axis, dim)| (!axes.contains(&axis)).then_some(dim))
+            .collect()
+    };
+
+    results::check_from(&input, &output_dims, device)?;
 
     let reduced = match input {
         Value::Tensor(tensor) => {
@@ -238,20 +254,6 @@ fn reduce(
                 "reduction expects a tensor, got {other:?}"
             )));
         }
-    };
-
-    let output_dims = if config.keepdims {
-        input_dims
-            .iter()
-            .enumerate()
-            .map(|(axis, &dim)| if axes.contains(&axis) { 1 } else { dim })
-            .collect()
-    } else {
-        input_dims
-            .into_iter()
-            .enumerate()
-            .filter_map(|(axis, dim)| (!axes.contains(&axis)).then_some(dim))
-            .collect()
     };
 
     Ok(vec![shape::reshape_value(reduced, output_dims, device)?])

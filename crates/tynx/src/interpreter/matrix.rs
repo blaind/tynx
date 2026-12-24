@@ -1,18 +1,69 @@
 //! ONNX matrix multiplication execution.
 
 use burn::tensor::{DType, Device, linalg::det as burn_det};
-use onnx_ir::node::{
-    det::DetNode, gemm::GemmNode, linear::LinearNode, matmul::MatMulNode,
-    matmulinteger::MatMulIntegerNode,
+use onnx_ir::{
+    ir::Argument,
+    node::{
+        det::DetNode, gemm::GemmNode, linear::LinearNode, matmul::MatMulNode,
+        matmulinteger::MatMulIntegerNode,
+    },
 };
 
-use super::{Env, resolve, shape};
-use crate::{DynInt, DynTensor, Result, Scalar, TynxError, Value};
+use super::{Env, resolve, results, shape};
+use crate::{
+    DynInt, DynTensor, Result, Scalar, TynxError, Value,
+    tensor::broadcast_shape,
+    workspace::{check_result, is_limited},
+};
 
 pub(super) fn matmul(node: &MatMulNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let left = resolve::at(env, &node.name, &node.inputs, 0, device)?;
     let right = resolve::at(env, &node.name, &node.inputs, 1, device)?;
+    check_product(&left, &right, None, device)?;
     Ok(vec![matmul_values(left, right, device)?])
+}
+
+/// Refuse a product, with a bias added to it, that does not fit into the run.
+///
+/// Shapes that do not fit each other are left to the product.
+pub(super) fn check_product(
+    left: &Value,
+    right: &Value,
+    bias: Option<&Value>,
+    device: &Device,
+) -> Result<()> {
+    // The product itself refuses a size that no allocation can have.
+    if !is_limited() {
+        return Ok(());
+    }
+    let Some(mut dims) = product_dims(&shape::value_dims(left), &shape::value_dims(right)) else {
+        return Ok(());
+    };
+    if let Some(bias) = bias {
+        match broadcast_shape(&dims, &shape::value_dims(bias)) {
+            Ok(shape) => dims = shape,
+            Err(_) => return Ok(()),
+        }
+    }
+    check_result(&dims, results::element_type(left), device)
+}
+
+/// The shape of a product of matrices, batches of them, or a vector.
+pub(super) fn product_dims(left: &[usize], right: &[usize]) -> Option<Vec<usize>> {
+    let (rows, left_batch) = match left {
+        [] => return None,
+        [_] => (None, &[][..]),
+        [batch @ .., rows, _] => (Some(*rows), batch),
+    };
+    let (columns, right_batch) = match right {
+        [] => return None,
+        [_] => (None, &[][..]),
+        [batch @ .., _, columns] => (Some(*columns), batch),
+    };
+    let mut dims = broadcast_shape(left_batch, right_batch).ok()?;
+    dims.extend(rows);
+    dims.extend(columns);
+    Some(dims)
 }
 
 pub(super) fn det(node: &DetNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
@@ -30,6 +81,7 @@ pub(super) fn det(node: &DetNode, env: &Env, device: &Device) -> Result<Vec<Valu
             dims[dims.len() - 1]
         )));
     }
+    check_result(&dims[..dims.len() - 2], input.dtype(), device)?;
     let output = match input {
         DynTensor::R1(_) => return Err(TynxError::Shape("Det rank invariant".to_string())),
         DynTensor::R2(tensor) => {
@@ -63,13 +115,16 @@ pub(super) fn gemm(node: &GemmNode, env: &Env, device: &Device) -> Result<Vec<Va
     }
 
     validate_matrix_dims(&left.dims(), &right.dims())?;
+    let bias = optional_bias(&node.name, &node.inputs, env, device)?;
+    let (left, right) = (Value::Tensor(left), Value::Tensor(right));
+    check_product(&left, &right, bias.as_ref(), device)?;
+    let (left, right) = (left.into_tensor()?, right.into_tensor()?);
     let dtype = left.dtype();
     let mut output = left
         .matmul(right.cast(dtype))?
         .mul_scalar(node.config.alpha as f64);
 
-    if node.inputs.get(2).is_some_and(|input| !input.is_optional()) {
-        let bias = resolve::at(env, &node.name, &node.inputs, 2, device)?;
+    if let Some(bias) = bias {
         output = match bias {
             Value::Tensor(bias) => {
                 output.add_broadcast(bias.cast(dtype).mul_scalar(node.config.beta as f64))?
@@ -94,15 +149,12 @@ pub(super) fn linear(node: &LinearNode, env: &Env, device: &Device) -> Result<Ve
     }
 
     let dtype = input.dtype();
-    let mut output = matmul_values(
-        Value::Tensor(input),
-        Value::Tensor(weight.cast(dtype)),
-        device,
-    )?
-    .into_tensor()?;
+    let bias = optional_bias(&node.name, &node.inputs, env, device)?;
+    let (input, weight) = (Value::Tensor(input), Value::Tensor(weight.cast(dtype)));
+    check_product(&input, &weight, bias.as_ref(), device)?;
+    let mut output = matmul_values(input, weight, device)?.into_tensor()?;
 
-    if node.inputs.get(2).is_some_and(|input| !input.is_optional()) {
-        let bias = resolve::at(env, &node.name, &node.inputs, 2, device)?;
+    if let Some(bias) = bias {
         output = match bias {
             Value::Tensor(bias) => output.add_broadcast(bias.cast(dtype))?,
             Value::Scalar(bias) => output.add_scalar(bias.as_f64()),
@@ -115,6 +167,17 @@ pub(super) fn linear(node: &LinearNode, env: &Env, device: &Device) -> Result<Ve
     }
 
     Ok(vec![Value::Tensor(output)])
+}
+
+fn optional_bias(
+    node_name: &str,
+    inputs: &[Argument],
+    env: &Env,
+    device: &Device,
+) -> Result<Option<Value>> {
+    let bias = inputs.get(2).filter(|input| !input.is_optional());
+    bias.map(|_| resolve::at(env, node_name, inputs, 2, device))
+        .transpose()
 }
 
 pub(super) fn matmul_integer(
@@ -132,12 +195,10 @@ pub(super) fn matmul_integer(
     let right_zero = optional_zero_point(node, env, device, 3)?;
     let left = subtract_zero_point(left, left_zero, 2)?;
     let right = subtract_zero_point(right, right_zero, 1)?;
+    let (left, right) = (Value::Int(left), Value::Int(right));
+    check_product(&left, &right, None, device)?;
 
-    Ok(vec![matmul_values(
-        Value::Int(left),
-        Value::Int(right),
-        device,
-    )?])
+    Ok(vec![matmul_values(left, right, device)?])
 }
 
 enum MatMulZeroPoint {

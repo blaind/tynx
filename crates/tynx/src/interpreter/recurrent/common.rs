@@ -2,7 +2,7 @@ use burn::tensor::{DType, Device, Tensor, TensorData};
 use onnx_ir::ir::Argument;
 
 use super::super::{Env, resolve};
-use crate::{DynTensor, Result, Scalar, TynxError, Value};
+use crate::{DynTensor, Result, Scalar, TynxError, Value, workspace::check_results};
 
 pub(super) fn required_rank3(
     env: &Env,
@@ -97,6 +97,20 @@ pub(super) fn sequence_lengths(
         })
         .collect::<Result<Vec<_>>>()
         .map(Some)
+}
+
+/// Refuse the outputs of a recurrent operator if they do not fit into the run.
+///
+/// These are the states of all steps, and the last ones of the hidden state and an LSTM's cell.
+pub(super) fn check_outputs(
+    outputs: usize,
+    states: [usize; 4],
+    dtype: DType,
+    device: &Device,
+) -> Result<()> {
+    let last = &states[1..];
+    let results = [(&states[..], dtype), (last, dtype), (last, dtype)];
+    check_results(&results[..outputs.min(results.len())], device)
 }
 
 pub(super) fn time_major(input: Tensor<3>, batch_first: bool) -> Tensor<3> {

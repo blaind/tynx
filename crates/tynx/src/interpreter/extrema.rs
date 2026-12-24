@@ -1,13 +1,13 @@
 //! ArgMax and ArgMin execution.
 
-use burn::tensor::Device;
+use burn::tensor::{DType, Device};
 use onnx_ir::{
     ir::Argument,
     node::{argmax::ArgMaxNode, argmin::ArgMinNode},
 };
 
 use super::{Env, resolve, shape};
-use crate::{Result, TynxError, Value};
+use crate::{Result, TynxError, Value, workspace::check_result};
 
 pub(super) fn argmax(node: &ArgMaxNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     arg_extreme(
@@ -60,6 +60,11 @@ fn arg_extreme(
         )));
     }
 
+    output_dims[axis] = 1;
+    if !keepdims {
+        output_dims.remove(axis);
+    }
+    check_result(&output_dims, DType::I64, device)?;
     let output = match input {
         Value::Tensor(tensor) => Value::Int(tensor.arg_extreme(axis, maximum, select_last)),
         Value::Int(tensor) => Value::Int(tensor.arg_extreme(axis, maximum, select_last)),
@@ -70,10 +75,6 @@ fn arg_extreme(
         }
     };
 
-    output_dims[axis] = 1;
-    if !keepdims {
-        output_dims.remove(axis);
-    }
     Ok(vec![shape::reshape_value(output, output_dims, device)?])
 }
 

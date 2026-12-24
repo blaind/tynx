@@ -181,16 +181,22 @@ impl RunOptions {
         self
     }
 
-    /// Fail the run with [`TynxError::WorkspaceLimit`] once the tensor values that it holds between
-    /// graph steps exceed `bytes`.
+    /// Fail the run with [`TynxError::WorkspaceLimit`] before the tensor values that it holds
+    /// between graph steps exceed `bytes`.
     ///
-    /// The count is taken after each node: the run's inputs and every node output that a later
-    /// node or the graph's outputs still need, at element count times element size. It leaves out
-    /// the model's prepared values and whatever a kernel allocates while it runs, and it counts a
-    /// view and its source separately. A graph with control flow keeps every value until the run
-    /// ends. Its bodies keep theirs until they end, and those count together with the values around
-    /// the body and with what a `Loop` or `Scan` has collected. The limit bounds what a run
-    /// retains, not its peak allocation.
+    /// The count is of the run's inputs and every node output that a later node or the graph's
+    /// outputs still need, at element count times element size. It leaves out the model's prepared
+    /// values, and it counts a view and its source separately. A graph with control flow keeps
+    /// every value until the run ends. Its bodies keep theirs until they end, and those count
+    /// together with the values around the body and with what a `Loop` or `Scan` has collected.
+    ///
+    /// A node fails before it computes a result that does not fit. Only `NonZero` has to read its
+    /// input first, because the size of its result depends on the data.
+    ///
+    /// The limit bounds what a run retains, not its peak allocation: the inputs of a node stay
+    /// until it has run, and what its operator allocates meanwhile does not count. A product, a
+    /// broadcast or a concatenation inside of an operator only fails if it exceeds the limit on
+    /// its own.
     #[must_use]
     pub fn with_workspace_limit(mut self, bytes: u64) -> Self {
         self.workspace_limit = Some(bytes);
@@ -900,6 +906,9 @@ async fn run_graph_prepared(
         }
 
         let dead_slots = &node_plan.dead_slots;
+        if let Some(workspace) = workspace.as_deref_mut() {
+            workspace.set_dying(dead_slots.iter().map(|id| plan.slot_names[id.0].as_str()));
+        }
         execute_and_insert(node, env, device, Some(bodies), workspace.as_deref()).await?;
 
         for (input_index, _) in &node_plan.unnamed_initializers {

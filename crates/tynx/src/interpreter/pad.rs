@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use burn::tensor::{Device, Slice};
 use onnx_ir::node::pad::{AxesInput, ConstantValueInput, PadInput, PadMode, PadNode};
 
-use super::{Env, resolve, shape};
+use super::{Env, resolve, results, shape};
 use crate::{DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value};
 
 pub(super) fn pad(node: &PadNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
@@ -13,6 +13,7 @@ pub(super) fn pad(node: &PadNode, env: &Env, device: &Device) -> Result<Vec<Valu
     let dims = shape::value_dims(&input);
     let pads = resolve_pads(node, env, device, dims.len())?;
     if pads.iter().all(|pair| *pair == (0, 0)) {
+        results::check_from(&input, &dims, device)?;
         return Ok(vec![input]);
     }
 
@@ -21,8 +22,8 @@ pub(super) fn pad(node: &PadNode, env: &Env, device: &Device) -> Result<Vec<Valu
             let fill = resolve_constant(node, env, device)?;
             constant_pad(input, &dims, &pads, fill, device)?
         }
-        PadMode::Reflect => nonconstant_pad(input, &pads, true)?,
-        PadMode::Edge => nonconstant_pad(input, &pads, false)?,
+        PadMode::Reflect => nonconstant_pad(input, &pads, true, device)?,
+        PadMode::Edge => nonconstant_pad(input, &pads, false, device)?,
     };
     Ok(vec![output])
 }
@@ -154,6 +155,7 @@ fn constant_pad(
         })
         .collect::<Result<Vec<_>>>()?;
     shape::check_output("Pad", &output_dims)?;
+    results::check_from(&input, &output_dims, device)?;
     let slices = dims
         .iter()
         .zip(pads)
@@ -195,13 +197,19 @@ fn scalar_i64(value: Scalar) -> Result<i64> {
     }
 }
 
-fn nonconstant_pad(input: Value, pads: &[(usize, usize)], reflect: bool) -> Result<Value> {
+fn nonconstant_pad(
+    input: Value,
+    pads: &[(usize, usize)],
+    reflect: bool,
+    device: &Device,
+) -> Result<Value> {
     let output_dims = shape::value_dims(&input)
         .iter()
         .zip(pads)
         .map(|(dim, (before, after))| dim.saturating_add(*before).saturating_add(*after))
         .collect::<Vec<_>>();
     shape::check_output("Pad", &output_dims)?;
+    results::check_from(&input, &output_dims, device)?;
     macro_rules! apply {
         ($tensor:expr, $kind:ident) => {{
             let mut tensor = $tensor;
@@ -291,7 +299,7 @@ mod tests {
             DynTensor::from_data(TensorData::new(vec![1.0_f32, 2.0], [2]), 1, &device).unwrap(),
         );
 
-        let output = nonconstant_pad(input, &[(2, 1)], false).unwrap();
+        let output = nonconstant_pad(input, &[(2, 1)], false, &device).unwrap();
         let Value::Tensor(output) = output else {
             panic!("expected float tensor")
         };

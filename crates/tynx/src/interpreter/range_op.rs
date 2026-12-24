@@ -4,7 +4,7 @@ use burn::tensor::{Device, TensorData};
 use onnx_ir::node::range::{RangeInput, RangeNode};
 
 use super::{Env, resolve, shape};
-use crate::{DynInt, DynTensor, Result, Scalar, TynxError, Value};
+use crate::{DynInt, DynTensor, Result, Scalar, TynxError, Value, workspace::check_result};
 
 pub(super) fn range(node: &RangeNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let start = input_value(&node.name, &node.inputs, &node.config.start, env, device)?;
@@ -21,6 +21,8 @@ pub(super) fn range(node: &RangeNode, env: &Env, device: &Device) -> Result<Vec<
         )));
     }
     shape::check_output("Range", &[count as usize])?;
+    let dtype = node.outputs[0].ty.elem_type();
+    check_result(&[count as usize], dtype, device)?;
 
     let mut values = Vec::new();
     let mut current = start;
@@ -33,7 +35,6 @@ pub(super) fn range(node: &RangeNode, env: &Env, device: &Device) -> Result<Vec<
         current += delta;
     }
 
-    let dtype = node.outputs[0].ty.elem_type();
     let length = values.len();
     let output = if dtype.is_float() {
         Value::Tensor(
