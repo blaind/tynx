@@ -43,7 +43,7 @@ needs CubeCL's WGSL compiler: SPIR-V kernels address buffers by device address,
 which an engine-allocated buffer does not carry, so builds that also enable
 `vulkan` reject adoption on Vulkan adapters that run SPIR-V. An engine that
 owns the device keeps its own error and device-lost callbacks; it should forward
-a device loss through `cubecl::wgpu::report_device_lost` so CubeCL's sync
+a device loss through `ExternalWgpuContext::report_device_lost` so CubeCL's sync
 points fail instead of waiting on a dead device. A failed allocation needs no
 report: only what depends on it fails, or every read if the device has no memory
 for the arguments of a kernel either. A browser tells of it too late for that, so

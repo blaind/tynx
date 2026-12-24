@@ -374,6 +374,17 @@ impl ExternalWgpuContext {
         self.capability.retire();
     }
 
+    /// Tell CubeCL that the engine's device is lost, so that no read returns what it never computed.
+    ///
+    /// wgpu tells only the handlers of the device's owner. Call this from the engine's device-lost
+    /// callback, and then [`Self::retire`]. Every read, every wait and every buffer that leaves
+    /// the device fails from then on, and nothing undoes that. So do not call it for an error after
+    /// which the device goes on: without memory for a tensor, reading that tensor and what was
+    /// computed from it fails by itself.
+    pub fn report_device_lost(&self, reason: impl Into<String>) {
+        cubecl::wgpu::report_device_lost(&self.runtime_device, reason);
+    }
+
     /// Return the inference device backed by the shared engine context.
     pub fn device(&self) -> Device {
         self.device.clone()
@@ -1623,6 +1634,22 @@ mod tests {
             .to_string();
 
         assert!(error.contains("out of device memory"), "{error}");
+    }
+
+    #[test]
+    fn nothing_leaves_a_device_after_its_engine_reported_it_lost() {
+        let Some(setup) = executing_setup() else {
+            return skip("lost engine device test", "no executing WGPU adapter");
+        };
+        let context =
+            ExternalWgpuContext::from_wgpu_setup(setup, RuntimeOptions::default()).unwrap();
+        let tensor = DynTensor::full(&[4], 1.0, &context.device(), DType::F32).unwrap();
+        assert!(tensor.clone().try_into_data().is_ok());
+
+        context.report_device_lost("the driver was reset");
+
+        let error = tensor.try_into_data().unwrap_err().to_string();
+        assert!(error.contains("the driver was reset"), "{error}");
     }
 
     #[cfg(feature = "training")]
