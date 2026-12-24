@@ -187,9 +187,11 @@ macro_rules! copy_rank {
         let written = destination.handle.clone();
         cubecl::std::tensor::copy_into(&client, source.binding(), destination.binding(), $element);
         // CubeCL skips a copy whose source was never computed, and keeps the reason with the
-        // destination. This asks for it without waiting for the device.
+        // destination. This asks for it without waiting for the device. Unlike a check it encodes
+        // the queued copy first, which finds out whether there is memory for its arguments.
         client
-            .check([&written])
+            .get_resource::<WgpuServer<AutoCompiler>>(written)
+            .map(drop)
             .map_err(|error| external_error(format!("nothing was copied: {error}")))
     }};
 }
@@ -1218,6 +1220,25 @@ mod tests {
         })
     }
 
+    /// Take the device's memory, until there is none for the arguments of a kernel. `None` if it
+    /// gets more than 2 GiB.
+    fn fill(device: &wgpu::Device) -> Option<Vec<wgpu::Buffer>> {
+        let mut taken = Vec::new();
+        let mut left: u64 = 2 << 30;
+        for size in [16 << 20, 1 << 20, 32 << 10] {
+            loop {
+                left = left.checked_sub(size)?;
+                let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                let buffer = storage_buffer(device, size);
+                if pollster::block_on(scope.pop()).is_some() {
+                    break;
+                }
+                taken.push(buffer);
+            }
+        }
+        Some(taken)
+    }
+
     /// `memory` is the part of the card that the device may use, in percent. The driver counts only
     /// this process, so nobody else misses it.
     fn executing_setup_within(memory: Option<u8>) -> Option<WgpuSetup> {
@@ -1574,6 +1595,34 @@ mod tests {
         runtime_client(&context.runtime_device)
             .memory_cleanup()
             .unwrap();
+    }
+
+    /// A copy is a kernel, and there may be no memory for its arguments.
+    #[test]
+    fn reports_a_copy_that_a_full_device_lost() {
+        let test = "lost copy test";
+        let Some(setup) = executing_setup_within(Some(2)) else {
+            return skip(test, "no executing WGPU adapter");
+        };
+        let device = setup.device.clone();
+        let context =
+            ExternalWgpuContext::from_wgpu_setup(setup, RuntimeOptions::default()).unwrap();
+        let destination = context
+            .adopt_f32_write(writable_descriptor(&context, storage_buffer(&device, 256)))
+            .unwrap();
+        let data = crate::TensorData::new(vec![1.5_f32, -2.0, 3.25, 8.0], [4]);
+        let source = DynTensor::from_data(data, 1, &context.device()).unwrap();
+        assert!(source.clone().try_into_data().is_ok());
+        let Some(_taken) = fill(&device) else {
+            return skip(test, "the driver has no memory budget");
+        };
+
+        let error = context
+            .copy_f32_into(source, destination)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("out of device memory"), "{error}");
     }
 
     #[cfg(feature = "training")]
