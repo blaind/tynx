@@ -1894,3 +1894,37 @@ def test_power_with_an_infinite_exponent_matches_pytorch() -> None:
 
     assert (base ** float("inf")).tolist() == [0.0, 1.0, math.inf]
     assert (base ** float("-inf")).tolist() == [math.inf, 1.0, 0.0]
+
+
+@pytest.mark.parametrize("shape", [(3, 0), (0, 3), (1, 0, 1)])
+def test_shape_operations_keep_a_zero_length_dimension(shape: tuple[int, ...]) -> None:
+    empty = tynx.zeros(*shape)
+
+    assert empty.reshape(-1).shape == (0,)
+    assert empty.flatten().shape == (0,)
+    assert empty.unsqueeze(0).shape == (1, *shape)
+    assert empty[None].shape == (1, *shape)
+    assert empty.expand(2, *shape).shape == (2, *shape)
+    assert tynx.stack([empty, empty]).shape == (2, *shape)
+    assert tynx.roll(empty, 1).shape == shape
+    assert empty.long().unsqueeze(-1).shape == (*shape, 1)
+    assert (empty > 0.0).reshape(-1).shape == (0,)
+
+
+def test_reductions_and_rows_of_a_zero_length_dimension() -> None:
+    empty = tynx.zeros(3, 0)
+
+    assert empty.sum(0).shape == (0,)
+    assert empty.sum(1).tolist() == [0.0, 0.0, 0.0]
+    assert empty[0].shape == (0,)
+    assert empty[-1].shape == (0,)
+
+
+def test_gradients_pass_a_zero_length_reshape() -> None:
+    weight = tynx.Tensor([2.0], requires_grad=True)
+    empty = tynx.zeros(2, 0) * weight
+
+    (empty.reshape(-1).sum() + (weight * 3.0).sum()).backward()
+
+    assert weight.grad is not None
+    assert weight.grad.tolist() == [3.0]

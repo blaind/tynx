@@ -1553,6 +1553,11 @@ impl DynTensor {
 
     /// Reshape the tensor while preserving its elements and dtype.
     pub fn reshape(self, dims: Vec<usize>) -> Result<Self> {
+        // Burn reads a zero in the wanted shape as "keep this dimension".
+        if dims.contains(&0) {
+            check_reshape(&self.dims(), &dims)?;
+            return Self::empty(&dims, &self.device(), self.dtype());
+        }
         Ok(match self {
             Self::R1(tensor) => reshape_dyn!(tensor, dims, DynTensor),
             Self::R2(tensor) => reshape_dyn!(tensor, dims, DynTensor),
@@ -1797,6 +1802,13 @@ impl DynTensor {
                 from: current,
                 to: target,
             });
+        }
+        // Burn's unsqueeze reshapes, and its reshape cannot take an empty dimension.
+        let dims = self.dims();
+        if dims.contains(&0) {
+            let mut shape = vec![1; target - current];
+            shape.extend(dims);
+            return self.reshape(shape);
         }
 
         Ok(match (self, target) {
@@ -2646,6 +2658,11 @@ impl DynInt {
 
     /// Reshape the tensor while preserving its elements and dtype.
     pub fn reshape(self, dims: Vec<usize>) -> Result<Self> {
+        // Burn reads a zero in the wanted shape as "keep this dimension".
+        if dims.contains(&0) {
+            check_reshape(&self.dims(), &dims)?;
+            return Self::empty(&dims, &self.device(), self.dtype());
+        }
         Ok(match self {
             Self::R1(tensor) => reshape_dyn!(tensor, dims, DynInt),
             Self::R2(tensor) => reshape_dyn!(tensor, dims, DynInt),
@@ -2970,6 +2987,13 @@ impl DynInt {
                 from: current,
                 to: target,
             });
+        }
+        // Burn's unsqueeze reshapes, and its reshape cannot take an empty dimension.
+        let dims = self.dims();
+        if dims.contains(&0) {
+            let mut shape = vec![1; target - current];
+            shape.extend(dims);
+            return self.reshape(shape);
         }
 
         Ok(match (self, target) {
@@ -3520,6 +3544,11 @@ impl DynBool {
 
     /// Reshape the tensor while preserving its elements and dtype.
     pub fn reshape(self, dims: Vec<usize>) -> Result<Self> {
+        // Burn reads a zero in the wanted shape as "keep this dimension".
+        if dims.contains(&0) {
+            check_reshape(&self.dims(), &dims)?;
+            return Self::empty(&dims, &self.device());
+        }
         Ok(match self {
             Self::R1(tensor) => reshape_dyn!(tensor, dims, DynBool),
             Self::R2(tensor) => reshape_dyn!(tensor, dims, DynBool),
@@ -3677,6 +3706,13 @@ impl DynBool {
                 from: current,
                 to: target,
             });
+        }
+        // Burn's unsqueeze reshapes, and its reshape cannot take an empty dimension.
+        let dims = self.dims();
+        if dims.contains(&0) {
+            let mut shape = vec![1; target - current];
+            shape.extend(dims);
+            return self.reshape(shape);
         }
 
         Ok(match (self, target) {
