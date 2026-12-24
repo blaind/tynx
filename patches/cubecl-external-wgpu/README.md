@@ -1,17 +1,18 @@
 # CubeCL external WGPU patch series
 
-These eight patches are the reviewable source record for the CubeCL changes Tynx's
+These nine patches are the reviewable source record for the CubeCL changes Tynx's
 `external-wgpu` adapter needs: registering a buffer another wgpu user allocated
 as a CubeCL handle that operations never write their output over, releasing
 unused registrations without emptying CubeCL's own memory pools and reporting
-how many went back and how many remain, and leaving the error and device-lost
-callbacks of a device CubeCL did not create to its owner. Applied in lexical
-order to CubeCL `v0.11.4` (`d092bd99`), they produce the tree of the
-`feat/external-wgpu-buffers-0.11` branch of
-[blaind/cubecl](https://github.com/blaind/cubecl) at `75695c53`:
+how many went back and how many remain, leaving the error and device-lost
+callbacks of a device CubeCL did not create to its owner, and failing every
+read of what depends on an allocation the device had no memory for. Applied in
+lexical order to CubeCL `v0.11.4` (`d092bd99`), they produce the tree of the
+`fix/failed-allocations` branch of
+[blaind/cubecl](https://github.com/blaind/cubecl) at `c1d95f8e`:
 
 ```text
-afaab132fa2f232437a7e40f85be0f10c1d34799
+ab10320430fc2ace5d45ecfda3f93d8eac01dbf9
 ```
 
 Tynx builds do not apply these files. The workspace `[patch.crates-io]` table
@@ -42,9 +43,12 @@ needs CubeCL's WGSL compiler: SPIR-V kernels address buffers by device address,
 which an engine-allocated buffer does not carry, so builds that also enable
 `vulkan` reject adoption on Vulkan adapters that run SPIR-V. An engine that
 owns the device keeps its own error and device-lost callbacks; it should forward
-a device loss through `cubecl::wgpu::report_device_lost` so CubeCL's sync points
-fail instead of waiting on a dead device. On wasm the engine's WebGPU device
-must enable `timestamp-query`: without it CubeCL times kernels on the host,
+a device loss through `cubecl::wgpu::report_device_lost` so CubeCL's sync
+points fail instead of waiting on a dead device. A failed allocation needs no
+report: only what depends on it fails, or every read if the device has no memory
+for the arguments of a kernel either. A browser tells of it too late for that, so
+there the engine has to watch its error handler. On wasm the engine's WebGPU
+device must enable `timestamp-query`: without it CubeCL times kernels on the host,
 which panics in a browser, so Tynx refuses the device at context creation.
 Bevy 0.20's default `WgpuSettings` (`WgpuSettingsPriority::Functionality`, no
 `disabled_features`) requests every feature the adapter offers, so a default
