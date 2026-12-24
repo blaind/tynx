@@ -182,6 +182,8 @@ mod probe {
 /// containers, CI). This asks wgpu for the same adapter once per process and falls back to the
 /// Flex CPU device with a warning instead of crashing.
 pub fn default_device() -> burn::tensor::Device {
+    #[cfg(feature = "guess")]
+    crate::kernels::register_guesses();
     #[cfg(all(
         any(feature = "wgpu", feature = "vulkan"),
         feature = "flex",

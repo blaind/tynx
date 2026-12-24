@@ -6481,6 +6481,7 @@ dependencies = [
  "burn-std",
  "cubecl",
  "cubecl-runtime",
+ "cubek-matmul",
  "getrandom 0.4.3",
  "half",
  "log",

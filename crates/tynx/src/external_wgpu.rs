@@ -337,6 +337,7 @@ impl ExternalWgpuContext {
                 "CubeCL could not register the engine device: {error}"
             ))
         })?;
+        crate::kernels::register_guesses();
         let client = runtime_client(&runtime_device);
         let properties = client.properties();
         // CubeCL registers external views at its own memory alignment, which can exceed the
@@ -1441,6 +1442,33 @@ mod tests {
         let context =
             ExternalWgpuContext::from_wgpu_setup(setup, RuntimeOptions::default()).unwrap();
         Some((context, buffer, queue))
+    }
+
+    /// Untuned work guesses its kernels, and the fallback of Burn for a sum adds up all values one
+    /// after the other. A 32-bit float cannot count on from 16,777,216, so the ones would be lost.
+    #[test]
+    fn a_long_sum_without_tuning_keeps_its_digits() {
+        let Some(setup) = executing_setup() else {
+            return skip("untuned sum test", "no executing WGPU adapter");
+        };
+        let context =
+            ExternalWgpuContext::from_wgpu_setup(setup, RuntimeOptions::default()).unwrap();
+        let mut values = vec![1.0_f32; 1 << 16];
+        values[0] = 16_777_216.0;
+        let data = crate::TensorData::new(values, [1 << 16]);
+        let sums = StreamId::current().untuned().executes(|| {
+            let values = DynTensor::from_data(data, 1, &context.device()).unwrap();
+            [
+                values.clone().sum_dims(&[0]),
+                values.mean_dims(&[0]).mul_scalar(65_536.0),
+            ]
+            .map(|sum| sum.into_data().iter::<f32>().next().unwrap())
+        });
+
+        for sum in sums {
+            let missing = 16_777_216 + (1 << 16) - 1 - sum as i64;
+            assert!(missing.abs() < 100, "{missing} are missing");
+        }
     }
 
     #[test]

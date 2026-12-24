@@ -8,6 +8,8 @@ mod external_wgpu;
 mod host;
 mod initializer;
 mod interpreter;
+#[cfg(feature = "guess")]
+mod kernels;
 mod session;
 #[cfg(any(target_family = "wasm", test))]
 mod sums;
