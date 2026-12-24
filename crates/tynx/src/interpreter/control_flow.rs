@@ -11,6 +11,7 @@ use crate::{
     DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value, host,
     initializer::is_env_key,
     session::{BodyValues, run_graph},
+    workspace::{Workspace, value_bytes},
 };
 
 pub(super) async fn if_node(
@@ -18,6 +19,7 @@ pub(super) async fn if_node(
     env: &Env,
     device: &Device,
     bodies: Option<&BodyValues>,
+    workspace: Option<&Workspace>,
 ) -> Result<Vec<Value>> {
     let condition =
         host::step(|| condition(resolve::setting(env, &node.name, &node.inputs, 0, device)?))
@@ -36,7 +38,8 @@ pub(super) async fn if_node(
         &node.config.scope_ref_names,
         device,
     )?;
-    run_graph(branch, &mut branch_env, device, bodies).await?;
+    let workspace = workspace.map(|outer| outer.of_body(0));
+    run_graph(branch, &mut branch_env, device, bodies, workspace).await?;
     graph_outputs(branch, &branch_env)
 }
 
@@ -45,6 +48,7 @@ pub(super) async fn loop_node(
     env: &Env,
     device: &Device,
     bodies: Option<&BodyValues>,
+    workspace: Option<&Workspace>,
 ) -> Result<Vec<Value>> {
     let body = &node.config.body;
     if body.inputs.len() < 2 {
@@ -72,6 +76,9 @@ pub(super) async fn loop_node(
         .collect::<Result<Vec<_>>>()?;
     let mut scans = vec![Vec::new(); scan_count];
     let mut iteration = 0_i64;
+    // The first iteration gets values of the graph around it, which count there.
+    let mut carried_bytes = 0;
+    let mut collected_bytes = 0;
 
     while keep_going && max_trip.is_none_or(|limit| iteration < limit) {
         if iteration >= 1_000_000 {
@@ -99,7 +106,8 @@ pub(super) async fn loop_node(
         for (input, value) in body.inputs[2..].iter().zip(&carried) {
             inner_env.insert(input.name.clone(), value.clone());
         }
-        run_graph(body, &mut inner_env, device, bodies).await?;
+        let inside = workspace.map(|outer| outer.of_body(carried_bytes + collected_bytes));
+        run_graph(body, &mut inner_env, device, bodies, inside).await?;
 
         keep_going = host::step(|| condition(output(&inner_env, &body.outputs[0])?)).await?;
         for (index, value) in carried.iter_mut().enumerate() {
@@ -110,6 +118,10 @@ pub(super) async fn loop_node(
                 &inner_env,
                 &body.outputs[1 + carried_count + index],
             )?);
+        }
+        if workspace.is_some() {
+            carried_bytes = held_bytes(&carried);
+            collected_bytes += last_bytes(&scans);
         }
         iteration += 1;
     }
@@ -126,6 +138,7 @@ pub(super) async fn scan(
     env: &Env,
     device: &Device,
     bodies: Option<&BodyValues>,
+    workspace: Option<&Workspace>,
 ) -> Result<Vec<Value>> {
     let config = &node.config;
     let body = &config.body;
@@ -171,6 +184,7 @@ pub(super) async fn scan(
             leading,
             device,
             bodies,
+            workspace,
         )
         .await;
     }
@@ -183,6 +197,7 @@ pub(super) async fn scan(
             TynxError::Shape("Scan has no batched state or sequence input".to_string())
         })?;
     let mut batched_outputs = vec![Vec::new(); body.outputs.len()];
+    let mut collected_bytes = 0;
     for batch_index in 0..batch {
         let batch_state = host::step(|| {
             state
@@ -198,6 +213,8 @@ pub(super) async fn scan(
                 .collect::<Result<Vec<_>>>()
         })
         .await?;
+        let batch_bytes = held_bytes(&batch_state) + held_bytes(&batch_sequences);
+        let batch_workspace = workspace.map(|outer| outer.of_body(collected_bytes + batch_bytes));
         let outputs = scan_core(
             node,
             env,
@@ -207,8 +224,10 @@ pub(super) async fn scan(
             leading,
             device,
             bodies,
+            batch_workspace.as_ref(),
         )
         .await?;
+        collected_bytes += held_bytes(&outputs);
         for (values, value) in batched_outputs.iter_mut().zip(outputs) {
             values.push(value);
         }
@@ -230,6 +249,7 @@ async fn scan_core(
     leading: usize,
     device: &Device,
     bodies: Option<&BodyValues>,
+    workspace: Option<&Workspace>,
 ) -> Result<Vec<Value>> {
     let config = &node.config;
     let body = &config.body;
@@ -254,7 +274,11 @@ async fn scan_core(
         }
     }
 
+    // The first iteration gets values of the graph around it, which count there.
+    let mut state_bytes = 0;
+    let mut collected_bytes = 0;
     for iteration in 0..iterations {
+        let mut inside = workspace.map(|outer| outer.of_body(state_bytes + collected_bytes));
         let mut inner_env = body_env(env);
         bind_scope(
             env,
@@ -275,14 +299,22 @@ async fn scan_core(
             };
             let element =
                 host::step(|| scan_element(sequence, axes[index], sequence_index, device)).await?;
-            inner_env.insert(body.inputs[state_count + index].name.clone(), element);
+            let name = &body.inputs[state_count + index].name;
+            if let Some(inside) = &mut inside {
+                inside.insert(name, &element);
+            }
+            inner_env.insert(name.clone(), element);
         }
-        run_graph(body, &mut inner_env, device, bodies).await?;
+        run_graph(body, &mut inner_env, device, bodies, inside).await?;
         for (index, value) in state.iter_mut().enumerate() {
             *value = output(&inner_env, &body.outputs[index])?;
         }
         for (index, values) in outputs.iter_mut().enumerate() {
             values.push(output(&inner_env, &body.outputs[state_count + index])?);
+        }
+        if workspace.is_some() {
+            state_bytes = held_bytes(&state);
+            collected_bytes += last_bytes(&outputs);
         }
     }
 
@@ -401,6 +433,15 @@ fn output(env: &Env, argument: &Argument) -> Result<Value> {
     env.get(&argument.name)
         .cloned()
         .ok_or_else(|| TynxError::MissingValue(argument.name.clone()))
+}
+
+fn held_bytes(values: &[Value]) -> u64 {
+    values.iter().map(value_bytes).sum()
+}
+
+fn last_bytes(collected: &[Vec<Value>]) -> u64 {
+    let last = collected.iter().filter_map(|values| values.last());
+    last.map(value_bytes).sum()
 }
 
 fn scan_element(value: &Value, axis: usize, index: usize, device: &Device) -> Result<Value> {
