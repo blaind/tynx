@@ -2122,6 +2122,11 @@ impl DynTensor {
 
     /// Raise every element to a floating-point scalar exponent.
     pub fn powf_scalar(self, exponent: f64) -> Self {
+        // Burn looks for an integer in a scalar exponent and panics on an infinite one.
+        if exponent.is_infinite() {
+            let exponent = self.clone().full_like(exponent);
+            return zip_float!(self, exponent, |base, exponent| base.powf(exponent));
+        }
         map_float!(self, |tensor| tensor.powf_scalar(exponent))
     }
 

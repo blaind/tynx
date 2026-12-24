@@ -1886,3 +1886,11 @@ def test_invalid_model_raises_value_error(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="failed to parse"):
         tynx.Session(invalid_model)
+
+
+
+def test_power_with_an_infinite_exponent_matches_pytorch() -> None:
+    base = tynx.Tensor([0.5, 1.0, 2.0])
+
+    assert (base ** float("inf")).tolist() == [0.0, 1.0, math.inf]
+    assert (base ** float("-inf")).tolist() == [math.inf, 1.0, 0.0]
