@@ -2,7 +2,7 @@
 
 import math
 import random
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Literal
 
@@ -1965,3 +1965,22 @@ def test_maximum_and_minimum_return_nan_from_either_operand() -> None:
     for _ in range(2):
         replayed = compiled(left, right).tolist()
         assert math.isnan(replayed[0]) and math.isnan(replayed[1]) and replayed[2] == 3.0
+
+
+def test_no_grad_decorator_covers_a_generator_body() -> None:
+    @tynx.no_grad()
+    def doubled(value: tynx.Tensor) -> "Generator[bool, tynx.Tensor, str]":
+        received = yield (value * 2.0).requires_grad
+        yield (received * 2.0).requires_grad
+        return "done"
+
+    leaf = tynx.Tensor([1.0], requires_grad=True)
+    generator = doubled(leaf)
+
+    assert next(generator) is False
+    assert (leaf * 2.0).requires_grad
+    assert generator.send(leaf) is False
+    with pytest.raises(StopIteration, match="done"):
+        next(generator)
+    assert doubled.__name__ == "doubled"
+    assert tynx.is_grad_enabled()
