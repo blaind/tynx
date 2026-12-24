@@ -143,6 +143,30 @@ pub(crate) fn broadcast_shape(left: &[usize], right: &[usize]) -> Result<Vec<usi
 /// The number type of booleans on a device that has bytes. Others need four times as much.
 const SMALLEST_BOOL: DType = DType::Bool(BoolStore::Native);
 
+/// Truncate floats to 64-bit integers.
+///
+/// Burn converts through the device's default integer type, which saturates at 32 bits, so the
+/// value is converted in three parts of at most 21 bits. Every step is exact in the float type.
+/// A value beyond the 64-bit range becomes the nearest integer the float type can hold.
+fn wide_int<const D: usize>(tensor: Tensor<D>) -> Tensor<D, Int> {
+    const HIGH: f64 = 4_398_046_511_104.0;
+    const MIDDLE: f64 = 2_097_152.0;
+    let float = tensor.dtype();
+    let largest = if float == DType::F64 {
+        9_223_372_036_854_774_784.0
+    } else {
+        9_223_371_487_098_961_920.0
+    };
+    let value = tensor.clamp(-9_223_372_036_854_775_808.0, largest);
+    let high = value.clone().div_scalar(HIGH).int();
+    let rest = value - high.clone().float().cast(float).mul_scalar(HIGH);
+    let middle = rest.clone().div_scalar(MIDDLE).int();
+    let low = (rest - middle.clone().float().cast(float).mul_scalar(MIDDLE)).int();
+    high.cast(DType::I64).mul_scalar(HIGH as i64)
+        + middle.cast(DType::I64).mul_scalar(MIDDLE as i64)
+        + low.cast(DType::I64)
+}
+
 /// Refuse a reshape that changes the number of elements, on which Burn panics.
 fn check_reshape(from: &[usize], to: &[usize]) -> Result<()> {
     let elements = |dims: &[usize]| {
@@ -1578,6 +1602,11 @@ impl DynTensor {
 
     /// Reshape the tensor while preserving its elements and dtype.
     pub fn reshape(self, dims: Vec<usize>) -> Result<Self> {
+        // Burn reads a zero in the wanted shape as "keep this dimension".
+        if dims.contains(&0) {
+            check_reshape(&self.dims(), &dims)?;
+            return Self::empty(&dims, &self.device(), self.dtype());
+        }
         Ok(match self {
             Self::R1(tensor) => reshape_dyn!(tensor, dims, DynTensor),
             Self::R2(tensor) => reshape_dyn!(tensor, dims, DynTensor),
@@ -1823,6 +1852,13 @@ impl DynTensor {
                 to: target,
             });
         }
+        // Burn's unsqueeze reshapes, and its reshape cannot take an empty dimension.
+        let dims = self.dims();
+        if dims.contains(&0) {
+            let mut shape = vec![1; target - current];
+            shape.extend(dims);
+            return self.reshape(shape);
+        }
 
         Ok(match (self, target) {
             (Self::R1(tensor), 2) => Self::R2(tensor.unsqueeze()),
@@ -1895,6 +1931,21 @@ impl DynTensor {
     pub fn min_broadcast(self, other: Self) -> Result<Self> {
         let (left, right) = Self::broadcast_pair(self, other)?;
         Ok(zip_float!(left, right, |left, right| left.min_pair(right)))
+    }
+
+    /// Take the element-wise maximum, returning NaN where either operand is NaN.
+    pub fn max_broadcast_nan(self, other: Self) -> Result<Self> {
+        // Burn's pair keeps the left operand when the right one is NaN.
+        let right_nan = other.clone().is_nan();
+        let extreme = self.max_broadcast(other.clone())?;
+        Self::where_select(right_nan, other, extreme)
+    }
+
+    /// Take the element-wise minimum, returning NaN where either operand is NaN.
+    pub fn min_broadcast_nan(self, other: Self) -> Result<Self> {
+        let right_nan = other.clone().is_nan();
+        let extreme = self.min_broadcast(other.clone())?;
+        Self::where_select(right_nan, other, extreme)
     }
 
     /// Divide every element by a scalar.
@@ -2147,6 +2198,11 @@ impl DynTensor {
 
     /// Raise every element to a floating-point scalar exponent.
     pub fn powf_scalar(self, exponent: f64) -> Self {
+        // Burn looks for an integer in a scalar exponent and panics on an infinite one.
+        if exponent.is_infinite() {
+            let exponent = self.clone().full_like(exponent);
+            return zip_float!(self, exponent, |base, exponent| base.powf(exponent));
+        }
         map_float!(self, |tensor| tensor.powf_scalar(exponent))
     }
 
@@ -2176,6 +2232,16 @@ impl DynTensor {
     /// Convert the tensor to an integer tensor with an explicit dtype.
     pub fn to_int(self, dtype: DType) -> DynInt {
         let dtype = stored_dtype(dtype, &self.device());
+        if dtype == DType::I64 && matches!(self.dtype(), DType::F32 | DType::F64) {
+            return match self {
+                Self::R1(tensor) => DynInt::R1(wide_int(tensor)),
+                Self::R2(tensor) => DynInt::R2(wide_int(tensor)),
+                Self::R3(tensor) => DynInt::R3(wide_int(tensor)),
+                Self::R4(tensor) => DynInt::R4(wide_int(tensor)),
+                Self::R5(tensor) => DynInt::R5(wide_int(tensor)),
+                Self::R6(tensor) => DynInt::R6(wide_int(tensor)),
+            };
+        }
         match self {
             Self::R1(tensor) => DynInt::R1(tensor.int().cast(dtype)),
             Self::R2(tensor) => DynInt::R2(tensor.int().cast(dtype)),
@@ -2447,11 +2513,18 @@ impl DynTensor {
 
     /// Apply softmax along one dimension.
     pub fn softmax(self, dim: usize) -> Self {
+        // Burn takes a maximum along the dimension, which it cannot do over no elements.
+        if self.dims()[dim] == 0 {
+            return self;
+        }
         map_float!(self, |tensor| activation::softmax(tensor, dim))
     }
 
     /// Apply log-softmax along one dimension.
     pub fn log_softmax(self, dim: usize) -> Self {
+        if self.dims()[dim] == 0 {
+            return self;
+        }
         map_float!(self, |tensor| activation::log_softmax(tensor, dim))
     }
 
@@ -2666,6 +2739,11 @@ impl DynInt {
 
     /// Reshape the tensor while preserving its elements and dtype.
     pub fn reshape(self, dims: Vec<usize>) -> Result<Self> {
+        // Burn reads a zero in the wanted shape as "keep this dimension".
+        if dims.contains(&0) {
+            check_reshape(&self.dims(), &dims)?;
+            return Self::empty(&dims, &self.device(), self.dtype());
+        }
         Ok(match self {
             Self::R1(tensor) => reshape_dyn!(tensor, dims, DynInt),
             Self::R2(tensor) => reshape_dyn!(tensor, dims, DynInt),
@@ -2990,6 +3068,13 @@ impl DynInt {
                 from: current,
                 to: target,
             });
+        }
+        // Burn's unsqueeze reshapes, and its reshape cannot take an empty dimension.
+        let dims = self.dims();
+        if dims.contains(&0) {
+            let mut shape = vec![1; target - current];
+            shape.extend(dims);
+            return self.reshape(shape);
         }
 
         Ok(match (self, target) {
@@ -3540,6 +3625,11 @@ impl DynBool {
 
     /// Reshape the tensor while preserving its elements and dtype.
     pub fn reshape(self, dims: Vec<usize>) -> Result<Self> {
+        // Burn reads a zero in the wanted shape as "keep this dimension".
+        if dims.contains(&0) {
+            check_reshape(&self.dims(), &dims)?;
+            return Self::empty(&dims, &self.device());
+        }
         Ok(match self {
             Self::R1(tensor) => reshape_dyn!(tensor, dims, DynBool),
             Self::R2(tensor) => reshape_dyn!(tensor, dims, DynBool),
@@ -3697,6 +3787,13 @@ impl DynBool {
                 from: current,
                 to: target,
             });
+        }
+        // Burn's unsqueeze reshapes, and its reshape cannot take an empty dimension.
+        let dims = self.dims();
+        if dims.contains(&0) {
+            let mut shape = vec![1; target - current];
+            shape.extend(dims);
+            return self.reshape(shape);
         }
 
         Ok(match (self, target) {

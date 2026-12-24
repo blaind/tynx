@@ -32,12 +32,12 @@ pub(super) fn reshape(args: &Bound<'_, PyTuple>, numel: usize) -> PyResult<Vec<u
                 ));
             }
             output.push(1);
-        } else if dim <= 0 {
+        } else if dim < 0 {
             return Err(PyValueError::new_err(format!(
-                "reshape dimensions must be positive or -1, got {dim}"
+                "reshape dimensions must be non-negative or -1, got {dim}"
             )));
         } else {
-            let dim = usize::try_from(dim).expect("positive shape dimension fits usize");
+            let dim = usize::try_from(dim).expect("non-negative shape dimension fits usize");
             known_product = known_product.checked_mul(dim).ok_or_else(|| {
                 PyValueError::new_err("reshape dimension product exceeds platform limits")
             })?;

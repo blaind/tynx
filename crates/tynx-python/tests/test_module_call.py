@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 import tynx
 
 
@@ -46,3 +47,13 @@ def test_module_call_preserves_autograd_across_arguments() -> None:
     assert right.grad is not None
     assert left.grad.tolist() == [2.0, 2.0]
     assert right.grad.tolist() == [3.0, 3.0]
+
+
+@pytest.mark.parametrize("shape", [(0, 3), (2, 0, 3)])
+def test_linear_of_an_empty_batch_is_empty(shape: tuple[int, ...]) -> None:
+    layer = tynx.nn.Linear(3, 2)
+
+    assert layer(tynx.zeros(*shape)).shape == (*shape[:-1], 2)
+    assert tynx.zeros(0, 3).reshape(0, 3).shape == (0, 3)
+    with pytest.raises(ValueError, match="cannot reshape a tensor with 0 elements"):
+        tynx.zeros(0, 3).reshape(-1, 0)

@@ -29,8 +29,8 @@ impl Extremum {
         right: DynTensor,
     ) -> tynx_core::Result<DynTensor> {
         match self {
-            Self::Minimum => left.min_broadcast(right),
-            Self::Maximum => left.max_broadcast(right),
+            Self::Minimum => left.min_broadcast_nan(right),
+            Self::Maximum => left.max_broadcast_nan(right),
         }
     }
 

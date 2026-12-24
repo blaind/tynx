@@ -2,9 +2,9 @@
 
 import math
 import random
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 import numpy as np
 import pytest
@@ -1886,3 +1886,131 @@ def test_invalid_model_raises_value_error(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="failed to parse"):
         tynx.Session(invalid_model)
+
+
+def test_power_with_an_infinite_exponent_matches_pytorch() -> None:
+    base = tynx.Tensor([0.5, 1.0, 2.0])
+
+    assert (base ** float("inf")).tolist() == [0.0, 1.0, math.inf]
+    assert (base ** float("-inf")).tolist() == [math.inf, 1.0, 0.0]
+
+
+@pytest.mark.parametrize("shape", [(3, 0), (0, 3), (1, 0, 1)])
+def test_shape_operations_keep_a_zero_length_dimension(shape: tuple[int, ...]) -> None:
+    empty = tynx.zeros(*shape)
+
+    assert empty.reshape(-1).shape == (0,)
+    assert empty.flatten().shape == (0,)
+    assert empty.unsqueeze(0).shape == (1, *shape)
+    assert empty[None].shape == (1, *shape)
+    assert empty.expand(2, *shape).shape == (2, *shape)
+    assert tynx.stack([empty, empty]).shape == (2, *shape)
+    assert tynx.roll(empty, 1).shape == shape
+    assert empty.long().unsqueeze(-1).shape == (*shape, 1)
+    assert (empty > 0.0).reshape(-1).shape == (0,)
+
+
+def test_reductions_and_rows_of_a_zero_length_dimension() -> None:
+    empty = tynx.zeros(3, 0)
+
+    assert empty.sum(0).shape == (0,)
+    assert empty.sum(1).tolist() == [0.0, 0.0, 0.0]
+    assert empty[0].shape == (0,)
+    assert empty[-1].shape == (0,)
+
+
+def test_gradients_pass_a_zero_length_reshape() -> None:
+    weight = tynx.Tensor([2.0], requires_grad=True)
+    empty = tynx.zeros(2, 0) * weight
+
+    (empty.reshape(-1).sum() + (weight * 3.0).sum()).backward()
+
+    assert weight.grad is not None
+    assert weight.grad.tolist() == [3.0]
+
+
+def test_softmax_over_a_zero_length_dimension_is_empty() -> None:
+    empty = tynx.zeros(3, 0)
+
+    assert empty.softmax(-1).shape == (3, 0)
+    assert empty.log_softmax(1).shape == (3, 0)
+    assert tynx.zeros(0, 3).softmax(0).shape == (0, 3)
+
+
+def test_float_to_int64_keeps_the_64_bit_range() -> None:
+    values = tynx.Tensor([1e10, -1e10, 3e18, 2147483648.0, 2147483520.0, -0.7, 2.9])
+
+    expected = [10000000000, -10000000000, 2999999884200771584, 2147483648, 2147483520, 0, 2]
+    assert values.long().tolist() == expected
+    assert values.cast("int64").tolist() == expected
+    assert values.to("int64").tolist() == expected
+    assert tynx.Tensor([-9.3e18, 9.3e18, math.inf]).long().tolist() == [
+        -(2**63),
+        2**63 - 2**39,
+        2**63 - 2**39,
+    ]
+
+
+def test_maximum_and_minimum_return_nan_from_either_operand() -> None:
+    left = tynx.Tensor([math.nan, 1.0, 2.0])
+    right = tynx.Tensor([1.0, math.nan, 3.0])
+
+    def values(tensor: tynx.Tensor) -> list[float]:
+        return cast(list[float], tensor.tolist())
+
+    highest = values(tynx.maximum(left, right))
+    lowest = values(tynx.minimum(left, right))
+
+    assert math.isnan(highest[0]) and math.isnan(highest[1]) and highest[2] == 3.0
+    assert math.isnan(lowest[0]) and math.isnan(lowest[1]) and lowest[2] == 2.0
+    compiled = tynx.compile(lambda a, b: tynx.maximum(a, b), fullgraph=True)
+    for _ in range(2):
+        replayed = values(compiled(left, right))
+        assert math.isnan(replayed[0]) and math.isnan(replayed[1]) and replayed[2] == 3.0
+
+
+def test_no_grad_decorator_covers_a_generator_body() -> None:
+    @tynx.no_grad()
+    def doubled(value: tynx.Tensor) -> "Generator[bool, tynx.Tensor, str]":
+        received = yield (value * 2.0).requires_grad
+        yield (received * 2.0).requires_grad
+        return "done"
+
+    leaf = tynx.Tensor([1.0], requires_grad=True)
+    generator = doubled(leaf)
+
+    assert next(generator) is False
+    assert (leaf * 2.0).requires_grad
+    assert generator.send(leaf) is False
+    with pytest.raises(StopIteration, match="done"):
+        next(generator)
+    assert doubled.__name__ == "doubled"
+    assert tynx.is_grad_enabled()
+
+
+def test_no_grad_generator_passes_on_throw_and_close() -> None:
+    events: list[str] = []
+
+    @tynx.no_grad()
+    def guarded(value: tynx.Tensor) -> Generator[bool, None, None]:
+        try:
+            yield (value * 2.0).requires_grad
+        except KeyError:
+            events.append("thrown")
+            yield (value * 2.0).requires_grad
+        finally:
+            events.append(f"closed with gradients {tynx.is_grad_enabled()}")
+
+    leaf = tynx.Tensor([1.0], requires_grad=True)
+    generator = guarded(leaf)
+
+    assert next(generator) is False
+    assert generator.throw(KeyError("stop")) is False
+    generator.close()
+    assert events == ["thrown", "closed with gradients False"]
+    assert tynx.is_grad_enabled()
+
+    unhandled = guarded(leaf)
+    next(unhandled)
+    with pytest.raises(ValueError, match="passed through"):
+        unhandled.throw(ValueError("passed through"))
