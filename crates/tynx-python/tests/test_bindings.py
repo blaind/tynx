@@ -1936,3 +1936,17 @@ def test_softmax_over_a_zero_length_dimension_is_empty() -> None:
     assert empty.softmax(-1).shape == (3, 0)
     assert empty.log_softmax(1).shape == (3, 0)
     assert tynx.zeros(0, 3).softmax(0).shape == (0, 3)
+
+
+def test_float_to_int64_keeps_the_64_bit_range() -> None:
+    values = tynx.Tensor([1e10, -1e10, 3e18, 2147483648.0, 2147483520.0, -0.7, 2.9])
+
+    expected = [10000000000, -10000000000, 2999999884200771584, 2147483648, 2147483520, 0, 2]
+    assert values.long().tolist() == expected
+    assert values.cast("int64").tolist() == expected
+    assert values.to("int64").tolist() == expected
+    assert tynx.Tensor([-9.3e18, 9.3e18, math.inf]).long().tolist() == [
+        -(2**63),
+        2**63 - 2**39,
+        2**63 - 2**39,
+    ]

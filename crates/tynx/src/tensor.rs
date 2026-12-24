@@ -142,6 +142,30 @@ pub(crate) fn broadcast_shape(left: &[usize], right: &[usize]) -> Result<Vec<usi
 /// The number type of booleans on a device that has bytes. Others need four times as much.
 const SMALLEST_BOOL: DType = DType::Bool(BoolStore::Native);
 
+/// Truncate floats to 64-bit integers.
+///
+/// Burn converts through the device's default integer type, which saturates at 32 bits, so the
+/// value is converted in three parts of at most 21 bits. Every step is exact in the float type.
+/// A value beyond the 64-bit range becomes the nearest integer the float type can hold.
+fn wide_int<const D: usize>(tensor: Tensor<D>) -> Tensor<D, Int> {
+    const HIGH: f64 = 4_398_046_511_104.0;
+    const MIDDLE: f64 = 2_097_152.0;
+    let float = tensor.dtype();
+    let largest = if float == DType::F64 {
+        9_223_372_036_854_774_784.0
+    } else {
+        9_223_371_487_098_961_920.0
+    };
+    let value = tensor.clamp(-9_223_372_036_854_775_808.0, largest);
+    let high = value.clone().div_scalar(HIGH).int();
+    let rest = value - high.clone().float().cast(float).mul_scalar(HIGH);
+    let middle = rest.clone().div_scalar(MIDDLE).int();
+    let low = (rest - middle.clone().float().cast(float).mul_scalar(MIDDLE)).int();
+    high.cast(DType::I64).mul_scalar(HIGH as i64)
+        + middle.cast(DType::I64).mul_scalar(MIDDLE as i64)
+        + low.cast(DType::I64)
+}
+
 /// Refuse a reshape that changes the number of elements, on which Burn panics.
 fn check_reshape(from: &[usize], to: &[usize]) -> Result<()> {
     let elements = |dims: &[usize]| {
@@ -2168,6 +2192,16 @@ impl DynTensor {
     /// Convert the tensor to an integer tensor with an explicit dtype.
     pub fn to_int(self, dtype: DType) -> DynInt {
         let dtype = stored_dtype(dtype, &self.device());
+        if dtype == DType::I64 && matches!(self.dtype(), DType::F32 | DType::F64) {
+            return match self {
+                Self::R1(tensor) => DynInt::R1(wide_int(tensor)),
+                Self::R2(tensor) => DynInt::R2(wide_int(tensor)),
+                Self::R3(tensor) => DynInt::R3(wide_int(tensor)),
+                Self::R4(tensor) => DynInt::R4(wide_int(tensor)),
+                Self::R5(tensor) => DynInt::R5(wide_int(tensor)),
+                Self::R6(tensor) => DynInt::R6(wide_int(tensor)),
+            };
+        }
         match self {
             Self::R1(tensor) => DynInt::R1(tensor.int().cast(dtype)),
             Self::R2(tensor) => DynInt::R2(tensor.int().cast(dtype)),
