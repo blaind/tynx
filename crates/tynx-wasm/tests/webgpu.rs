@@ -126,6 +126,5 @@ async fn a_long_sum_keeps_its_digits() {
         .expect("run ReduceSum model");
 
     let missing = 16_777_216 + (1 << 16) - 1 - output[0] as i64;
-    // Only those that are added in one step with the large number: a row of 256
-    assert!(missing.abs() < 256, "{missing} are missing");
+    assert!(missing.abs() < 100, "{missing} are missing");
 }

@@ -20,9 +20,9 @@ use burn::tensor::{
 use burn_std::Reader;
 
 use crate::{
-    device::{is_host, supports_dtype},
+    device::{is_host, sums_on_one_thread, supports_dtype},
     error::{Result, TynxError},
-    host,
+    host, sums,
     workspace::{check_result, check_step, check_tensor},
 };
 
@@ -2045,9 +2045,8 @@ impl DynTensor {
     pub fn sum_dims(mut self, dims: &[usize]) -> Self {
         let input_dims = self.dims();
         if !input_dims.contains(&0) {
-            #[cfg(target_family = "wasm")]
-            if self.device() != Device::flex() {
-                return map_float!(self, |tensor| crate::sums::sum(tensor, dims));
+            if sums::is_long(&input_dims, dims) && sums_on_one_thread(&self.device()) {
+                return map_float!(self, |tensor| sums::sum_in_steps(tensor, dims));
             }
             return map_float!(self, |tensor| tensor.sum_dims(dims));
         }
@@ -2080,9 +2079,8 @@ impl DynTensor {
 
     /// Average elements along dimensions while retaining singleton dimensions.
     pub fn mean_dims(self, dims: &[usize]) -> Self {
-        #[cfg(target_family = "wasm")]
-        if self.device() != Device::flex() {
-            return map_float!(self, |tensor| crate::sums::mean(tensor, dims));
+        if sums::is_long(&self.dims(), dims) && sums_on_one_thread(&self.device()) {
+            return map_float!(self, |tensor| sums::mean_in_steps(tensor, dims));
         }
         map_float!(self, |tensor| tensor.mean_dims(dims))
     }

@@ -38,32 +38,39 @@ type FusedWgpu = Fusion<CubeBackend>;
 // fails the build against an older fork, which a downstream `[patch.crates-io]` table can select.
 const _: fn(&ManagedMemoryDescriptor) -> bool = ManagedMemoryDescriptor::is_external;
 
-/// Half-precision support of every engine device a context registered.
-///
-/// CubeCL derives its type support from the adapter, so Burn reports f16 for an engine device
-/// created without `SHADER_F16` even though its kernels cannot use half precision.
-static ENGINE_F16: Mutex<Vec<(Device, bool)>> = Mutex::new(Vec::new());
+/// What the kernels on an engine device can use, which depends on the features it was created with.
+#[derive(Clone, Copy)]
+pub(crate) struct EngineFeatures {
+    /// CubeCL derives its type support from the adapter, so Burn reports f16 for an engine device
+    /// created without `SHADER_F16` even though its kernels cannot use half precision.
+    pub(crate) f16: bool,
+    pub(crate) subgroups: bool,
+}
+
+/// The features of every engine device a context registered.
+static ENGINE_DEVICES: Mutex<Vec<(Device, EngineFeatures)>> = Mutex::new(Vec::new());
 
 fn same_device(left: &Device, right: &Device) -> bool {
     left.clone().inner() == right.clone().inner()
 }
 
-fn register_engine_device(device: &Device, supports_f16: bool) {
-    let mut devices = ENGINE_F16.lock().unwrap_or_else(PoisonError::into_inner);
+fn register_engine_device(device: &Device, features: EngineFeatures) {
+    let mut devices = ENGINE_DEVICES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     devices.retain(|(known, _)| !same_device(known, device));
-    devices.push((device.clone(), supports_f16));
+    devices.push((device.clone(), features));
 }
 
-/// Whether a registered engine device computes in `dtype`, when its own features decide it.
-pub(crate) fn engine_device_supports(device: &Device, dtype: DType) -> Option<bool> {
-    if dtype != DType::F16 {
-        return None;
-    }
-    let devices = ENGINE_F16.lock().unwrap_or_else(PoisonError::into_inner);
+/// The features of `device` if a context registered it.
+pub(crate) fn engine_features(device: &Device) -> Option<EngineFeatures> {
+    let devices = ENGINE_DEVICES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     devices
         .iter()
         .find(|(known, _)| same_device(known, device))
-        .map(|(_, supported)| *supported)
+        .map(|(_, features)| *features)
 }
 
 /// Storage bindings are bound in whole 32-bit words.
@@ -332,6 +339,7 @@ impl ExternalWgpuContext {
         // CubeCL derives its type support from the adapter. Half-precision kernels also need the
         // feature on the device the engine actually created.
         let device_f16 = setup.device.features().contains(wgpu::Features::SHADER_F16);
+        let subgroups = setup.device.features().contains(wgpu::Features::SUBGROUP);
         let runtime_device = cubecl::wgpu::try_init_device(setup, options).map_err(|error| {
             external_error(format!(
                 "CubeCL could not register the engine device: {error}"
@@ -348,7 +356,11 @@ impl ExternalWgpuContext {
             .max(BINDING_WORD_BYTES);
         let supports_f16 = device_f16 && properties.supports_type(ElemType::Float(FloatKind::F16));
         let device = Device::wgpu(existing_device_kind(&runtime_device)?);
-        register_engine_device(&device, supports_f16);
+        let features = EngineFeatures {
+            f16: supports_f16,
+            subgroups,
+        };
+        register_engine_device(&device, features);
         Ok(Self {
             capability: DeviceContextCapability::new(),
             runtime_device,
@@ -1280,6 +1292,10 @@ mod tests {
     }
 
     fn executing_setup() -> Option<WgpuSetup> {
+        executing_setup_without(wgpu::Features::empty())
+    }
+
+    fn executing_setup_without(unwanted: wgpu::Features) -> Option<WgpuSetup> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -1294,7 +1310,9 @@ mod tests {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("Tynx external WGPU execution test"),
             required_features: adapter.features().difference(
-                wgpu::Features::MAPPABLE_PRIMARY_BUFFERS | wgpu::Features::all_experimental_mask(),
+                wgpu::Features::MAPPABLE_PRIMARY_BUFFERS
+                    | wgpu::Features::all_experimental_mask()
+                    | unwanted,
             ),
             required_limits: adapter.limits(),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
@@ -1444,30 +1462,39 @@ mod tests {
         Some((context, buffer, queue))
     }
 
-    /// Untuned work guesses its kernels, and the fallback of Burn for a sum adds up all values one
-    /// after the other. A 32-bit float cannot count on from 16,777,216, so the ones would be lost.
+    /// The kernel of Burn that works everywhere adds up all values one after the other. A 32-bit
+    /// float cannot count on from 16,777,216, so the ones would be lost. Without subgroups there
+    /// is no other kernel, and without tuning it must not be the guess. The others still lose the
+    /// ones that a thread adds to the large number itself.
     #[test]
-    fn a_long_sum_without_tuning_keeps_its_digits() {
-        let Some(setup) = executing_setup() else {
-            return skip("untuned sum test", "no executing WGPU adapter");
-        };
-        let context =
-            ExternalWgpuContext::from_wgpu_setup(setup, RuntimeOptions::default()).unwrap();
-        let mut values = vec![1.0_f32; 1 << 16];
-        values[0] = 16_777_216.0;
-        let data = crate::TensorData::new(values, [1 << 16]);
-        let sums = StreamId::current().untuned().executes(|| {
-            let values = DynTensor::from_data(data, 1, &context.device()).unwrap();
-            [
-                values.clone().sum_dims(&[0]),
-                values.mean_dims(&[0]).mul_scalar(65_536.0),
-            ]
-            .map(|sum| sum.into_data().iter::<f32>().next().unwrap())
-        });
+    fn a_long_sum_keeps_its_digits() {
+        let subgroups = wgpu::Features::SUBGROUP | wgpu::Features::SUBGROUP_BARRIER;
+        for unwanted in [wgpu::Features::empty(), subgroups] {
+            let Some(setup) = executing_setup_without(unwanted) else {
+                return skip("long sum test", "no executing WGPU adapter");
+            };
+            let context =
+                ExternalWgpuContext::from_wgpu_setup(setup, RuntimeOptions::default()).unwrap();
+            let tuned = StreamId::current();
+            for stream in [tuned.untuned(), tuned] {
+                let mut values = vec![1.0_f32; 1 << 16];
+                values[0] = 16_777_216.0;
+                let data = crate::TensorData::new(values, [1 << 16]);
+                let sums = stream.executes(|| {
+                    let values = DynTensor::from_data(data, 1, &context.device()).unwrap();
+                    [
+                        values.clone().sum_dims(&[0]),
+                        values.mean_dims(&[0]).mul_scalar(65_536.0),
+                    ]
+                    .map(|sum| sum.into_data().iter::<f32>().next().unwrap())
+                });
 
-        for sum in sums {
-            let missing = 16_777_216 + (1 << 16) - 1 - sum as i64;
-            assert!(missing.abs() < 100, "{missing} are missing");
+                let missing = sums.map(|sum| 16_777_216 + (1 << 16) - 1 - sum as i64);
+                assert!(
+                    missing.iter().all(|missing| missing.abs() < 1024),
+                    "{missing:?} are missing without {unwanted:?} on {stream:?}"
+                );
+            }
         }
     }
 

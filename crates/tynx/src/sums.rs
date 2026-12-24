@@ -1,10 +1,10 @@
-//! Long sums on a graphics card in a browser.
+//! Long sums on a graphics card without subgroups, and in a browser.
 //!
-//! Burn has several kernels for a sum, but without tuning it always takes the one that adds up all
-//! values of a result on one thread of the card. That is slow for few results of many values, and
-//! it loses digits: a 32-bit float stays at 16,777,216 when ones are added to it. So a long sum is
-//! done in steps here, each of them over a part of the values. Many threads share the first step,
-//! and no value goes through many additions.
+//! Burn has several kernels for a sum, but there it takes the one that adds up all values of a
+//! result on one thread of the card. That is slow for few results of many values, and it loses
+//! digits: a 32-bit float stays at 16,777,216 when ones are added to it. So a long sum is done in
+//! steps here, each of them over a part of the values. Many threads share the first step, and no
+//! value goes through many additions.
 
 use burn::tensor::Tensor;
 
@@ -12,7 +12,7 @@ use burn::tensor::Tensor;
 const LONGEST_STEP: usize = 1024;
 
 /// Sum over `axes` and keep them with a length of one, in as many steps as it takes.
-fn sum_in_steps<const D: usize>(mut tensor: Tensor<D>, axes: &[usize]) -> Tensor<D> {
+pub(crate) fn sum_in_steps<const D: usize>(mut tensor: Tensor<D>, axes: &[usize]) -> Tensor<D> {
     let dims = tensor.dims();
     let mut axes = axes.to_vec();
     axes.sort_unstable_by_key(|&axis| dims[axis]);
@@ -47,43 +47,39 @@ fn sum_long_axis<const D: usize>(tensor: Tensor<D>, axis: usize) -> Tensor<D> {
     let before = dims[..axis].iter().product::<usize>();
     let after = dims[axis + 1..].iter().product::<usize>();
     let flat = tensor.reshape([before, length, after]);
-
-    let mut sum = flat
-        .clone()
-        .narrow(1, 0, rows * row)
-        .reshape([before, rows, row, after])
-        .sum_dim(2)
-        .reshape([before, rows, after])
-        .sum_dim(1);
+    let head = flat.clone().narrow(1, 0, rows * row);
+    let mut sum: Tensor<2> = if after == 1 {
+        // An axis of one at the end would keep the kernel from adding several values at a time.
+        let steps = head.reshape([before, rows, row]).sum_dim(2);
+        steps.reshape([before, rows]).sum_dim(1)
+    } else {
+        let steps = head.reshape([before, rows, row, after]).sum_dim(2);
+        let sum = steps.reshape([before, rows, after]).sum_dim(1);
+        sum.reshape([before, after])
+    };
     if !length.is_multiple_of(row) {
-        sum = sum + flat.narrow(1, rows * row, length % row).sum_dim(1);
+        let rest = flat.narrow(1, rows * row, length % row).sum_dim(1);
+        sum = sum + rest.reshape([before, after]);
     }
     let mut output = dims;
     output[axis] = 1;
     sum.reshape(output)
 }
 
+/// Whether a sum over `axes` is worth more than one step.
+pub(crate) fn is_long(dims: &[usize], axes: &[usize]) -> bool {
+    count(dims, axes) > LONGEST_STEP
+}
+
 /// The number of values that go into each result.
-fn count<const D: usize>(tensor: &Tensor<D>, axes: &[usize]) -> usize {
-    let dims = tensor.dims();
-    let reduced = (0..D).filter(|axis| axes.contains(axis));
+fn count(dims: &[usize], axes: &[usize]) -> usize {
+    let reduced = (0..dims.len()).filter(|axis| axes.contains(axis));
     reduced.map(|axis| dims[axis]).product()
 }
 
-/// `tensor.sum_dims(axes)`
-pub(crate) fn sum<const D: usize>(tensor: Tensor<D>, axes: &[usize]) -> Tensor<D> {
-    if count(&tensor, axes) <= LONGEST_STEP {
-        return tensor.sum_dims(axes);
-    }
-    sum_in_steps(tensor, axes)
-}
-
-/// `tensor.mean_dims(axes)`
-pub(crate) fn mean<const D: usize>(tensor: Tensor<D>, axes: &[usize]) -> Tensor<D> {
-    let count = count(&tensor, axes);
-    if count <= LONGEST_STEP {
-        return tensor.mean_dims(axes);
-    }
+/// The mean over `axes`, by [`sum_in_steps`].
+pub(crate) fn mean_in_steps<const D: usize>(tensor: Tensor<D>, axes: &[usize]) -> Tensor<D> {
+    let count = count(&tensor.dims(), axes);
     sum_in_steps(tensor, axes).div_scalar(count as f64)
 }
 
@@ -91,7 +87,7 @@ pub(crate) fn mean<const D: usize>(tensor: Tensor<D>, axes: &[usize]) -> Tensor<
 mod tests {
     use burn::tensor::{Device, Tensor, TensorData};
 
-    use super::{mean, sum};
+    use super::{is_long, mean_in_steps, sum_in_steps};
 
     fn numbers<const D: usize>(dims: [usize; D]) -> Tensor<D> {
         // Whole numbers with sums below 2^24, so that every order of additions has the same result
@@ -102,7 +98,7 @@ mod tests {
     fn check<const D: usize>(dims: [usize; D], axes: &[usize]) {
         let tensor = numbers(dims);
         let expected = tensor.clone().sum_dims(axes);
-        let actual = sum(tensor.clone(), axes);
+        let actual = sum_in_steps(tensor.clone(), axes);
         assert_eq!(actual.dims(), expected.dims(), "{dims:?} over {axes:?}");
         assert_eq!(
             actual.into_data(),
@@ -111,7 +107,7 @@ mod tests {
         );
 
         let expected = tensor.clone().mean_dims(axes).into_data();
-        let actual = mean(tensor, axes).into_data();
+        let actual = mean_in_steps(tensor, axes).into_data();
         actual.assert_approx_eq::<f32>(&expected, Default::default());
     }
 
@@ -127,5 +123,11 @@ mod tests {
         check([2, 1500, 1100], &[1, 2]);
         check([3, 4], &[0, 1]);
         check([3, 4], &[]);
+    }
+
+    #[test]
+    fn only_long_sums_take_steps() {
+        assert!(is_long(&[2, 1025], &[1]) && is_long(&[2, 64, 64], &[2, 1]));
+        assert!(!is_long(&[2, 1024], &[1]) && !is_long(&[5000, 4], &[1]) && !is_long(&[5000], &[]));
     }
 }
