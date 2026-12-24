@@ -1255,8 +1255,8 @@ fn execute_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value> {
         BinaryOp::Divide => left.div_broadcast(right),
         BinaryOp::Matmul => left.matmul(right),
         BinaryOp::Power => left.powf_broadcast(right),
-        BinaryOp::Minimum => left.min_broadcast(right),
-        BinaryOp::Maximum => left.max_broadcast(right),
+        BinaryOp::Minimum => left.min_broadcast_nan(right),
+        BinaryOp::Maximum => left.max_broadcast_nan(right),
         BinaryOp::NormalSample { .. } => unreachable!("handled before binary dispatch"),
     }?;
     Ok(Value::Tensor(output))

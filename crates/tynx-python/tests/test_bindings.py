@@ -1950,3 +1950,18 @@ def test_float_to_int64_keeps_the_64_bit_range() -> None:
         2**63 - 2**39,
         2**63 - 2**39,
     ]
+
+
+def test_maximum_and_minimum_return_nan_from_either_operand() -> None:
+    left = tynx.Tensor([math.nan, 1.0, 2.0])
+    right = tynx.Tensor([1.0, math.nan, 3.0])
+
+    highest = tynx.maximum(left, right).tolist()
+    lowest = tynx.minimum(left, right).tolist()
+
+    assert math.isnan(highest[0]) and math.isnan(highest[1]) and highest[2] == 3.0
+    assert math.isnan(lowest[0]) and math.isnan(lowest[1]) and lowest[2] == 2.0
+    compiled = tynx.compile(lambda a, b: tynx.maximum(a, b), fullgraph=True)
+    for _ in range(2):
+        replayed = compiled(left, right).tolist()
+        assert math.isnan(replayed[0]) and math.isnan(replayed[1]) and replayed[2] == 3.0

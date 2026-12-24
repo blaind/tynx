@@ -1908,6 +1908,21 @@ impl DynTensor {
         Ok(zip_float!(left, right, |left, right| left.min_pair(right)))
     }
 
+    /// Take the element-wise maximum, returning NaN where either operand is NaN.
+    pub fn max_broadcast_nan(self, other: Self) -> Result<Self> {
+        // Burn's pair keeps the left operand when the right one is NaN.
+        let right_nan = other.clone().is_nan();
+        let extreme = self.max_broadcast(other.clone())?;
+        Self::where_select(right_nan, other, extreme)
+    }
+
+    /// Take the element-wise minimum, returning NaN where either operand is NaN.
+    pub fn min_broadcast_nan(self, other: Self) -> Result<Self> {
+        let right_nan = other.clone().is_nan();
+        let extreme = self.min_broadcast(other.clone())?;
+        Self::where_select(right_nan, other, extreme)
+    }
+
     /// Divide every element by a scalar.
     pub fn div_scalar(self, divisor: f64) -> Self {
         map_float!(self, |tensor| tensor.div_scalar(divisor))
