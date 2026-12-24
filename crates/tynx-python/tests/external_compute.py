@@ -339,3 +339,37 @@ def check_float16_refused(half: tynx.Tensor, floats: tynx.Tensor) -> None:
         raises(TypeError, ["float16", "half-precision kernels", "SHADER_F16"], call)
     # The refused conversion left the module's state as it was.
     assert model.buffers()[0].dtype == "float32"
+
+
+def fill_a_small_device(ones: tynx.Tensor) -> list[tynx.Tensor] | None:
+    """Compute until the device has no memory for the last result, or return None after 2 GiB."""
+    kept: list[tynx.Tensor] = []
+    for step in range(1, 129):
+        kept.append(ones * float(step))
+        try:
+            values = kept[-1].numpy()
+        except RuntimeError as error:
+            assert "out of device memory" in str(error), error
+            return kept
+        assert (values == step).all(), step
+    return None
+
+
+def check_after_a_failed_allocation(kept: list[tynx.Tensor]) -> None:
+    def assert_fails(read: Callable[[], object]) -> None:
+        try:
+            read()
+        except RuntimeError as error:
+            assert "out of device memory" in str(error), error
+        else:
+            raise AssertionError("a tensor that was never computed has values")
+
+    failed = kept[-1]
+    assert_fails(failed.numpy)
+    assert_fails(failed.tolist)
+    assert_fails(failed.mean().item)
+    assert_fails(lambda: bool(failed.mean() > 0.0))
+
+    # Everything else goes on.
+    assert (kept[0].numpy() == 1.0).all()
+    assert kept[0].mean().item() == 1.0

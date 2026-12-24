@@ -81,8 +81,20 @@ fn supports_f16_or_skip(context: &ExternalWgpuContext, test: &str) -> bool {
 }
 
 fn executing_context() -> Option<(ExternalWgpuContext, wgpu::Device, wgpu::Queue)> {
+    executing_context_within(None)
+}
+
+/// `memory` is the part of the card that the device may use, in percent. The driver counts only
+/// this process, so nobody else misses it.
+fn executing_context_within(
+    memory: Option<u8>,
+) -> Option<(ExternalWgpuContext, wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+        memory_budget_thresholds: wgpu::MemoryBudgetThresholds {
+            for_resource_creation: memory,
+            for_device_loss: None,
+        },
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -932,4 +944,41 @@ fn copies_python_results_into_writable_f16_and_i32_adoptions() {
     context.reclaim_unused_external_buffers().unwrap();
     assert!(f16_owner.upgrade().is_none());
     assert!(i32_owner.upgrade().is_none());
+}
+
+#[test]
+fn numpy_raises_for_a_tensor_that_the_device_had_no_memory_for() {
+    let _serial = PYTHON_TEST.lock().unwrap();
+    Python::initialize();
+    let test = "Python full device test";
+    let Some((context, device, _queue)) = executing_context_within(Some(2)) else {
+        return skip(test, "no executing WGPU adapter");
+    };
+    // An engine logs such an error and goes on. Without a handler wgpu would panic.
+    device.on_uncaptured_error(Arc::new(|error: wgpu::Error| eprintln!("{error}")));
+    // What small things need later, such as the arguments of a kernel.
+    let spare = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 64 << 20,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let ones = DynTensor::full(&[2048, 2048], 1.0, &context.device(), DType::F32).unwrap();
+
+    let is_full = Python::attach(|py| {
+        let checks = checked(py, compute_checks(py));
+        let ones = wrap_external_tensor(py, ones).unwrap();
+        let kept = checked(py, checks.call_method1("fill_a_small_device", (ones,)));
+        if kept.is_none() {
+            return false;
+        }
+        spare.destroy();
+        let result = checks.call_method1("check_after_a_failed_allocation", (kept,));
+        checked(py, result);
+        true
+    });
+
+    if !is_full {
+        skip(test, "the driver has no memory budget");
+    }
 }

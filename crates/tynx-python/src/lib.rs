@@ -270,6 +270,9 @@ fn runtime_output_to_python(py: Python<'_>, value: Value) -> PyResult<Py<PyAny>>
 pub(crate) fn to_python_error(error: tynx_core::TynxError) -> PyErr {
     match error.cause() {
         tynx_core::TynxError::Index(_) => PyIndexError::new_err(error.to_string()),
+        // The device failed, and not what the caller passed.
+        tynx_core::TynxError::DeviceSynchronization(_)
+        | tynx_core::TynxError::AsynchronousDevice(_) => PyRuntimeError::new_err(error.to_string()),
         _ => PyValueError::new_err(error.to_string()),
     }
 }
