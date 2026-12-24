@@ -915,3 +915,36 @@ def test_compile_replays_empty_vector_matmul() -> None:
 
     assert dot.graph_count == 1
     assert dot.replay_count == 1
+
+
+def test_no_grad_block_inside_a_compiled_function_holds_on_every_call() -> None:
+    @tynx.compile
+    def doubled(value: tynx.Tensor) -> tynx.Tensor:
+        with tynx.no_grad():
+            return value * 2.0
+
+    leaf = tynx.Tensor([1.0, 2.0], requires_grad=True)
+
+    for _ in range(3):
+        result = doubled(leaf)
+        assert result.tolist() == [2.0, 4.0]
+        assert not result.requires_grad
+
+
+def test_no_grad_block_inside_a_fullgraph_function_is_refused() -> None:
+    @tynx.compile(fullgraph=True)
+    def doubled(value: tynx.Tensor) -> tynx.Tensor:
+        with tynx.no_grad():
+            return value * 2.0
+
+    with pytest.raises(RuntimeError, match="change of gradient mode"):
+        doubled(tynx.Tensor([1.0], requires_grad=True))
+
+
+def test_compiled_function_called_inside_no_grad_is_still_captured() -> None:
+    compiled = tynx.compile(lambda value: value * 2.0, fullgraph=True)
+    leaf = tynx.Tensor([1.0], requires_grad=True)
+
+    with tynx.no_grad():
+        for _ in range(2):
+            assert not compiled(leaf).requires_grad

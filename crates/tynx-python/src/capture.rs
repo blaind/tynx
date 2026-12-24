@@ -49,6 +49,7 @@ struct IndexConstraint {
 #[derive(Debug)]
 pub(crate) struct CaptureState {
     fullgraph: bool,
+    grad_enabled: bool,
     inner: RefCell<CaptureInner>,
 }
 
@@ -56,6 +57,7 @@ impl CaptureState {
     fn new(fullgraph: bool) -> Rc<Self> {
         Rc::new(Self {
             fullgraph,
+            grad_enabled: is_grad_enabled(),
             inner: RefCell::new(CaptureInner {
                 builder: Some(GraphBuilder::new()),
                 parameters: HashMap::new(),
@@ -374,6 +376,12 @@ fn active() -> Option<Rc<CaptureState>> {
 fn trace_for(tensor: &PyTensor) -> PyResult<Option<TraceValue>> {
     tensor.require_owner_thread()?;
     if let Some(trace) = tensor.trace()? {
+        // A graph has no node that stops gradients, so replay could not honour a no_grad block.
+        if trace.state.grad_enabled != is_grad_enabled() {
+            trace
+                .state
+                .unsupported("a change of gradient mode inside the function")?;
+        }
         return Ok(Some(trace.clone()));
     }
     let (Some(state), Some(slot)) = (active(), tensor.parameter_slot()?) else {
