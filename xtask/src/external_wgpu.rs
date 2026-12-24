@@ -9,7 +9,7 @@ use serde::Deserialize;
 const CUBECL_VERSION: &str = "0.11.4";
 const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
 /// The CubeCL v0.11.4 fork commit that adds external WGPU buffer registration.
-const CUBECL_SOURCE: &str = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49";
+const CUBECL_SOURCE: &str = "git+https://github.com/blaind/cubecl?rev=33b95818e3eb06f3009e451c594d734d83eb23e3#33b95818e3eb06f3009e451c594d734d83eb23e3";
 
 /// Every crate of the CubeCL workspace in the graph, all patched to the fork commit.
 const CUBECL_CRATES: &[&str] = &[

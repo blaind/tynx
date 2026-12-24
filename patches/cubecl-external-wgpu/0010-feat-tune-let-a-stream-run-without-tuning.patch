@@ -1,0 +1,158 @@
+From dc151071836249fcecba1f7231d31b94da18753d Mon Sep 17 00:00:00 2001
+From: Mika <blaind@blaind.net>
+Date: Thu, 24 Dec 2026 02:40:31 +0200
+Subject: [PATCH] feat(tune): let a stream run without tuning
+
+A first run of a neural network tunes each of its operations, which blocks
+the device thread for seconds. A program that draws frames meanwhile stands
+still. It could only avoid that for all of its work at once, by building
+without autotune, and then training lost its tuned kernels as well.
+
+`StreamId::untuned` marks a stream. Work on it uses a pick that another
+stream has settled, or else the most promising tunable of the set's own plan
+that accepts the inputs, and starts no round. All other streams tune as
+before.
+
+Tensors of one computation should stay on one stream: CubeCL synchronizes
+two streams for every tensor that they share.
+---
+ crates/cubecl-environment/src/stream/id.rs    | 19 +++++++++++
+ crates/cubecl-runtime/src/tune/local.rs       |  6 ++++
+ crates/cubecl-runtime/src/tune/operation.rs   | 20 +++++++++++
+ .../cubecl-server/tests/integration_test.rs   | 34 +++++++++++++++++++
+ 4 files changed, 79 insertions(+)
+
+diff --git a/crates/cubecl-environment/src/stream/id.rs b/crates/cubecl-environment/src/stream/id.rs
+index 6976b871..a9acfac9 100644
+--- a/crates/cubecl-environment/src/stream/id.rs
++++ b/crates/cubecl-environment/src/stream/id.rs
+@@ -43,7 +43,26 @@ pub(crate) fn set_override(value: Option<u64>) -> Option<u64> {
+     OVERRIDE.with(|cell| cell.replace(value))
+ }
+ 
++/// Set in the value of a stream that takes kernels as they are, without tuning.
++const UNTUNED: u64 = 1 << 63;
++
+ impl StreamId {
++    /// The stream beside this one whose work never starts an autotune.
++    ///
++    /// An operation on it uses a result that another stream has tuned, or else the most promising
++    /// candidate that works. This suits work that has to start at once, such as inference in a frame loop.
++    #[must_use]
++    pub const fn untuned(self) -> Self {
++        Self {
++            value: self.value | UNTUNED,
++        }
++    }
++
++    /// Whether this stream takes kernels without tuning.
++    pub const fn is_untuned(self) -> bool {
++        self.value & UNTUNED != 0
++    }
++
+     /// Executes `f` on this stream, restoring the previous stream afterward.
+     ///
+     /// The previous state is saved before the call and restored on return —
+diff --git a/crates/cubecl-runtime/src/tune/local.rs b/crates/cubecl-runtime/src/tune/local.rs
+index 070a6b92..69e25d3a 100644
+--- a/crates/cubecl-runtime/src/tune/local.rs
++++ b/crates/cubecl-runtime/src/tune/local.rs
+@@ -10,6 +10,7 @@ use core::{
+     hash::Hash,
+ };
+ use cubecl_environment::collections::HashMap;
++use cubecl_environment::stream::StreamId;
+ use cubecl_environment::sync::{Mutex, RwLock};
+ 
+ /// The tunable sets a [`LocalTuner`] has built, keyed by device as well as by
+@@ -207,6 +208,11 @@ where
+                 .expect("Should run when selected by autotune.");
+         }
+ 
++        // The fast path missed, so this would tune.
++        if StreamId::current().is_untuned() {
++            return operations.best_guess(&key, inputs);
++        }
++
+         let fastest = tuner.check_tune::<I, Out, Id>(
+             &key,
+             &inputs,
+diff --git a/crates/cubecl-runtime/src/tune/operation.rs b/crates/cubecl-runtime/src/tune/operation.rs
+index 3aebcfe9..d98698f6 100644
+--- a/crates/cubecl-runtime/src/tune/operation.rs
++++ b/crates/cubecl-runtime/src/tune/operation.rs
+@@ -127,6 +127,26 @@ impl<K: AutotuneKey, F: TuneInputs, Output: 'static, Id> TunableSet<K, F, Output
+         &self.tunables[fastest_index].function
+     }
+ 
++    /// Run the most promising tunable that accepts these inputs, without a measurement.
++    ///
++    /// The groups state for each key which tunables are worth a try, so their plan is the best
++    /// guess there is. The others follow in order, because the first one always works.
++    pub(crate) fn best_guess<'a>(&self, key: &K, inputs: F::At<'a>) -> Output
++    where
++        F::At<'a>: Clone,
++    {
++        let mut plan = self.plan(key);
++        let planned = core::iter::from_fn(|| {
++            let batch = plan.next();
++            (!batch.is_empty()).then(|| batch.indices())
++        });
++        planned
++            .flatten()
++            .chain(0..self.len())
++            .find_map(|index| self.fastest(index).execute(inputs.clone()).ok())
++            .expect("All autotune operations failed, no viable operation found.")
++    }
++
+     /// What the tunable at `index` is [identified](Tunable::identified) by. The index is one
+     /// the tuner stored for this set, so it panics out of range as [`fastest`](Self::fastest)
+     /// does.
+diff --git a/crates/cubecl-server/tests/integration_test.rs b/crates/cubecl-server/tests/integration_test.rs
+index 35ceff5b..710980bb 100644
+--- a/crates/cubecl-server/tests/integration_test.rs
++++ b/crates/cubecl-server/tests/integration_test.rs
+@@ -356,6 +356,40 @@ fn autotune_basic_multiplication_execution() {
+     assert_eq!(obtained_resource, Vec::from([0, 4, 8]));
+ }
+ 
++/// Work on an untuned stream starts no round: it takes a guess, here the first tunable. A pick that
++/// another stream has settled still serves it.
++#[test_log::test]
++#[cfg(feature = "std")]
++#[serial_test::serial]
++fn an_untuned_stream_starts_no_round_and_uses_a_settled_pick() {
++    static TUNER: LocalTuner<String, String> =
++        local_tuner!("an_untuned_stream_starts_no_round_and_uses_a_settled_pick");
++    #[cfg(persistence)]
++    let root = tempfile::tempdir().unwrap();
++    #[cfg(persistence)]
++    rooted_at(root.path());
++
++    let client = test_client(&DummyDevice);
++    let id = "test".to_string();
++    let untuned = StreamId::current().untuned();
++    assert!(untuned.is_untuned() && !StreamId::current().is_untuned());
++
++    // The first multiplication is wrong, so the result tells which one ran.
++    let set = TUNER.init(&id, || {
++        dummy::multiplication_set(test_client(&DummyDevice), addition_shapes())
++    });
++    let multiply = |stream: StreamId| {
++        let (handles, _) = addition_inputs(&client, &set);
++        let out = handles[2].clone();
++        stream.executes(|| TUNER.execute(&id, &client, set.clone(), handles));
++        client.read_one(out).unwrap().to_vec()
++    };
++    assert_eq!(multiply(untuned), [0, 1, 2]);
++    assert_eq!(multiply(untuned), [0, 1, 2]);
++    assert_eq!(multiply(StreamId::current()), [0, 4, 8]);
++    assert_eq!(multiply(untuned), [0, 4, 8]);
++}
++
+ /// A key no round has settled has no fastest identity, on a tuner that has settled another.
+ #[test_log::test]
+ #[cfg(feature = "std")]
+-- 
+2.53.0
+
