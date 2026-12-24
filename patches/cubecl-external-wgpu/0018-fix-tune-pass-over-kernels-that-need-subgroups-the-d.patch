@@ -1,0 +1,341 @@
+From 2207a73cdf30e9dba1471ff83b9cdf42e21c80f1 Mon Sep 17 00:00:00 2001
+From: Mika Vatanen <blaind@blaind.net>
+Date: Thu, 24 Dec 2026 18:36:18 +0200
+Subject: [PATCH] fix(tune): pass over kernels that need subgroups the device
+ lacks
+
+Some tunables accept inputs for a kernel with subgroup operations without asking
+whether the device has them. wgpu does not offer them in a browser, and it can
+refuse them elsewhere. The driver then refused the shader after the launch, so
+the operation gave zeros or an error, and a stream without tuning had no other
+kernel to run.
+
+The server now refuses such a WGSL kernel before the driver sees it, with an
+error that names it. A guess on a device without subgroups waits for that and
+goes on to the next tunable. On a device that has them nothing changes.
+---
+ crates/cubecl-runtime/src/client.rs         |  22 +++-
+ crates/cubecl-runtime/src/server/base.rs    |   5 +
+ crates/cubecl-runtime/src/tune/local.rs     |   2 +-
+ crates/cubecl-runtime/src/tune/operation.rs |  29 ++++--
+ crates/cubecl-wgpu/src/compute/server.rs    |  26 ++++-
+ crates/cubecl-wgpu/tests/no_subgroups.rs    | 109 ++++++++++++++++++++
+ 6 files changed, 182 insertions(+), 11 deletions(-)
+ create mode 100644 crates/cubecl-wgpu/tests/no_subgroups.rs
+
+diff --git a/crates/cubecl-runtime/src/client.rs b/crates/cubecl-runtime/src/client.rs
+index 320d7181..8b3e533d 100644
+--- a/crates/cubecl-runtime/src/client.rs
++++ b/crates/cubecl-runtime/src/client.rs
+@@ -16,7 +16,10 @@ use crate::{
+     },
+ };
+ use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
+-use core::any::{Any, TypeId};
++use core::{
++    any::{Any, TypeId},
++    sync::atomic::Ordering,
++};
+ 
+ #[cfg(not(target_family = "wasm"))]
+ mod lazy;
+@@ -1507,6 +1510,23 @@ impl Client {
+         &self.utilities.properties.features
+     }
+ 
++    /// How many launches were refused because their kernel did not compile. It waits until the
++    /// device's thread has seen everything that was launched before.
++    pub(crate) fn refused_kernels(&self) -> usize {
++        self.device.submit_blocking(|_| ()).unwrap_or_resume();
++        self.utilities.refused_kernels.load(Ordering::Relaxed)
++    }
++
++    /// Whether launches were refused since `before`. The caller runs another kernel instead, so
++    /// they do not count for whoever called it.
++    pub(crate) fn forgive_refused_kernels(&self, before: usize) -> bool {
++        let refused = self.refused_kernels().saturating_sub(before);
++        self.utilities
++            .refused_kernels
++            .fetch_sub(refused, Ordering::Relaxed);
++        refused > 0
++    }
++
+     /// The device properties, shared: what a kernel keeps to expand itself
+     /// on the device thread without holding the client.
+     pub fn properties_shared(&self) -> Arc<DeviceProperties> {
+diff --git a/crates/cubecl-runtime/src/server/base.rs b/crates/cubecl-runtime/src/server/base.rs
+index 62fb123b..6273ccc5 100644
+--- a/crates/cubecl-runtime/src/server/base.rs
++++ b/crates/cubecl-runtime/src/server/base.rs
+@@ -24,6 +24,7 @@ use alloc::vec::Vec;
+ use core::{
+     fmt::{Debug, Display},
+     hash::{BuildHasher, Hash},
++    sync::atomic::AtomicUsize,
+ };
+ use cubecl_common::{
+     bytes::Bytes,
+@@ -134,6 +135,9 @@ pub struct ServerUtilities {
+     pub target_properties: Arc<TargetProperties>,
+     /// The logger based on global cubecl configs.
+     pub logger: Arc<ServerLogger>,
++    /// How many launches the server refused because their kernel did not compile. A tuner that ran
++    /// another kernel instead takes them off again.
++    pub refused_kernels: AtomicUsize,
+     /// How to create the allocation.
+     pub layout_policy: Box<dyn MemoryLayoutPolicy>,
+     /// Whether the server can move data to a peer server of the same runtime
+@@ -200,6 +204,7 @@ impl ServerUtilities {
+             properties: Arc::new(properties),
+             target_properties: Arc::new(target_properties),
+             logger,
++            refused_kernels: AtomicUsize::new(0),
+             // Create the GPU client if needed.
+             #[cfg(feature = "profile-tracy")]
+             gpu_client: client
+diff --git a/crates/cubecl-runtime/src/tune/local.rs b/crates/cubecl-runtime/src/tune/local.rs
+index 69e25d3a..d30978c8 100644
+--- a/crates/cubecl-runtime/src/tune/local.rs
++++ b/crates/cubecl-runtime/src/tune/local.rs
+@@ -210,7 +210,7 @@ where
+ 
+         // The fast path missed, so this would tune.
+         if StreamId::current().is_untuned() {
+-            return operations.best_guess(&key, inputs);
++            return operations.best_guess(client, &key, inputs);
+         }
+ 
+         let fastest = tuner.check_tune::<I, Out, Id>(
+diff --git a/crates/cubecl-runtime/src/tune/operation.rs b/crates/cubecl-runtime/src/tune/operation.rs
+index d98698f6..7e4bbf9f 100644
+--- a/crates/cubecl-runtime/src/tune/operation.rs
++++ b/crates/cubecl-runtime/src/tune/operation.rs
+@@ -5,10 +5,14 @@ use alloc::vec::Vec;
+ use core::fmt::{Debug, Display};
+ use core::hash::Hash;
+ use cubecl_common::hash::StableHasher;
++use cubecl_ir::features::Plane;
+ 
+ use alloc::format;
+ 
+-use crate::tune::{Bounds, BoundsGenerator, Eviction, Evictor};
++use crate::{
++    client::Client,
++    tune::{Bounds, BoundsGenerator, Eviction, Evictor},
++};
+ 
+ use super::{
+     AutotuneError, input_generator::InputGenerator, key_generator::KeyGenerator,
+@@ -131,7 +135,7 @@ impl<K: AutotuneKey, F: TuneInputs, Output: 'static, Id> TunableSet<K, F, Output
+     ///
+     /// The groups state for each key which tunables are worth a try, so their plan is the best
+     /// guess there is. The others follow in order, because the first one always works.
+-    pub(crate) fn best_guess<'a>(&self, key: &K, inputs: F::At<'a>) -> Output
++    pub(crate) fn best_guess<'a>(&self, client: &Client, key: &K, inputs: F::At<'a>) -> Output
+     where
+         F::At<'a>: Clone,
+     {
+@@ -140,11 +144,22 @@ impl<K: AutotuneKey, F: TuneInputs, Output: 'static, Id> TunableSet<K, F, Output
+             let batch = plan.next();
+             (!batch.is_empty()).then(|| batch.indices())
+         });
+-        planned
+-            .flatten()
+-            .chain(0..self.len())
+-            .find_map(|index| self.fastest(index).execute(inputs.clone()).ok())
+-            .expect("All autotune operations failed, no viable operation found.")
++        // Without planes some tunables accept inputs for a kernel that does not compile. Only
++        // then this looks for them, because it waits for the compiler.
++        let has_planes = client.features().plane.contains(Plane::Ops);
++        for index in planned.flatten().chain(0..self.len()) {
++            let refused = (!has_planes).then(|| client.refused_kernels());
++            let Ok(output) = self.fastest(index).execute(inputs.clone()) else {
++                continue;
++            };
++            if let Some(before) = refused
++                && client.forgive_refused_kernels(before)
++            {
++                continue;
++            }
++            return output;
++        }
++        panic!("All autotune operations failed, no viable operation found.")
+     }
+ 
+     /// What the tunable at `index` is [identified](Tunable::identified) by. The index is one
+diff --git a/crates/cubecl-wgpu/src/compute/server.rs b/crates/cubecl-wgpu/src/compute/server.rs
+index f235afdb..6834c117 100644
+--- a/crates/cubecl-wgpu/src/compute/server.rs
++++ b/crates/cubecl-wgpu/src/compute/server.rs
+@@ -3,6 +3,7 @@ use cubecl_server::kernel::BufferIOAttr;
+ use cubecl_server::kernel::DebugInformation;
+ use std::collections::HashMap;
+ use std::marker::PhantomData;
++use std::sync::atomic::Ordering;
+ 
+ use super::device_poison::PoisonWatch;
+ use super::graph::WgpuGraph;
+@@ -32,8 +33,8 @@ use cubecl_environment::future::DynFut;
+ #[cfg(feature = "spirv")]
+ use cubecl_environment::persistence::Store;
+ use cubecl_environment::stream::StreamId;
+-use cubecl_ir::MemoryDeviceProperties;
+-use cubecl_server::compiler::CompilationRecording;
++use cubecl_ir::{MemoryDeviceProperties, features::Plane};
++use cubecl_server::compiler::{CompilationError, CompilationRecording};
+ #[cfg(feature = "spirv")]
+ use cubecl_server::compiler::{KernelCacheKey, compilation_store, store_compiled};
+ use cubecl_server::memory_management::{
+@@ -285,6 +286,24 @@ impl<C: WgpuCompiler> WgpuServer<C> {
+         self.scheduler.logger.log_compilation(&compiled);
+ 
+         compiler.validate_ir(&compiled.repr, &self.utilities.properties)?;
++        // The driver would refuse it as well, but only later, and then nobody can take another
++        // kernel. Both the operations and the builtins of WGSL have this word in their names.
++        let has_planes = self
++            .utilities
++            .properties
++            .features
++            .plane
++            .contains(Plane::Ops);
++        if !has_planes && compiler.lang_tag() == "wgsl" && compiled.source.contains("subgroup") {
++            return Err(CompilationError::UnsupportedInstruction {
++                reason: format!(
++                    "{} needs subgroups, which the device lacks",
++                    kernel_id.type_name()
++                ),
++                backtrace: BackTrace::capture(),
++            }
++            .into());
++        }
+         // The compiled kernel's per-buffer answer, before the repr is
+         // consumed: what the write scope stages from.
+         let io = compiled.io.take().map(Arc::from);
+@@ -599,6 +618,9 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
+         let (pipeline, compiler_info, io) = match self.pipeline(kernel, &args) {
+             Ok(val) => val,
+             Err(err) => {
++                self.utilities
++                    .refused_kernels
++                    .fetch_add(1, Ordering::Relaxed);
+                 let error = ServerError::Launch(err);
+                 self.scheduler.stream(&stream_id).profile_failure(&error);
+                 if !launch_mode.is_skipped() {
+diff --git a/crates/cubecl-wgpu/tests/no_subgroups.rs b/crates/cubecl-wgpu/tests/no_subgroups.rs
+new file mode 100644
+index 00000000..265f4747
+--- /dev/null
++++ b/crates/cubecl-wgpu/tests/no_subgroups.rs
+@@ -0,0 +1,109 @@
++//! A device without subgroups, as wgpu has it in a browser: a kernel that needs them is refused
++//! before the driver sees it, so that a tuner can run another one.
++#![cfg(not(any(target_family = "wasm", target_os = "macos", feature = "spirv")))]
++
++use cubecl_core as cubecl;
++use cubecl_core::prelude::*;
++use cubecl_environment::{future::block_on, stream::StreamId};
++use cubecl_server::{
++    client::Client,
++    runtime::Runtime,
++    server::Handle,
++    tune::{CloneInputGenerator, LocalTuner, Tunable, TunableSet, local_tuner},
++};
++use cubecl_wgpu::{RuntimeOptions, WgpuRuntime, WgpuSetup, init_device, wgpu};
++
++const LENGTH: usize = 64;
++
++#[cube(launch)]
++fn double(input: &[u32], out: &mut [u32]) {
++    out[ABSOLUTE_POS] = input[ABSOLUTE_POS] * 2;
++}
++
++#[cube(launch)]
++fn sum_of_plane(input: &[u32], out: &mut [u32]) {
++    out[ABSOLUTE_POS] = plane_sum(input[ABSOLUTE_POS]);
++}
++
++/// `None` without a Vulkan adapter.
++fn client() -> Option<Client> {
++    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
++        backends: wgpu::Backends::VULKAN,
++        ..wgpu::InstanceDescriptor::new_without_display_handle()
++    });
++    let adapter = block_on(instance.request_adapter(&Default::default())).ok()?;
++    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
++        required_limits: adapter.limits(),
++        ..Default::default()
++    }))
++    .ok()?;
++    let setup = WgpuSetup {
++        instance,
++        backend: adapter.get_info().backend,
++        adapter,
++        device,
++        queue,
++    };
++    let device = init_device(setup, RuntimeOptions::default());
++    Some(<WgpuRuntime>::client(&device))
++}
++
++type Launch = fn(&Client, &Handle, &Handle);
++
++fn launch_double(client: &Client, input: &Handle, output: &Handle) {
++    double::launch(
++        client,
++        CubeCount::new_single(),
++        CubeDim::new_1d(LENGTH as u32),
++        unsafe { BufferArg::from_raw_parts(input.clone(), LENGTH) },
++        unsafe { BufferArg::from_raw_parts(output.clone(), LENGTH) },
++    );
++}
++
++fn launch_sum(client: &Client, input: &Handle, output: &Handle) {
++    sum_of_plane::launch(
++        client,
++        CubeCount::new_single(),
++        CubeDim::new_1d(LENGTH as u32),
++        unsafe { BufferArg::from_raw_parts(input.clone(), LENGTH) },
++        unsafe { BufferArg::from_raw_parts(output.clone(), LENGTH) },
++    );
++}
++
++#[test]
++fn a_guess_passes_over_a_kernel_that_the_device_cannot_run() {
++    static TUNER: LocalTuner<String, String> = local_tuner!("no-subgroups");
++    let Some(client) = client() else {
++        return eprintln!("skipped, because there is no Vulkan adapter");
++    };
++    let input = client.create_from_slice(u32::as_bytes(&[3; LENGTH]));
++    let output = client.empty(LENGTH * size_of::<u32>());
++    launch_sum(&client, &input, &output);
++    let err = client.read_one(output).expect_err("there are no subgroups");
++    assert!(err.to_string().contains("needs subgroups"), "{err}");
++
++    let id = "test".to_string();
++    let set = TUNER.init(&id, || {
++        let tunable = |name: &str, launch: Launch| {
++            Tunable::new(
++                name,
++                move |(client, input, output): (Client, Handle, Handle)| {
++                    launch(&client, &input, &output);
++                    Ok::<(), String>(())
++                },
++            )
++        };
++        let key = |_: &(Client, Handle, Handle)| "key".to_string();
++        TunableSet::<String, (Client, Handle, Handle), ()>::new(key, CloneInputGenerator)
++            .with(tunable("sum_of_plane", launch_sum))
++            .with(tunable("double", launch_double))
++    });
++    for _ in 0..2 {
++        let output = client.empty(LENGTH * size_of::<u32>());
++        let inputs = (client.clone(), input.clone(), output.clone());
++        let untuned = StreamId::current().untuned();
++        untuned.executes(|| TUNER.execute(&id, &client, set.clone(), inputs));
++        let bytes = client.read_one(output).unwrap();
++        assert_eq!(u32::from_bytes(&bytes), [6; LENGTH]);
++    }
++}
+-- 
+2.53.0
+

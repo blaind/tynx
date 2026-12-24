@@ -1,20 +1,22 @@
 # CubeCL external WGPU patch series
 
-These fifteen patches are the reviewable source record for the CubeCL changes in
-the pinned commit. All but the tenth are what Tynx's `external-wgpu` adapter needs:
+These twenty patches are the reviewable source record for the CubeCL changes in
+the pinned commit. Most of them are what Tynx's `external-wgpu` adapter needs:
 registering a buffer another wgpu user allocated as a CubeCL handle that operations
 never write their output over, releasing unused registrations without emptying
 CubeCL's own memory pools and reporting how many went back and how many remain,
 leaving the error and device-lost callbacks of a device CubeCL did not create to its
 owner, failing every read of what depends on an allocation the device had no memory
 for, and going on after that once the memory is free. The tenth lets a stream run
-without kernel tuning. Tynx does not use it, but PyBevy does, and both share one
-revision. Applied in lexical order to CubeCL `v0.11.4` (`d092bd99`), they produce the
-tree of the `pybevy/next` branch of
-[blaind/cubecl](https://github.com/blaind/cubecl) at `c11204fe`:
+without kernel tuning, which PyBevy uses, and the last three choose better kernels
+for it. Tynx rates some of them through `set_guess_hint`. The sixteenth and the
+seventeenth keep a caller that only polls a run from waiting for the compiler.
+Applied in lexical order to CubeCL `v0.11.4` (`d092bd99`), they produce the tree of
+the `pybevy/next` branch of [blaind/cubecl](https://github.com/blaind/cubecl) at
+`fcda5e3f`:
 
 ```text
-24335b4c439c15b07deebf28ab3122fb790f5e51
+d9f242cdec2531cb08ac57b2c06c66280f23b02a
 ```
 
 Tynx builds do not apply these files. The workspace `[patch.crates-io]` table
