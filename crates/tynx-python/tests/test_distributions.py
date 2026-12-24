@@ -225,3 +225,32 @@ def test_normal_validate_args_false_consistently_skips_scale_checks() -> None:
 
     assert scalar.scale.item() == pytest.approx(-1.0)
     assert tensor.scale is tensor_scale
+
+
+def test_categorical_with_an_impossible_class_has_finite_entropy() -> None:
+    masked = tynx.distributions.Categorical(logits=tynx.Tensor([[-math.inf, 0.0, 0.0]]))
+    certain = tynx.distributions.Categorical(probs=tynx.Tensor([[1.0, 0.0]]))
+
+    assert masked.entropy().tolist() == pytest.approx([math.log(2.0)])
+    assert masked.log_prob(tynx.Tensor([0], dtype="int64")).tolist() == [-math.inf]
+    assert certain.entropy().tolist() == pytest.approx([1.192093e-07], rel=1e-4)
+    assert certain.log_prob(tynx.Tensor([1], dtype="int64")).tolist() == pytest.approx(
+        [-15.942385]
+    )
+
+
+def test_categorical_entropy_gradient_ignores_an_impossible_class() -> None:
+    logits = tynx.Tensor([[0.5, -0.5]], requires_grad=True)
+    mask = tynx.Tensor([[0.0, 0.0, -math.inf]])
+    padded = tynx.cat([logits, tynx.Tensor([[0.0]])], dim=1) + mask
+
+    tynx.distributions.Categorical(logits=padded).entropy().sum().backward()
+
+    assert logits.grad is not None
+    assert all(math.isfinite(value) for value in logits.grad.tolist()[0])
+
+
+def test_categorical_without_classes_does_not_panic() -> None:
+    empty = tynx.distributions.Categorical(logits=tynx.zeros(3, 0))
+
+    assert empty.entropy().tolist() == [0.0, 0.0, 0.0]
