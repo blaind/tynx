@@ -6508,6 +6508,7 @@ dependencies = [
 name = "tynx-python"
 version = "0.2.0"
 dependencies = [
+ "burn",
  "fragile",
  "numpy",
  "pollster",

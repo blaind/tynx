@@ -4,6 +4,7 @@ use _tynx::{
     external_copy_source, external_int_copy_source, init_module, wrap_external_int_tensor,
     wrap_external_tensor,
 };
+use burn::tensor::Tensor;
 use pyo3::{
     exceptions::{PyTypeError, PyValueError},
     prelude::*,
@@ -793,18 +794,16 @@ fn refuses_f16_compute_on_a_device_without_half_precision_kernels() {
     Python::initialize();
     let (context, _, _) = noop_context();
     assert!(!context.supports_dtype(DType::F16));
-    // Adoption refuses float16 on this device, so place the storage directly. Every check below
-    // must refuse before a kernel runs.
+    // Adoption refuses float16 on this device, and Tynx keeps such numbers as float32 there, so
+    // place the storage with Burn. Every check below must refuse before a kernel runs.
     let bytes = [0x3800_u16, 0xBC00]
         .iter()
         .flat_map(|bits| bits.to_ne_bytes())
         .collect::<Vec<_>>();
-    let half = DynTensor::from_data(
+    let half = DynTensor::R1(Tensor::from_data(
         TensorData::from_bytes_vec(bytes, [2], DType::F16),
-        1,
-        &context.device(),
-    )
-    .unwrap();
+        (&context.device(), DType::F16),
+    ));
     let floats = DynTensor::from_data(
         TensorData::new(vec![0.5_f32, -1.0], [2]),
         1,

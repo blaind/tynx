@@ -22,6 +22,7 @@ tynx-capture = { path = "../tynx-capture" }
 tynx-train = { path = "../tynx-train" }
 
 [dev-dependencies]
+burn = { version = "0.22.1", default-features = false }
 pollster = "0.4"
 wgpu = { version = "=30.0.1", default-features = false, features = ["noop"] }
 
