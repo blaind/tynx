@@ -1,6 +1,7 @@
 """Categorical and Normal distribution behavior."""
 
 import math
+from typing import cast
 
 import pytest
 import tynx
@@ -234,9 +235,7 @@ def test_categorical_with_an_impossible_class_has_finite_entropy() -> None:
     assert masked.entropy().tolist() == pytest.approx([math.log(2.0)])
     assert masked.log_prob(tynx.Tensor([0], dtype="int64")).tolist() == [-math.inf]
     assert certain.entropy().tolist() == pytest.approx([1.192093e-07], rel=1e-4)
-    assert certain.log_prob(tynx.Tensor([1], dtype="int64")).tolist() == pytest.approx(
-        [-15.942385]
-    )
+    assert certain.log_prob(tynx.Tensor([1], dtype="int64")).tolist() == pytest.approx([-15.942385])
 
 
 def test_categorical_entropy_gradient_ignores_an_impossible_class() -> None:
@@ -247,10 +246,23 @@ def test_categorical_entropy_gradient_ignores_an_impossible_class() -> None:
     tynx.distributions.Categorical(logits=padded).entropy().sum().backward()
 
     assert logits.grad is not None
-    assert all(math.isfinite(value) for value in logits.grad.tolist()[0])
+    assert all(
+        math.isfinite(value) for value in cast(list[float], logits.grad.reshape(-1).tolist())
+    )
 
 
 def test_categorical_without_classes_does_not_panic() -> None:
     empty = tynx.distributions.Categorical(logits=tynx.zeros(3, 0))
 
     assert empty.entropy().tolist() == [0.0, 0.0, 0.0]
+
+
+def test_float16_categorical_with_an_impossible_class_has_finite_entropy() -> None:
+    masked = tynx.distributions.Categorical(
+        logits=tynx.Tensor([[-math.inf, 0.0, 0.0]], dtype="float16")
+    )
+    certain = tynx.distributions.Categorical(probs=tynx.Tensor([[1.0, 0.0]], dtype="float16"))
+
+    assert masked.entropy().dtype == "float16"
+    assert masked.entropy().tolist() == pytest.approx([math.log(2.0)], abs=1e-3)
+    assert certain.entropy().tolist() == pytest.approx([0.0009775], rel=1e-3)

@@ -7,9 +7,9 @@ from typing import Union as _Union
 from ._tynx import Tensor, _categorical_sample, _normal_sample
 from ._tynx import zeros as _zeros
 
-
-_EPSILON = 1.1920928955078125e-07
-_LOWEST = -3.4028234663852886e38
+# Machine epsilon and the lowest finite value of each floating-point dtype.
+_EPSILON = {"float32": 1.1920928955078125e-07, "float16": 0.0009765625}
+_LOWEST = {"float32": -3.4028234663852886e38, "float16": -65504.0}
 
 
 def _broadcast_shape(
@@ -66,7 +66,8 @@ class Categorical:
             normalized = probs / probs.sum(dim=-1, keepdim=True)
             self.probs = normalized
             # Like PyTorch, keep the logarithm of a zero probability finite.
-            self.logits = normalized.clamp(_EPSILON, 1.0 - _EPSILON).log()
+            epsilon = _EPSILON[normalized.dtype]
+            self.logits = normalized.clamp(epsilon, 1.0 - epsilon).log()
 
     def sample(
         self,
@@ -107,7 +108,7 @@ class Categorical:
     def entropy(self) -> Tensor:
         """Return Shannon entropy over the final category dimension."""
         # A class with zero probability adds nothing: its logit is -inf, and 0 * -inf is NaN.
-        return -(self.probs * self.logits.clamp(min=_LOWEST)).sum(dim=-1)
+        return -(self.probs * self.logits.clamp(min=_LOWEST[self.logits.dtype])).sum(dim=-1)
 
 
 class Normal:
