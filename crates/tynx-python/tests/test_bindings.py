@@ -1928,3 +1928,11 @@ def test_gradients_pass_a_zero_length_reshape() -> None:
 
     assert weight.grad is not None
     assert weight.grad.tolist() == [3.0]
+
+
+def test_softmax_over_a_zero_length_dimension_is_empty() -> None:
+    empty = tynx.zeros(3, 0)
+
+    assert empty.softmax(-1).shape == (3, 0)
+    assert empty.log_softmax(1).shape == (3, 0)
+    assert tynx.zeros(0, 3).softmax(0).shape == (0, 3)

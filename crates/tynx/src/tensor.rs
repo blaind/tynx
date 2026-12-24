@@ -2439,11 +2439,18 @@ impl DynTensor {
 
     /// Apply softmax along one dimension.
     pub fn softmax(self, dim: usize) -> Self {
+        // Burn takes a maximum along the dimension, which it cannot do over no elements.
+        if self.dims()[dim] == 0 {
+            return self;
+        }
         map_float!(self, |tensor| activation::softmax(tensor, dim))
     }
 
     /// Apply log-softmax along one dimension.
     pub fn log_softmax(self, dim: usize) -> Self {
+        if self.dims()[dim] == 0 {
+            return self;
+        }
         map_float!(self, |tensor| activation::log_softmax(tensor, dim))
     }
 
