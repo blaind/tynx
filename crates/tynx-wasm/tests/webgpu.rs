@@ -30,6 +30,15 @@ const BYTES_MODEL: &[u8] = &[
     0x04, 0x0a, 0x02, 0x08, 0x03, 0x42, 0x04, 0x0a, 0x00, 0x10, 0x0d,
 ];
 
+/// `y = ReduceSum(x)` over all values.
+const SUM_MODEL: &[u8] = &[
+    0x08, 0x08, 0x3a, 0x46, 0x0a, 0x22, 0x0a, 0x01, 0x78, 0x12, 0x01, 0x79, 0x22, 0x09, 0x52, 0x65,
+    0x64, 0x75, 0x63, 0x65, 0x53, 0x75, 0x6d, 0x2a, 0x0f, 0x0a, 0x08, 0x6b, 0x65, 0x65, 0x70, 0x64,
+    0x69, 0x6d, 0x73, 0x18, 0x00, 0xa0, 0x01, 0x02, 0x12, 0x01, 0x67, 0x5a, 0x10, 0x0a, 0x01, 0x78,
+    0x12, 0x0b, 0x0a, 0x09, 0x08, 0x01, 0x12, 0x05, 0x0a, 0x03, 0x12, 0x01, 0x6e, 0x62, 0x0b, 0x0a,
+    0x01, 0x79, 0x12, 0x06, 0x0a, 0x04, 0x08, 0x01, 0x12, 0x00, 0x42, 0x02, 0x10, 0x0d,
+];
+
 #[wasm_bindgen_test]
 async fn runs_onnx_on_swiftshader_webgpu() {
     // The second session reuses the WebGPU runtime the first one registered.
@@ -99,4 +108,24 @@ async fn takes_an_image_of_bytes() {
     let floats = [0.0_f32, 128.0, 255.0].iter().flat_map(|x| x.to_le_bytes());
     assert_eq!(outputs[0].element_type(), "float32");
     assert_eq!(outputs[0].bytes(), floats.collect::<Vec<_>>());
+}
+
+/// A 32-bit float cannot count on from 16,777,216, so the ones are lost if they are added to it one
+/// after the other.
+#[wasm_bindgen_test]
+async fn a_long_sum_keeps_its_digits() {
+    let session = WasmSession::with_webgpu(SUM_MODEL)
+        .await
+        .expect("create WebGPU session");
+    let mut values = vec![1.0; 1 << 16];
+    values[0] = 16_777_216.0;
+
+    let output = session
+        .run(values, vec![1 << 16])
+        .await
+        .expect("run ReduceSum model");
+
+    let missing = 16_777_216 + (1 << 16) - 1 - output[0] as i64;
+    // Only those that are added in one step with the large number: a row of 256
+    assert!(missing.abs() < 256, "{missing} are missing");
 }

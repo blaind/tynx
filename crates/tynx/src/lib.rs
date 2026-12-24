@@ -9,6 +9,8 @@ mod host;
 mod initializer;
 mod interpreter;
 mod session;
+#[cfg(any(target_family = "wasm", test))]
+mod sums;
 mod tensor;
 mod value;
 mod workspace;

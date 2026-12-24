@@ -2045,6 +2045,10 @@ impl DynTensor {
     pub fn sum_dims(mut self, dims: &[usize]) -> Self {
         let input_dims = self.dims();
         if !input_dims.contains(&0) {
+            #[cfg(target_family = "wasm")]
+            if self.device() != Device::flex() {
+                return map_float!(self, |tensor| crate::sums::sum(tensor, dims));
+            }
             return map_float!(self, |tensor| tensor.sum_dims(dims));
         }
 
@@ -2076,6 +2080,10 @@ impl DynTensor {
 
     /// Average elements along dimensions while retaining singleton dimensions.
     pub fn mean_dims(self, dims: &[usize]) -> Self {
+        #[cfg(target_family = "wasm")]
+        if self.device() != Device::flex() {
+            return map_float!(self, |tensor| crate::sums::mean(tensor, dims));
+        }
         map_float!(self, |tensor| tensor.mean_dims(dims))
     }
 
