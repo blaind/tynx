@@ -1,0 +1,348 @@
+From 5cb35dcf57204e4f8b1a98b87ca9316d1b8496af Mon Sep 17 00:00:00 2001
+From: Mika Vatanen <blaind@blaind.net>
+Date: Thu, 24 Dec 2026 15:31:37 +0200
+Subject: [PATCH] fix(throughput): report a full device instead of timing
+ nothing
+
+The memory probes reserve their buffers and verify one pass, because a launch
+over a buffer that was never allocated does nothing and is over at once. The
+probes for arithmetic and for the cost of a launch did not. On a device without
+memory the ranking took the empty launch for a very fast one and raised the
+iterations until they no longer fitted into the 32 bits of the kernel, which
+panicked on the device thread. With a little less speed it would have stored a
+peak that no device has.
+
+These probes now reserve and verify as the others do, and report `Allocation` or
+`Launch`, which nothing caches. The ranking also gets the ceiling that the
+warmup has.
+---
+ .../src/throughput/benchmarker.rs             | 22 ++++++++++--
+ crates/cubecl-std/src/throughput/base.rs      |  8 ++---
+ .../src/throughput/runners/compute_cmma.rs    | 19 +++++-----
+ .../src/throughput/runners/compute_direct.rs  | 21 ++++++-----
+ .../src/throughput/runners/launch_overhead.rs | 14 ++++----
+ crates/cubecl-wgpu/tests/full_device.rs       | 36 ++++++++++++++++++-
+ 6 files changed, 91 insertions(+), 29 deletions(-)
+
+diff --git a/crates/cubecl-runtime/src/throughput/benchmarker.rs b/crates/cubecl-runtime/src/throughput/benchmarker.rs
+index b923cd12..0e6e0b0e 100644
+--- a/crates/cubecl-runtime/src/throughput/benchmarker.rs
++++ b/crates/cubecl-runtime/src/throughput/benchmarker.rs
+@@ -33,6 +33,11 @@ const SAMPLE_PATIENCE: usize = 12;
+ /// of the fixed cost of a launch than the rest.
+ const TARGET_DURATION: Duration = Duration::from_millis(20);
+ 
++/// Iterations a launch is grown to at most, unless the kernel needs more. A
++/// kernel takes the count as a number of 32 bits, and a launch that did
++/// nothing seems fast enough for any.
++const MAX_ITERATIONS: usize = 1 << 24;
++
+ /// Samples a ranking pass keeps the fastest of. A count and not a wall clock:
+ /// under a budget a short pass draws more, and the fastest of more is faster.
+ const RANK_SAMPLES: usize = 3;
+@@ -190,7 +195,7 @@ impl ThroughputBenchmarker {
+         let scaled = iterations as f64 * (TARGET_DURATION.as_secs_f64() / took);
+ 
+         if scaled.is_finite() {
+-            (scaled as usize).max(1)
++            (scaled as usize).clamp(1, MAX_ITERATIONS)
+         } else {
+             iterations
+         }
+@@ -211,7 +216,6 @@ impl ThroughputBenchmarker {
+         sample: impl Fn(usize) -> Duration,
+     ) -> usize {
+         const MAX_WARMUP: usize = 50;
+-        const MAX_ITERATIONS: usize = 1 << 24;
+         // A timer reading zero says nothing about the pass, so doubling against
+         // it converges on nothing and stops early. An iteration is a real launch
+         // for the probe that measures launches, which pays for every one.
+@@ -482,6 +486,20 @@ mod tests {
+         assert_eq!(fast.iterations, 200_000);
+     }
+ 
++    /// A launch that a device skipped comes back at once, whatever it was asked for.
++    #[test]
++    fn ranking_has_the_ceiling_of_the_warmup() {
++        let config = KernelConfig {
++            sample: Box::new(|_| Duration::from_nanos(100)),
++            ops_count: 1,
++            min_iterations: 1,
++        };
++
++        let ranked = ThroughputBenchmarker::rank(&config, MAX_ITERATIONS);
++
++        assert_eq!(ranked.iterations, MAX_ITERATIONS);
++    }
++
+     /// A shape's first launch carries compiling and faulting it in, which is
+     /// not what a pass of it costs. Settling the count from that ranks a shape
+     /// the sweep has not seen before below one it has.
+diff --git a/crates/cubecl-std/src/throughput/base.rs b/crates/cubecl-std/src/throughput/base.rs
+index d9923730..2d15f3f2 100644
+--- a/crates/cubecl-std/src/throughput/base.rs
++++ b/crates/cubecl-std/src/throughput/base.rs
+@@ -96,7 +96,7 @@ fn working_set_cap(client: &Client, access: MemoryAccess) -> u64 {
+ /// no such operation, [`NoTiming`](ThroughputError::NoTiming) where it does
+ /// and reported no elapsed time, [`Allocation`](ThroughputError::Allocation)
+ /// where it has no room for the probe's buffers, [`Launch`](ThroughputError::Launch)
+-/// where a memory probe's kernel did not run. None of them is cached, so a
++/// where a probe's kernel did not run. None of them is cached, so a
+ /// device that was full is measured the next time it is asked.
+ pub fn measure_peak_throughput(
+     client: &Client,
+@@ -152,14 +152,14 @@ fn probe(client: &Client, key: ThroughputKey) -> Result<ThroughputValue, Through
+     match key.mode {
+         ThroughputMode::ComputeDirect { dtype } => {
+             ShapeSweep::new(compute_direct_shapes(client, dtype, launch_config))
+-                .fastest(|(dtype, config)| Ok(compute_direct::build_kernel(client, dtype, config)))
++                .fastest(|(dtype, config)| compute_direct::build_kernel(client, dtype, config))
+                 .map(|(value, _)| value)
+         }
+         ThroughputMode::ComputeCmma {
+             config: cmma_config,
+             ..
+         } => ShapeSweep::new(alloc::vec![launch_config])
+-            .fastest(|config| Ok(compute_cmma::build_kernel(client, key, cmma_config, config)))
++            .fastest(|config| compute_cmma::build_kernel(client, key, cmma_config, config))
+             .map(|(value, _)| value),
+         ThroughputMode::Memory(spec) => {
+             let (value, fastest) = ShapeSweep::new(WorkerSweep::shapes(
+@@ -178,7 +178,7 @@ fn probe(client: &Client, key: ThroughputKey) -> Result<ThroughputValue, Through
+             Ok(value)
+         }
+         ThroughputMode::Launch => ShapeSweep::new(alloc::vec![launch_config])
+-            .fastest(|config| Ok(launch_overhead::build_kernel(client, key, config)))
++            .fastest(|config| launch_overhead::build_kernel(client, key, config))
+             .map(|(value, _)| value),
+     }
+ }
+diff --git a/crates/cubecl-std/src/throughput/runners/compute_cmma.rs b/crates/cubecl-std/src/throughput/runners/compute_cmma.rs
+index ca17f96b..43aa9b70 100644
+--- a/crates/cubecl-std/src/throughput/runners/compute_cmma.rs
++++ b/crates/cubecl-std/src/throughput/runners/compute_cmma.rs
+@@ -1,33 +1,35 @@
+ use cubecl::prelude::*;
+ use cubecl_core as cubecl;
+-use cubecl_runtime::throughput::{CmmaDims, ComputeCmmaConfig, KernelConfig, ThroughputKey};
++use cubecl_runtime::throughput::{
++    CmmaDims, ComputeCmmaConfig, KernelConfig, ThroughputError, ThroughputKey,
++};
+ 
+-use crate::throughput::LaunchConfig;
++use crate::throughput::{LaunchConfig, memory_probe};
+ 
+ pub fn build_kernel(
+     client: &Client,
+     key: ThroughputKey,
+     cmma_config: ComputeCmmaConfig,
+     config: LaunchConfig,
+-) -> KernelConfig {
++) -> Result<KernelConfig, ThroughputError> {
+     let client = client.clone();
+     let dtype = key.dtype();
+ 
+     let ops_per_cmma = 2 * cmma_config.cmma_dims.num_elems();
+     let out_bytes =
+         cmma_config.cmma_dims.m * cmma_config.cmma_dims.n * cmma_config.accumulator_type.size();
++    let [out] = memory_probe::reserve(&client, [out_bytes])?;
++    let (verifier, written) = (client.clone(), out.clone());
+ 
+     let sample = Box::new(move |iterations: usize| {
+         let start = cubecl_common::profile::Instant::now();
+         unsafe {
+-            let out = client.empty(out_bytes);
+-
+             compute_cmma_throughput::launch_unchecked(
+                 &client,
+                 CubeCount::Static(config.cube_count as u32, 1, 1),
+                 config.cube_dim,
+                 config.vector_size,
+-                BufferArg::from_raw_parts(out, 1),
++                BufferArg::from_raw_parts(out.clone(), 1),
+                 iterations,
+                 cmma_config.cmma_dims,
+                 dtype,
+@@ -37,15 +39,16 @@ pub fn build_kernel(
+         let _ = cubecl_core::future::block_on(client.sync());
+         start.elapsed()
+     });
++    memory_probe::verify(&verifier, &sample, &written)?;
+ 
+     let planes_per_cube = config.cube_dim.num_elems() as usize / config.plane_size;
+     let ops_count = config.cube_count * planes_per_cube * ops_per_cmma;
+ 
+-    KernelConfig {
++    Ok(KernelConfig {
+         sample,
+         ops_count,
+         min_iterations: 1,
+-    }
++    })
+ }
+ 
+ #[cube(launch_unchecked)]
+diff --git a/crates/cubecl-std/src/throughput/runners/compute_direct.rs b/crates/cubecl-std/src/throughput/runners/compute_direct.rs
+index ec1ed2c9..a957407d 100644
+--- a/crates/cubecl-std/src/throughput/runners/compute_direct.rs
++++ b/crates/cubecl-std/src/throughput/runners/compute_direct.rs
+@@ -1,25 +1,29 @@
+ use cubecl::prelude::*;
+ use cubecl_core::{self as cubecl, frontend::fma, ir::ElemType};
+-use cubecl_runtime::throughput::KernelConfig;
++use cubecl_runtime::throughput::{KernelConfig, ThroughputError};
+ 
+-use crate::throughput::LaunchConfig;
++use crate::throughput::{LaunchConfig, memory_probe};
+ 
+-pub fn build_kernel(client: &Client, dtype: ElemType, config: LaunchConfig) -> KernelConfig {
++pub fn build_kernel(
++    client: &Client,
++    dtype: ElemType,
++    config: LaunchConfig,
++) -> Result<KernelConfig, ThroughputError> {
+     let client = client.clone();
++    let [out] = memory_probe::reserve(&client, [config.vector_size * dtype.size()])?;
++    let (verifier, written) = (client.clone(), out.clone());
+ 
+     let use_fma = matches!(dtype, ElemType::Float(_));
+ 
+     let sample = Box::new(move |iterations: usize| {
+         let start = cubecl_common::profile::Instant::now();
+         unsafe {
+-            let out = client.empty(config.vector_size * dtype.size());
+-
+             compute_direct_throughput::launch_unchecked(
+                 &client,
+                 CubeCount::Static(config.cube_count as u32, 1, 1),
+                 config.cube_dim,
+                 config.vector_size,
+-                BufferArg::from_raw_parts(out, 1),
++                BufferArg::from_raw_parts(out.clone(), 1),
+                 iterations,
+                 use_fma,
+                 dtype,
+@@ -28,6 +32,7 @@ pub fn build_kernel(client: &Client, dtype: ElemType, config: LaunchConfig) -> K
+         let _ = cubecl_core::future::block_on(client.sync());
+         start.elapsed()
+     });
++    memory_probe::verify(&verifier, &sample, &written)?;
+ 
+     // `CHAINS` independent accumulators per lane, each retiring one fma (two flops) or one mul.
+     let ops_per_chain = if use_fma { 2 } else { 1 };
+@@ -37,11 +42,11 @@ pub fn build_kernel(client: &Client, dtype: ElemType, config: LaunchConfig) -> K
+         * config.cube_dim.num_elems() as usize
+         * config.vector_size;
+ 
+-    KernelConfig {
++    Ok(KernelConfig {
+         sample,
+         ops_count,
+         min_iterations: 1,
+-    }
++    })
+ }
+ 
+ /// Independent accumulator chains per lane to hide arithmetic latency.
+diff --git a/crates/cubecl-std/src/throughput/runners/launch_overhead.rs b/crates/cubecl-std/src/throughput/runners/launch_overhead.rs
+index 6c2f8c0c..46bdaa1e 100644
+--- a/crates/cubecl-std/src/throughput/runners/launch_overhead.rs
++++ b/crates/cubecl-std/src/throughput/runners/launch_overhead.rs
+@@ -1,16 +1,17 @@
+ use cubecl::prelude::*;
+ use cubecl_core as cubecl;
+ 
++use crate::throughput::memory_probe;
++
+ pub fn build_kernel(
+     client: &cubecl_runtime::client::Client,
+     _key: cubecl_runtime::throughput::ThroughputKey,
+     _config: super::super::LaunchConfig,
+-) -> cubecl_runtime::throughput::KernelConfig {
++) -> Result<cubecl_runtime::throughput::KernelConfig, cubecl_runtime::throughput::ThroughputError> {
+     let client = client.clone();
++    let [input, output] = memory_probe::reserve(&client, [core::mem::size_of::<i32>(); 2])?;
++    let (verifier, written) = (client.clone(), output.clone());
+     let sample = alloc::boxed::Box::new(move |iterations: usize| {
+-        let input = client.empty(core::mem::size_of::<i32>());
+-        let output = client.empty(core::mem::size_of::<i32>());
+-
+         // Opened before the window and read only if the device times nothing:
+         // the fallback has to span the same launches, so it starts with them.
+         let start = cubecl_common::profile::Instant::now();
+@@ -66,12 +67,13 @@ pub fn build_kernel(
+             start.elapsed()
+         })
+     });
++    memory_probe::verify(&verifier, &sample, &written)?;
+ 
+-    cubecl_runtime::throughput::KernelConfig {
++    Ok(cubecl_runtime::throughput::KernelConfig {
+         sample,
+         ops_count: 1,
+         min_iterations: 1,
+-    }
++    })
+ }
+ 
+ #[cube(launch_unchecked)]
+diff --git a/crates/cubecl-wgpu/tests/full_device.rs b/crates/cubecl-wgpu/tests/full_device.rs
+index 9be18e46..8ebbdda1 100644
+--- a/crates/cubecl-wgpu/tests/full_device.rs
++++ b/crates/cubecl-wgpu/tests/full_device.rs
+@@ -16,13 +16,18 @@
+ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+ 
+ use cubecl_core as cubecl;
+-use cubecl_core::prelude::*;
++use cubecl_core::{
++    ir::{ElemType, FloatKind},
++    prelude::*,
++};
+ use cubecl_environment::future::block_on;
+ use cubecl_server::{
+     client::Client,
+     runtime::Runtime,
+     server::{Handle, ServerError},
++    throughput::{ThroughputBenchmarker, ThroughputError, ThroughputKey, ThroughputMode},
+ };
++use cubecl_std::throughput::{LaunchConfig, compute_direct, launch_overhead};
+ use cubecl_wgpu::{
+     AutoCompiler, RuntimeOptions, WgpuRuntime, WgpuServer, WgpuSetup, init_device, wgpu,
+ };
+@@ -385,3 +390,32 @@ fn a_run_that_left_no_memory_for_arguments_has_right_results() {
+     small.compute(20 << 20);
+     assert_eq!(*small.errors.lock().unwrap(), Vec::<String>::new());
+ }
++
++/// A tune measures the device first. A launch that did nothing is over at once, and would pass for
++/// a very fast device.
++#[test]
++fn a_full_device_is_not_measured() {
++    let small = small_device!(with_limit);
++    let taken = small.fill();
++    let dtype = ElemType::Float(FloatKind::F32);
++    let key = ThroughputKey {
++        mode: ThroughputMode::Launch,
++    };
++    let config = LaunchConfig {
++        cube_count: 1,
++        plane_size: 1,
++        cube_dim: CubeDim::new_1d(64),
++        vector_size: 1,
++    };
++    // Not through the cache, which may know this card.
++    let compute = || compute_direct::build_kernel(&small.client, dtype, config);
++    let launch = || launch_overhead::build_kernel(&small.client, key, config);
++    assert_eq!(compute().err(), Some(ThroughputError::Allocation));
++    assert_eq!(launch().err(), Some(ThroughputError::Allocation));
++
++    drop(taken);
++    for probe in [compute().unwrap(), launch().unwrap()] {
++        let rate = ThroughputBenchmarker::sample(probe).ops_per_s();
++        assert!(rate.is_finite() && rate > 0.0, "{rate}");
++    }
++}
+-- 
+2.53.0
+

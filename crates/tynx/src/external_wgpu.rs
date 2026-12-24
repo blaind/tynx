@@ -1152,6 +1152,8 @@ mod tests {
         supports_dtype,
     };
 
+    type Heard = Arc<Mutex<Vec<String>>>;
+
     #[derive(Debug)]
     struct Owner;
 
@@ -1216,10 +1218,6 @@ mod tests {
         eprintln!("SKIPPED {test}: {reason}");
     }
 
-    fn executing_setup() -> Option<WgpuSetup> {
-        executing_setup_within(None)
-    }
-
     fn storage_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -1231,34 +1229,58 @@ mod tests {
         })
     }
 
-    /// Take the device's memory, until there is none for the arguments of a kernel. `None` if it
-    /// gets more than 2 GiB.
-    fn fill(device: &wgpu::Device) -> Option<Vec<wgpu::Buffer>> {
-        let mut taken = Vec::new();
-        let mut left: u64 = 2 << 30;
-        for size in [16 << 20, 1 << 20, 32 << 10] {
-            loop {
-                left = left.checked_sub(size)?;
-                let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                let buffer = storage_buffer(device, size);
-                if pollster::block_on(scope.pop()).is_some() {
-                    break;
-                }
-                taken.push(buffer);
-            }
-        }
-        Some(taken)
+    /// A context on a device of its own, with a limit of 64 MiB, and what the error handler of the
+    /// device's owner hears.
+    fn small_context(test: &str) -> Option<(ExternalWgpuContext, wgpu::Device, Heard)> {
+        let Some(setup) = executing_setup() else {
+            skip(test, "no executing WGPU adapter");
+            return None;
+        };
+        let device = setup.device.clone();
+        let heard = Heard::default();
+        let errors = heard.clone();
+        device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+            errors.lock().unwrap().push(error.to_string());
+        }));
+        let options = RuntimeOptions {
+            max_memory: Some(64 << 20),
+            ..RuntimeOptions::default()
+        };
+        let context = ExternalWgpuContext::from_wgpu_setup(setup, options).unwrap();
+        Some((context, device, heard))
     }
 
-    /// `memory` is the part of the card that the device may use, in percent. The driver counts only
-    /// this process, so nobody else misses it.
-    fn executing_setup_within(memory: Option<u8>) -> Option<WgpuSetup> {
+    /// Take the rest of the limit, so that a kernel finds no memory for its arguments either.
+    fn fill(context: &ExternalWgpuContext) -> Vec<Handle> {
+        let client = runtime_client(&context.runtime_device);
+        let take = |()| {
+            let mut taken = Vec::new();
+            for size in [1 << 20, 1 << 10, 32] {
+                loop {
+                    let buffer = client.empty(size);
+                    if client.check([&buffer]).is_err() {
+                        break;
+                    }
+                    taken.push(buffer);
+                }
+            }
+            taken
+        };
+        client.memory_dedicated_allocation((), take)
+    }
+
+    fn first_four(tensor: &DynTensor) -> DynTensor {
+        let part = [Slice::new(0, Some(1), 1), Slice::new(0, Some(4), 1)];
+        tensor.clone().slice(&part).reshape(vec![4]).unwrap()
+    }
+
+    fn numbers(tensor: DynTensor) -> Vec<f32> {
+        tensor.try_into_data().unwrap().iter::<f32>().collect()
+    }
+
+    fn executing_setup() -> Option<WgpuSetup> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
-            memory_budget_thresholds: wgpu::MemoryBudgetThresholds {
-                for_resource_creation: memory,
-                for_device_loss: None,
-            },
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -1524,52 +1546,25 @@ mod tests {
 
     #[test]
     fn nothing_leaves_a_full_device_that_it_never_computed() {
-        let test = "full engine device test";
-        let Some(setup) = executing_setup_within(Some(2)) else {
-            return skip(test, "no executing WGPU adapter");
+        let Some((context, device, heard)) = small_context("full engine device test") else {
+            return;
         };
-        let heard = Arc::new(Mutex::new(Vec::new()));
-        let errors = heard.clone();
-        setup
-            .device
-            .on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
-                errors.lock().unwrap().push(error.to_string());
-            }));
-        let device = setup.device.clone();
-        let context =
-            ExternalWgpuContext::from_wgpu_setup(setup, RuntimeOptions::default()).unwrap();
         let destination = context
             .adopt_f32_write(writable_descriptor(&context, storage_buffer(&device, 256)))
             .unwrap();
-        let first_four = |tensor: &DynTensor| {
-            let part = [Slice::new(0, Some(1), 1), Slice::new(0, Some(4), 1)];
-            tensor.clone().slice(&part).reshape(vec![4]).unwrap()
-        };
-        // What small things need later, such as the arguments of a kernel.
-        let spare = storage_buffer(&device, 64 << 20);
-        let ones = DynTensor::full(&[2048, 2048], 1.0, &context.device(), DType::F32).unwrap();
+        let ones = DynTensor::full(&[1024, 1024], 1.0, &context.device(), DType::F32).unwrap();
+        let first = ones.clone().mul_scalar(3.0);
+        let part = first_four(&first);
+        assert_eq!(numbers(part.clone()), [3.0; 4]);
 
-        // 2 GiB, of which the device gets a few hundred MiB.
-        let mut kept = Vec::new();
-        let is_full = (1..=128_u8).any(|step| {
-            let next = ones.clone().mul_scalar(f64::from(step));
-            kept.push(next.clone());
-            let Ok(data) = next.try_into_data() else {
-                return true;
-            };
-            let values = data.as_slice::<f32>().unwrap();
-            assert!(
-                values.iter().all(|value| *value == f32::from(step)),
-                "{step}"
-            );
-            false
-        });
-        if !is_full {
-            return skip(test, "the driver has no memory budget");
-        }
-        spare.destroy();
-
-        let failed = kept.last().unwrap();
+        // Twice the limit
+        let kept = (0..32)
+            .map(|step| ones.clone().mul_scalar(f64::from(step)))
+            .collect::<Vec<_>>();
+        let failed = kept
+            .iter()
+            .find(|result| (*result).clone().try_into_data().is_err())
+            .unwrap();
         let ways_out = [
             failed.clone().try_into_data(),
             failed.clone().read(),
@@ -1586,54 +1581,75 @@ mod tests {
             .to_string();
         assert!(error.contains("out of device memory"), "{error}");
 
-        // What the device computed is still right, and it goes on with the memory it gets back.
-        let values = |tensor: DynTensor| {
-            let data = tensor.try_into_data().unwrap();
-            data.iter::<f32>().collect::<Vec<_>>()
-        };
-        assert_eq!(values(first_four(&kept[0])), [1.0; 4]);
-        kept.truncate(1);
-        let next = ones.mul_scalar(7.0);
-        context
-            .copy_f32_into(first_four(&next), destination.clone())
-            .unwrap();
-        assert_eq!(values(destination), [7.0; 4]);
+        // What the device computed before is still right.
+        assert_eq!(numbers(first), vec![3.0; 1024 * 1024]);
+        context.copy_f32_into(part, destination.clone()).unwrap();
+        assert_eq!(numbers(destination), [3.0; 4]);
         assert_eq!(*heard.lock().unwrap(), Vec::<String>::new());
+    }
 
-        // The budget counts the whole process, so the next small device needs this memory.
-        drop((kept, next));
-        context.reclaim_unused_external_buffers().unwrap();
-        runtime_client(&context.runtime_device)
-            .memory_cleanup()
+    /// A program that keeps many results, reads them at the end and then drops them, twice.
+    #[test]
+    fn a_run_that_filled_the_device_leaves_no_trace() {
+        let Some((context, device, heard)) = small_context("filled engine device test") else {
+            return;
+        };
+        let destination = context
+            .adopt_f32_write(writable_descriptor(&context, storage_buffer(&device, 256)))
             .unwrap();
+        let full = |dims: &[usize], value: f64| {
+            DynTensor::full(dims, value, &context.device(), DType::F32).unwrap()
+        };
+        for _ in 0..2 {
+            let ones = full(&[1024, 1024], 1.0);
+            let kept = (1..=100_u8)
+                .map(|step| ones.clone().mul_scalar(f64::from(step)))
+                .collect::<Vec<_>>();
+            let mut right = 0;
+            for (step, result) in (1..=100_u8).zip(&kept) {
+                match first_four(result).try_into_data() {
+                    Ok(data) => {
+                        let values = data.iter::<f32>().collect::<Vec<_>>();
+                        assert_eq!(values, [f32::from(step); 4]);
+                        right += 1;
+                    }
+                    Err(error) => {
+                        let error = error.to_string();
+                        assert!(error.contains("out of device memory"), "{error}");
+                    }
+                }
+            }
+            assert!(right < 50, "{right} of 100 fit into the limit");
+            drop((ones, kept));
+
+            assert_eq!(numbers(full(&[4], 2.0).mul_scalar(3.0)), [6.0; 4]);
+            let large = full(&[2048, 2048], 2.0).mul_scalar(4.0);
+            context
+                .copy_f32_into(first_four(&large), destination.clone())
+                .unwrap();
+            assert_eq!(numbers(destination.clone()), [8.0; 4]);
+        }
+        assert_eq!(*heard.lock().unwrap(), Vec::<String>::new());
     }
 
     /// A copy is a kernel, and there may be no memory for its arguments.
     #[test]
-    fn reports_a_copy_that_a_full_device_lost() {
-        let test = "lost copy test";
-        let Some(setup) = executing_setup_within(Some(2)) else {
-            return skip(test, "no executing WGPU adapter");
+    fn copies_on_a_full_device() {
+        let Some((context, device, heard)) = small_context("full device copy test") else {
+            return;
         };
-        let device = setup.device.clone();
-        let context =
-            ExternalWgpuContext::from_wgpu_setup(setup, RuntimeOptions::default()).unwrap();
         let destination = context
             .adopt_f32_write(writable_descriptor(&context, storage_buffer(&device, 256)))
             .unwrap();
         let data = crate::TensorData::new(vec![1.5_f32, -2.0, 3.25, 8.0], [4]);
         let source = DynTensor::from_data(data, 1, &context.device()).unwrap();
         assert!(source.clone().try_into_data().is_ok());
-        let Some(_taken) = fill(&device) else {
-            return skip(test, "the driver has no memory budget");
-        };
+        let _taken = fill(&context);
 
-        let error = context
-            .copy_f32_into(source, destination)
-            .unwrap_err()
-            .to_string();
+        context.copy_f32_into(source, destination.clone()).unwrap();
 
-        assert!(error.contains("out of device memory"), "{error}");
+        assert_eq!(numbers(destination), [1.5, -2.0, 3.25, 8.0]);
+        assert_eq!(*heard.lock().unwrap(), Vec::<String>::new());
     }
 
     #[test]

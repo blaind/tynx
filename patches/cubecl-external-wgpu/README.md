@@ -1,19 +1,20 @@
 # CubeCL external WGPU patch series
 
-These ten patches are the reviewable source record for the CubeCL changes in the
-pinned commit. Nine are what Tynx's `external-wgpu` adapter needs: registering a
-buffer another wgpu user allocated as a CubeCL handle that operations never write
-their output over, releasing unused registrations without emptying CubeCL's own
-memory pools and reporting how many went back and how many remain, leaving the
-error and device-lost callbacks of a device CubeCL did not create to its owner,
-and failing every read of what depends on an allocation the device had no memory
-for. The tenth lets a stream run without kernel tuning. Tynx does not use it, but
-PyBevy does, and both share one revision. Applied in lexical order to CubeCL
-`v0.11.4` (`d092bd99`), they produce the tree of the `pybevy/next` branch of
-[blaind/cubecl](https://github.com/blaind/cubecl) at `33b95818`:
+These fifteen patches are the reviewable source record for the CubeCL changes in
+the pinned commit. All but the tenth are what Tynx's `external-wgpu` adapter needs:
+registering a buffer another wgpu user allocated as a CubeCL handle that operations
+never write their output over, releasing unused registrations without emptying
+CubeCL's own memory pools and reporting how many went back and how many remain,
+leaving the error and device-lost callbacks of a device CubeCL did not create to its
+owner, failing every read of what depends on an allocation the device had no memory
+for, and going on after that once the memory is free. The tenth lets a stream run
+without kernel tuning. Tynx does not use it, but PyBevy does, and both share one
+revision. Applied in lexical order to CubeCL `v0.11.4` (`d092bd99`), they produce the
+tree of the `pybevy/next` branch of
+[blaind/cubecl](https://github.com/blaind/cubecl) at `c11204fe`:
 
 ```text
-288ae3bb95f77f130d907c7100657f0e5397bc66
+24335b4c439c15b07deebf28ab3122fb790f5e51
 ```
 
 Tynx builds do not apply these files. The workspace `[patch.crates-io]` table
@@ -46,11 +47,13 @@ which an engine-allocated buffer does not carry, so builds that also enable
 owns the device keeps its own error and device-lost callbacks; it should forward
 a device loss through `ExternalWgpuContext::report_device_lost` so CubeCL's sync
 points fail instead of waiting on a dead device. A failed allocation needs no
-report: only what depends on it fails, or every read if the device has no memory
-for the arguments of a kernel either. A browser tells of it too late for that, so
-there the engine has to watch its error handler. On wasm the engine's WebGPU
-device must enable `timestamp-query`: without it CubeCL times kernels on the host,
-which panics in a browser, so Tynx refuses the device at context creation.
+report: only what depends on it fails, and the device goes on. A browser tells of
+it too late for that, so there the engine has to watch its error handler.
+`CUBECL_WGPU_MAX_MEMORY` limits the bytes that CubeCL takes from a device, to leave
+some to the engine or to test what a program does without memory. On wasm the
+engine's WebGPU device must enable `timestamp-query`: without it CubeCL times
+kernels on the host, which panics in a browser, so Tynx refuses the device at
+context creation.
 Bevy 0.20's default `WgpuSettings` (`WgpuSettingsPriority::Functionality`, no
 `disabled_features`) requests every feature the adapter offers, so a default
 Bevy app has it wherever the browser exposes it. A host on another priority,

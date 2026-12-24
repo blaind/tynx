@@ -1,0 +1,113 @@
+From c11204fe141c3294e2a726fac712995781197d94 Mon Sep 17 00:00:00 2001
+From: Mika Vatanen <blaind@blaind.net>
+Date: Thu, 24 Dec 2026 15:32:45 +0200
+Subject: [PATCH] fix(wgpu): say why a launch found no memory for an output
+
+When one output of a launch was never allocated, the launch failed because the
+location of that memory was never initialized, and all its other outputs carried
+this. A fused kernel has many outputs, so a full device then looked like an
+error of the runtime. The reason is recorded with the memory, and the launch now
+fails with it: out of device memory.
+---
+ crates/cubecl-wgpu/src/compute/server.rs | 19 +++++++++-----
+ crates/cubecl-wgpu/tests/full_device.rs  | 33 ++++++++++++++++++++++++
+ 2 files changed, 46 insertions(+), 6 deletions(-)
+
+diff --git a/crates/cubecl-wgpu/src/compute/server.rs b/crates/cubecl-wgpu/src/compute/server.rs
+index aaaf96bb..f235afdb 100644
+--- a/crates/cubecl-wgpu/src/compute/server.rs
++++ b/crates/cubecl-wgpu/src/compute/server.rs
+@@ -209,7 +209,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
+         stream_id: StreamId,
+         bindings: KernelArguments,
+         compiler_info: CompilerInfo,
+-    ) -> Result<BindingsResource, IoError> {
++    ) -> Result<BindingsResource, ServerError> {
+         // Store all the resources we'll be using. This could be eliminated if
+         // there was a way to tie the lifetime of the resource to the memory handle.
+         let mut resources = Vec::with_capacity(bindings.resources.len());
+@@ -222,8 +222,17 @@ impl<C: WgpuCompiler> WgpuServer<C> {
+                         .stream(&stream_id)
+                         .capturing
+                         .touch(b.stream, b.memory.descriptor().location());
+-                    let stream = self.scheduler.stream(&b.stream);
+-                    let resource = stream.resource(b)?;
++                    let memory = b.memory.id();
++                    let (stream, failures) = self.scheduler.stream_and_failures(&b.stream);
++                    let resource = stream.resource(b).map_err(|err| {
++                        // Why an output has no memory says more than that it has none, and the
++                        // other outputs of the launch carry this error as well.
++                        failures
++                            .unallocated_failure(memory)
++                            .and_then(|failure| failures.error(failure))
++                            .cloned()
++                            .unwrap_or(ServerError::Io(err))
++                    })?;
+                     resources.push(resource);
+                 }
+                 KernelResource::TensorMap(_) => panic!("Tensor map not supported in wgpu"),
+@@ -656,9 +665,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
+                 }
+             });
+ 
+-            let resources = server
+-                .prepare_bindings(stream_id, args, compiler_info)
+-                .map_err(ServerError::Io)?;
++            let resources = server.prepare_bindings(stream_id, args, compiler_info)?;
+ 
+             let task = ScheduleTask::Execute {
+                 pipeline,
+diff --git a/crates/cubecl-wgpu/tests/full_device.rs b/crates/cubecl-wgpu/tests/full_device.rs
+index 8ebbdda1..d28a02d4 100644
+--- a/crates/cubecl-wgpu/tests/full_device.rs
++++ b/crates/cubecl-wgpu/tests/full_device.rs
+@@ -48,6 +48,14 @@ fn add(input: &[u32], out: &mut [u32], amount: u32) {
+     }
+ }
+ 
++#[cube(launch)]
++fn add_twice(input: &[u32], first: &mut [u32], second: &mut [u32], amount: u32) {
++    if ABSOLUTE_POS < first.len() {
++        first[ABSOLUTE_POS] = input[ABSOLUTE_POS] + amount;
++        second[ABSOLUTE_POS] = input[ABSOLUTE_POS] + amount;
++    }
++}
++
+ /// The tests are one process to the driver, so only one of them uses the memory at a time.
+ static MEMORY: Mutex<()> = Mutex::new(());
+ 
+@@ -274,6 +282,31 @@ fn only_what_depends_on_a_failed_allocation_fails() {
+     assert_eq!(*small.errors.lock().unwrap(), Vec::<String>::new());
+ }
+ 
++/// A fused kernel has many outputs, and one without memory fails them all.
++#[test]
++fn every_output_of_a_failed_launch_says_why() {
++    let small = small_device!(with_limit);
++    let input = small.filled(1024, 1);
++    let first = small.client.empty(1024 * size_of::<u32>());
++    let second = small.client.empty(2 * LIMIT as usize);
++    add_twice::launch(
++        &small.client,
++        CubeCount::Static(4, 1, 1),
++        CubeDim::new_1d(256),
++        unsafe { BufferArg::from_raw_parts(input, 1024) },
++        unsafe { BufferArg::from_raw_parts(first.clone(), 1024) },
++        unsafe { BufferArg::from_raw_parts(second.clone(), 1024) },
++        1,
++    );
++
++    for output in [first, second] {
++        for way_out in small.take(&output) {
++            let err = way_out.expect_err("this was never computed").to_string();
++            assert!(err.contains("out of device memory"), "{err}");
++        }
++    }
++}
++
+ /// The limit is one for all streams, and dropped buffers count no more.
+ #[test]
+ fn a_runtime_takes_no_more_than_its_limit() {
+-- 
+2.53.0
+
