@@ -9,7 +9,7 @@ use onnx_ir::node::grid_sample::{
 };
 
 use super::{Env, resolve, shape};
-use crate::{DynTensor, Result, TynxError, Value};
+use crate::{DynTensor, Result, TynxError, Value, workspace::check_result};
 
 /// Interpolation algorithm used by [`grid_sample_values`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +50,12 @@ pub(super) fn execute_node(
         OnnxPaddingMode::Border => GridSamplePaddingMode::Border,
         OnnxPaddingMode::Reflection => GridSamplePaddingMode::Reflection,
     };
+
+    let (input_dims, grid_dims) = (input.dims(), grid.dims());
+    if input_dims.len() == grid_dims.len() && input_dims.len() > 2 {
+        let output_dims = [&input_dims[..2], &grid_dims[1..grid_dims.len() - 1]].concat();
+        check_result(&output_dims, input.dtype(), device)?;
+    }
 
     Ok(vec![Value::Tensor(grid_sample_values(
         input,

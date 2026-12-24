@@ -15,7 +15,7 @@ use onnx_ir::{
 use protobuf::Message;
 
 use super::{Env, resolve, shape};
-use crate::{DynTensor, Result, TynxError, Value};
+use crate::{DynTensor, Result, TynxError, Value, workspace::check_result};
 
 const SEED_PREFIX: &str = "__tynx_random_seed_";
 
@@ -89,11 +89,13 @@ pub(super) fn bernoulli(node: &BernoulliNode, env: &Env, device: &Device) -> Res
 pub(super) fn random_normal(node: &RandomNormalNode, device: &Device) -> Result<Vec<Value>> {
     seed_device(&node.name, device);
     validate_normal(node.config.mean, node.config.scale, "RandomNormal")?;
+    let dtype = node.outputs[0].ty.elem_type();
+    check_result(&node.config.shape, dtype, device)?;
     let output = DynTensor::random(
         &node.config.shape,
         Distribution::Normal(node.config.mean, node.config.scale),
         device,
-        node.outputs[0].ty.elem_type(),
+        dtype,
     )?;
     Ok(vec![Value::Tensor(output)])
 }
@@ -118,11 +120,13 @@ pub(super) fn random_normal_like(
 pub(super) fn random_uniform(node: &RandomUniformNode, device: &Device) -> Result<Vec<Value>> {
     seed_device(&node.name, device);
     validate_uniform(node.config.low, node.config.high, "RandomUniform")?;
+    let dtype = node.outputs[0].ty.elem_type();
+    check_result(&node.config.shape, dtype, device)?;
     let output = DynTensor::random(
         &node.config.shape,
         Distribution::Uniform(node.config.low, node.config.high),
         device,
-        node.outputs[0].ty.elem_type(),
+        dtype,
     )?;
     Ok(vec![Value::Tensor(output)])
 }

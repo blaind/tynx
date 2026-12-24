@@ -1,10 +1,10 @@
 //! ONNX NonMaxSuppression.
 
-use burn::tensor::{Device, TensorData};
+use burn::tensor::{DType, Device, TensorData};
 use onnx_ir::node::non_max_suppression::{BoxFormat, NonMaxSuppressionNode};
 
 use super::{Env, resolve};
-use crate::{DynInt, Result, Scalar, TynxError, Value};
+use crate::{DynInt, Result, Scalar, TynxError, Value, workspace::check_result};
 
 /// Select boxes by score that do not overlap a better one of their class too much.
 ///
@@ -83,6 +83,7 @@ pub(super) fn non_max_suppression(
         }
     }
     let dims = [selected.len() / 3, 3];
+    check_result(&dims, DType::I64, device)?;
     let selected = DynInt::from_data(TensorData::new(selected, dims), 2, device)?;
     Ok(vec![Value::Int(selected)])
 }

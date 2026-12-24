@@ -27,7 +27,11 @@ use super::{
     Env, resolve, shape,
     spatial::{check_windows, padding1d, padding2d, padding3d, rank3, rank4, rank5},
 };
-use crate::{DynInt, DynTensor, Result, TynxError, Value, tensor::stored_dtype};
+use crate::{
+    DynInt, DynTensor, Result, TynxError, Value,
+    tensor::stored_dtype,
+    workspace::{check_result, check_results, check_step},
+};
 
 const COLUMN_MAJOR_PREFIX: &str = "__tynx_maxpool_column_major__";
 const LP_POOL3D_PREFIX: &str = "__tynx_lppool3d_p";
@@ -169,6 +173,7 @@ pub(super) fn average_pool1d(
     let input = rank3(resolve::first(env, &node.name, &node.inputs, device)?.into_tensor()?)?;
     let dims = input.dims();
     shape::check_not_empty("a pool", &dims)?;
+    let results = [input.dtype()];
     let padding = padding1d(
         dims[2],
         node.config.kernel_size,
@@ -178,12 +183,16 @@ pub(super) fn average_pool1d(
         &node.config.auto_pad,
         node.config.ceil_mode,
     );
-    check_windows(
-        &[dims[2]],
+    check_pool(
+        &dims,
+        input.dtype(),
         &[node.config.kernel_size],
         &[node.config.stride],
         &[node.config.dilation],
         &padding,
+        false,
+        &results,
+        device,
     )?;
     let output = grouped_average_pool1d(
         input,
@@ -213,6 +222,7 @@ pub(super) fn average_pool2d(
     let input = rank4(resolve::first(env, &node.name, &node.inputs, device)?.into_tensor()?)?;
     let dims = input.dims();
     shape::check_not_empty("a pool", &dims)?;
+    let results = [input.dtype()];
     let padding = padding2d(
         [dims[2], dims[3]],
         node.config.kernel_size,
@@ -222,12 +232,16 @@ pub(super) fn average_pool2d(
         &node.config.auto_pad,
         node.config.ceil_mode,
     );
-    check_windows(
-        &[dims[2], dims[3]],
+    check_pool(
+        &dims,
+        input.dtype(),
         &node.config.kernel_size,
         &node.config.strides,
         &node.config.dilation,
         &padding,
+        false,
+        &results,
+        device,
     )?;
     let output = grouped_average_pool2d(
         input,
@@ -257,6 +271,7 @@ pub(super) fn average_pool3d(
     let input = rank5(resolve::first(env, &node.name, &node.inputs, device)?.into_tensor()?)?;
     let dims = input.dims();
     shape::check_not_empty("a pool", &dims)?;
+    let results = [input.dtype()];
     let padding = padding3d(
         [dims[2], dims[3], dims[4]],
         node.config.kernel_size,
@@ -266,12 +281,16 @@ pub(super) fn average_pool3d(
         &node.config.auto_pad,
         node.config.ceil_mode,
     );
-    check_windows(
-        &[dims[2], dims[3], dims[4]],
+    check_pool(
+        &dims,
+        input.dtype(),
         &node.config.kernel_size,
         &node.config.strides,
         &node.config.dilation,
         &padding,
+        false,
+        &results,
+        device,
     )?;
     if let Some(p) = lp_pool3d_p(&node.name) {
         let p = p as f64;
@@ -319,6 +338,7 @@ pub(super) fn max_pool1d(node: &MaxPool1dNode, env: &Env, device: &Device) -> Re
     let input = rank3(input)?;
     let dims = input.dims();
     shape::check_not_empty("a pool", &dims)?;
+    let results = [integer_dtype.unwrap_or(input.dtype())];
     if node.outputs.len() > 1 {
         let [(left, right)] = padding1d(
             dims[2],
@@ -329,12 +349,16 @@ pub(super) fn max_pool1d(node: &MaxPool1dNode, env: &Env, device: &Device) -> Re
             &node.config.auto_pad,
             false,
         );
-        check_windows(
-            &[dims[2]],
+        check_pool(
+            &dims,
+            input.dtype(),
             &[node.config.kernel_size],
             &[node.config.stride],
             &[node.config.dilation],
             &[(left, right)],
+            node.config.ceil_mode,
+            &[results[0], DType::I64],
+            device,
         )?;
         if left != right {
             return Err(TynxError::UnsupportedOp(
@@ -373,12 +397,16 @@ pub(super) fn max_pool1d(node: &MaxPool1dNode, env: &Env, device: &Device) -> Re
         &node.config.auto_pad,
         node.config.ceil_mode,
     );
-    check_windows(
-        &[dims[2]],
+    check_pool(
+        &dims,
+        input.dtype(),
         &[node.config.kernel_size],
         &[node.config.stride],
         &[node.config.dilation],
         &padding,
+        false,
+        &results,
+        device,
     )?;
     let output = burn_max_pool1d(
         input.pad(padding, PadMode::Constant(f32::NEG_INFINITY)),
@@ -399,6 +427,7 @@ pub(super) fn max_pool2d(node: &MaxPool2dNode, env: &Env, device: &Device) -> Re
     let input = rank4(input)?;
     let dims = input.dims();
     shape::check_not_empty("a pool", &dims)?;
+    let results = [integer_dtype.unwrap_or(input.dtype())];
     if node.outputs.len() > 1 {
         let [(top, bottom), (left, right)] = padding2d(
             [dims[2], dims[3]],
@@ -409,12 +438,16 @@ pub(super) fn max_pool2d(node: &MaxPool2dNode, env: &Env, device: &Device) -> Re
             &node.config.auto_pad,
             false,
         );
-        check_windows(
-            &[dims[2], dims[3]],
+        check_pool(
+            &dims,
+            input.dtype(),
             &node.config.kernel_size,
             &node.config.strides,
             &node.config.dilation,
             &[(top, bottom), (left, right)],
+            node.config.ceil_mode,
+            &[results[0], DType::I64],
+            device,
         )?;
         if top != bottom || left != right {
             return Err(TynxError::UnsupportedOp(
@@ -461,12 +494,16 @@ pub(super) fn max_pool2d(node: &MaxPool2dNode, env: &Env, device: &Device) -> Re
         &node.config.auto_pad,
         node.config.ceil_mode,
     );
-    check_windows(
-        &[dims[2], dims[3]],
+    check_pool(
+        &dims,
+        input.dtype(),
         &node.config.kernel_size,
         &node.config.strides,
         &node.config.dilation,
         &padding,
+        false,
+        &results,
+        device,
     )?;
     let output = burn_max_pool2d(
         input.pad(padding, PadMode::Constant(f32::NEG_INFINITY)),
@@ -488,6 +525,7 @@ pub(super) fn max_pool3d(node: &MaxPool3dNode, env: &Env, device: &Device) -> Re
     let input = rank5(input)?;
     let dims = input.dims();
     shape::check_not_empty("a pool", &dims)?;
+    let results = [integer_dtype.unwrap_or(input.dtype())];
     let padding = padding3d(
         [dims[2], dims[3], dims[4]],
         node.config.kernel_size,
@@ -497,12 +535,16 @@ pub(super) fn max_pool3d(node: &MaxPool3dNode, env: &Env, device: &Device) -> Re
         &node.config.auto_pad,
         node.config.ceil_mode,
     );
-    check_windows(
-        &[dims[2], dims[3], dims[4]],
+    check_pool(
+        &dims,
+        input.dtype(),
         &node.config.kernel_size,
         &node.config.strides,
         &node.config.dilation,
         &padding,
+        false,
+        &results,
+        device,
     )?;
     let input = input.pad(padding, PadMode::Constant(f32::NEG_INFINITY));
     let [batch, channels, depth, height, width] = input.dims();
@@ -546,6 +588,7 @@ pub(super) fn global_average_pool(
 ) -> Result<Vec<Value>> {
     let input = resolve::first(env, &node.name, &node.inputs, device)?.into_tensor()?;
     let axes = (2..input.rank()).collect::<Vec<_>>();
+    check_global_pool(&input.dims(), input.dtype(), device)?;
     Ok(vec![Value::Tensor(input.mean_dims(&axes))])
 }
 
@@ -558,10 +601,12 @@ pub(super) fn global_max_pool(
     let output = match input {
         Value::Tensor(tensor) => {
             let axes = (2..tensor.rank()).collect::<Vec<_>>();
+            check_global_pool(&tensor.dims(), tensor.dtype(), device)?;
             Value::Tensor(tensor.reduce_max_dims(&axes))
         }
         Value::Int(tensor) => {
             let axes = (2..tensor.rank()).collect::<Vec<_>>();
+            check_global_pool(&tensor.dims(), tensor.dtype(), device)?;
             Value::Int(tensor.reduce_max_dims(&axes))
         }
         other => {
@@ -573,10 +618,18 @@ pub(super) fn global_max_pool(
     Ok(vec![output])
 }
 
+fn check_global_pool(input: &[usize], dtype: DType, device: &Device) -> Result<()> {
+    let mut output = vec![1; input.len()];
+    let kept = input.len().min(2);
+    output[..kept].copy_from_slice(&input[..kept]);
+    check_result(&output, dtype, device)
+}
+
 pub(super) fn lp_pool1d(node: &LpPool1dNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let input = rank3(resolve::first(env, &node.name, &node.inputs, device)?.into_tensor()?)?;
     let dims = input.dims();
     shape::check_not_empty("a pool", &dims)?;
+    let results = [input.dtype()];
     let padding = padding1d(
         dims[2],
         node.config.kernel_size,
@@ -586,12 +639,16 @@ pub(super) fn lp_pool1d(node: &LpPool1dNode, env: &Env, device: &Device) -> Resu
         &node.config.auto_pad,
         node.config.ceil_mode,
     );
-    check_windows(
-        &[dims[2]],
+    check_pool(
+        &dims,
+        input.dtype(),
         &[node.config.kernel_size],
         &[node.config.stride],
         &[node.config.dilation],
         &padding,
+        false,
+        &results,
+        device,
     )?;
     let p = node.config.p;
     let sum = grouped_sum_pool1d(
@@ -608,6 +665,7 @@ pub(super) fn lp_pool2d(node: &LpPool2dNode, env: &Env, device: &Device) -> Resu
     let input = rank4(resolve::first(env, &node.name, &node.inputs, device)?.into_tensor()?)?;
     let dims = input.dims();
     shape::check_not_empty("a pool", &dims)?;
+    let results = [input.dtype()];
     let padding = padding2d(
         [dims[2], dims[3]],
         node.config.kernel_size,
@@ -617,12 +675,16 @@ pub(super) fn lp_pool2d(node: &LpPool2dNode, env: &Env, device: &Device) -> Resu
         &node.config.auto_pad,
         node.config.ceil_mode,
     );
-    check_windows(
-        &[dims[2], dims[3]],
+    check_pool(
+        &dims,
+        input.dtype(),
         &node.config.kernel_size,
         &node.config.strides,
         &node.config.dilation,
         &padding,
+        false,
+        &results,
+        device,
     )?;
     let p = node.config.p;
     let sum = grouped_sum_pool2d(
@@ -633,6 +695,43 @@ pub(super) fn lp_pool2d(node: &LpPool2dNode, env: &Env, device: &Device) -> Resu
         padding,
     );
     Ok(vec![Value::Tensor(DynTensor::R4(sum.powf_scalar(1.0 / p)))])
+}
+
+/// Refuse windows that do not fit into the input, and results that do not fit into the run.
+#[allow(clippy::too_many_arguments)]
+fn check_pool(
+    input: &[usize],
+    input_dtype: DType,
+    kernel: &[usize],
+    stride: &[usize],
+    dilation: &[usize],
+    padding: &[(usize, usize)],
+    ceil_mode: bool,
+    results: &[DType],
+    device: &Device,
+) -> Result<()> {
+    let mut windows = check_windows(&input[2..], kernel, stride, dilation, padding)?;
+    let mut padded = input.to_vec();
+    for (axis, (before, after)) in padding.iter().enumerate() {
+        padded[axis + 2] = padded[axis + 2]
+            .saturating_add(*before)
+            .saturating_add(*after);
+        // Without `ceil_mode` the padding already includes what the last window needs.
+        let covered = (windows[axis] - 1) * stride[axis] + (kernel[axis] - 1) * dilation[axis] + 1;
+        if ceil_mode && covered < padded[axis + 2] {
+            windows[axis] += 1;
+        }
+    }
+    let output = [&input[..2], &windows].concat();
+    let results = results
+        .iter()
+        .map(|&dtype| (output.as_slice(), dtype))
+        .collect::<Vec<_>>();
+    check_results(&results, device)?;
+    if padded == input {
+        return Ok(());
+    }
+    check_step(&padded, input_dtype, device)
 }
 
 fn grouped_sum_pool1d(

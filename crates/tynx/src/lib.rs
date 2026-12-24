@@ -11,6 +11,7 @@ mod interpreter;
 mod session;
 mod tensor;
 mod value;
+mod workspace;
 
 #[cfg(feature = "training")]
 pub use burn::tensor::Gradients;

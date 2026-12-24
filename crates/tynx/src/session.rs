@@ -28,9 +28,10 @@ use crate::{
     host,
     initializer::env_key,
     interpreter::{
-        NodeTypes, control_flow, execute_async, operator_kind, resolve, runs_on_host,
-        takes_missing_integers,
+        NodeTypes, control_flow, execute_async, operator_kind, passes_input_on, resolve,
+        runs_on_host, takes_missing_integers,
     },
+    workspace::Workspace,
 };
 
 /// A parsed ONNX model.
@@ -183,15 +184,22 @@ impl RunOptions {
         self
     }
 
-    /// Fail the run with [`TynxError::WorkspaceLimit`] once the tensor values it holds between
-    /// graph steps exceed `bytes`.
+    /// Fail the run with [`TynxError::WorkspaceLimit`] before the tensor values that it holds
+    /// between graph steps exceed `bytes`.
     ///
-    /// The count is taken after each node: the run's inputs and every node output that a later
-    /// node or the graph's outputs still need, at element count times element size. It leaves
-    /// out the model's prepared values, values inside control-flow bodies and whatever a kernel
-    /// allocates while it runs, and it counts a view and its source separately. A graph with
-    /// control flow keeps every value until the run ends. The limit bounds what a run retains,
-    /// not its peak allocation.
+    /// The count is of the run's inputs and every node output that a later node or the graph's
+    /// outputs still need, at element count times element size. It leaves out the model's prepared
+    /// values, and it counts a view and its source separately. A graph with control flow keeps
+    /// every value until the run ends. Its bodies keep theirs until they end, and those count
+    /// together with the values around the body and with what a `Loop` or `Scan` has collected.
+    ///
+    /// A node fails before it computes a result that does not fit. Only `NonZero` has to read its
+    /// input first, because the size of its result depends on the data.
+    ///
+    /// The limit bounds what a run retains, not its peak allocation: the inputs of a node stay
+    /// until it has run, and what its operator allocates meanwhile does not count. A product, a
+    /// broadcast or a concatenation inside of an operator only fails if it exceeds the limit on
+    /// its own.
     #[must_use]
     pub fn with_workspace_limit(mut self, bytes: u64) -> Self {
         self.workspace_limit = Some(bytes);
@@ -245,64 +253,6 @@ pub(crate) fn check_cancelled() -> Result<()> {
         return Err(TynxError::Cancelled);
     }
     Ok(())
-}
-
-/// Bytes of tensor values a run holds between graph steps.
-struct Workspace {
-    limit: u64,
-    live: u64,
-    counted: HashMap<String, u64>,
-}
-
-impl Workspace {
-    fn new(limit: u64, inputs: &Env) -> Self {
-        let mut workspace = Self {
-            limit,
-            live: 0,
-            counted: HashMap::new(),
-        };
-        for (name, value) in inputs {
-            workspace.insert(name, value);
-        }
-        workspace
-    }
-
-    fn insert(&mut self, name: &str, value: &Value) {
-        let bytes = value_bytes(value);
-        if let Some(previous) = self.counted.insert(name.to_string(), bytes) {
-            self.live = self.live.saturating_sub(previous);
-        }
-        self.live = self.live.saturating_add(bytes);
-    }
-
-    fn remove(&mut self, name: &str) {
-        if let Some(bytes) = self.counted.remove(name) {
-            self.live = self.live.saturating_sub(bytes);
-        }
-    }
-
-    fn check(&self, node: &Node) -> Result<()> {
-        if self.live > self.limit {
-            return Err(TynxError::WorkspaceLimit {
-                node: node.name().to_string(),
-                live_bytes: self.live,
-                limit: self.limit,
-            });
-        }
-        Ok(())
-    }
-}
-
-fn value_bytes(value: &Value) -> u64 {
-    let (dims, element) = match value {
-        Value::Tensor(tensor) => (tensor.dims(), tensor.dtype().size()),
-        Value::Int(tensor) => (tensor.dims(), tensor.dtype().size()),
-        Value::Bool(tensor) => (tensor.dims(), tensor.dtype().size()),
-        Value::Scalar(_) | Value::Shape(_) => return 0,
-    };
-    dims.iter().fold(element as u64, |bytes, &dim| {
-        bytes.saturating_mul(dim as u64)
-    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -510,7 +460,7 @@ impl Session {
     /// running a model more than once.
     pub fn run(&self, device: &Device, mut env: Env) -> Result<Env> {
         self.internalize_inputs(&mut env)?;
-        host::waiting(run_graph(&self.graph, &mut env, device, None))
+        host::waiting(run_graph(&self.graph, &mut env, device, None, None))
             .map_err(|error| self.with_model_name(error))?;
         self.outputs_on(&env, device)
     }
@@ -528,19 +478,17 @@ impl Session {
     }
 
     /// Replace the parser's name of a failed node by its name in the model.
-    fn with_model_name(&self, error: TynxError) -> TynxError {
-        match error {
-            TynxError::Node {
-                node,
-                operator,
-                source,
-            } => TynxError::Node {
-                node: self.node_names.get(&node).cloned().unwrap_or(node),
-                operator,
-                source,
-            },
-            error => error,
+    fn with_model_name(&self, mut error: TynxError) -> TynxError {
+        let (TynxError::Node { node, .. } | TynxError::WorkspaceLimit { node, .. }) = &mut error
+        else {
+            return error;
+        };
+        // The parser counts the nodes of a body from one again, so only the outer name is known.
+        let outer = node.find(BODY_NODE).unwrap_or(node.len());
+        if let Some(name) = self.node_names.get(&node[..outer]) {
+            node.replace_range(..outer, name);
         }
+        error
     }
 
     /// Collect internal execution values under the model's declared output names.
@@ -993,7 +941,11 @@ async fn run_graph_prepared(
             }
         }
 
-        execute_and_insert(node, env, device, Some(bodies)).await?;
+        let dead_slots = &node_plan.dead_slots;
+        if let Some(workspace) = workspace.as_deref_mut() {
+            workspace.set_dying(dead_slots.iter().map(|id| plan.slot_names[id.0].as_str()));
+        }
+        execute_and_insert(node, env, device, Some(bodies), workspace.as_deref()).await?;
 
         for (input_index, _) in &node_plan.unnamed_initializers {
             env.remove(&env_key(&InitializerId::Unnamed {
@@ -1002,13 +954,9 @@ async fn run_graph_prepared(
             }));
         }
         if let Some(workspace) = workspace.as_deref_mut() {
-            for output in node.outputs() {
-                if let Some(value) = env.get(&output.name) {
-                    workspace.insert(&output.name, value);
-                }
-            }
+            count_outputs(node, env, workspace);
         }
-        for slot in &node_plan.dead_slots {
+        for slot in dead_slots {
             let name = &plan.slot_names[slot.0];
             env.remove(name);
             if let Some(workspace) = workspace.as_deref_mut() {
@@ -1020,6 +968,24 @@ async fn run_graph_prepared(
         }
     }
     Ok(())
+}
+
+fn count_outputs(node: &Node, env: &Env, workspace: &mut Workspace) {
+    // A constant is one of the model's prepared values.
+    if matches!(node, Node::Constant(_)) {
+        return;
+    }
+    // A node that passes its input on only gives it another name.
+    if passes_input_on(node)
+        && let Some(input) = node.inputs().first()
+    {
+        workspace.remove(&input.name);
+    }
+    for output in node.outputs() {
+        if let Some(value) = env.get(&output.name) {
+            workspace.insert(&output.name, value);
+        }
+    }
 }
 
 /// Names from the model for the nodes of the parsed graph, as far as they are certain.
@@ -1096,11 +1062,14 @@ fn node_names(
 pub(crate) type GraphRun<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
 /// Run a graph that is not prepared, or a body with its values from `bodies`.
+///
+/// The graph keeps its values until it ends, so `workspace` counts all of them.
 pub(crate) fn run_graph<'a>(
     graph: &'a OnnxGraph,
     env: &'a mut Env,
     device: &'a Device,
     bodies: Option<&'a BodyValues>,
+    mut workspace: Option<Workspace>,
 ) -> GraphRun<'a> {
     Box::pin(async move {
         let own = bodies.and_then(|bodies| bodies.of(graph));
@@ -1122,34 +1091,59 @@ pub(crate) fn run_graph<'a>(
                     env.insert(env_key(&id), value.clone());
                 }
             }
-            execute_and_insert(node, env, device, bodies).await?;
+            execute_and_insert(node, env, device, bodies, workspace.as_ref()).await?;
             for name in unnamed {
                 env.remove(&name);
+            }
+            if let Some(workspace) = &mut workspace {
+                count_outputs(node, env, workspace);
+                workspace.check(node)?;
             }
         }
         Ok(())
     })
 }
 
+/// Separates the name of a control-flow node from that of a node in its body.
+const BODY_NODE: &str = " > ";
+
 async fn execute_and_insert(
     node: &Node,
     env: &mut Env,
     device: &Device,
     bodies: Option<&BodyValues>,
+    workspace: Option<&Workspace>,
 ) -> Result<()> {
     let is_missing = takes_missing_integers(node, env, device);
     let runs_on_host = is_missing || runs_on_host(node, env, device);
     let host = runs_on_host.then(host_device).flatten();
-    let values = execute_async(node, env, host.as_ref().unwrap_or(device), bodies)
-        .await
-        .map_err(|error| match error {
-            TynxError::Cancelled => error,
-            error => TynxError::Node {
-                node: node.name().to_string(),
-                operator: operator_kind(node),
-                source: Box::new(error),
-            },
-        })?;
+    // The device may store the result of such a node in half the bytes, so only that counts.
+    let workspace = workspace.filter(|_| !is_missing);
+    let values = execute_async(
+        node,
+        env,
+        host.as_ref().unwrap_or(device),
+        bodies,
+        workspace,
+    )
+    .await
+    .map_err(|mut error| match &mut error {
+        TynxError::Cancelled => error,
+        // Code that sets a limit matches this error, so no other error goes around it.
+        TynxError::WorkspaceLimit { node: inner, .. } => {
+            *inner = if inner.is_empty() {
+                node.name().to_string()
+            } else {
+                format!("{}{BODY_NODE}{inner}", node.name())
+            };
+            error
+        }
+        _ => TynxError::Node {
+            node: node.name().to_string(),
+            operator: operator_kind(node),
+            source: Box::new(error),
+        },
+    })?;
     if values.len() != node.outputs().len() {
         return Err(TynxError::Shape(format!(
             "node '{}' returned {} values for {} outputs",
@@ -1619,7 +1613,7 @@ mod tests {
             let _scope = CancelScope::enter(Some(CancelToken::cancelling_after(1)));
             let mut env = tensor_input();
             assert_eq!(
-                host::waiting(run_graph(&graph, &mut env, &device, None)),
+                host::waiting(run_graph(&graph, &mut env, &device, None, None)),
                 Err(TynxError::Cancelled)
             );
             assert!(env.contains_key("a") && !env.contains_key("b"));
@@ -1650,6 +1644,7 @@ mod tests {
             TynxError::WorkspaceLimit {
                 node: "first".into(),
                 live_bytes: 4096,
+                needed_bytes: 4096,
                 limit: 4095,
             }
         );
@@ -1673,6 +1668,7 @@ mod tests {
             TynxError::WorkspaceLimit {
                 node: "second".into(),
                 live_bytes: 12_288,
+                needed_bytes: 4096,
                 limit: 10_000,
             }
         );

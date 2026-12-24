@@ -30,7 +30,10 @@ use super::{
     Env, resolve,
     spatial::{check_windows, padding1d, padding2d, padding3d, rank3, rank4, rank5},
 };
-use crate::{DynTensor, Result, TynxError, Value};
+use crate::{
+    DynTensor, Result, TynxError, Value,
+    workspace::{check_result, check_step},
+};
 
 // The pinned onnx-ir revision requires Conv weight data while extracting the
 // kernel shape. Supply an allocation-free placeholder for parsing, then restore
@@ -219,6 +222,8 @@ pub fn conv1d_values(
         &dims,
         &weight.dims(),
         bias.as_ref(),
+        dtype,
+        &input.device(),
         config.groups,
         &[config.stride],
         &[config.dilation],
@@ -258,6 +263,8 @@ pub(super) fn conv2d(node: &Conv2dNode, env: &Env, device: &Device) -> Result<Ve
         &dims,
         &weight.dims(),
         bias.as_ref(),
+        dtype,
+        &input.device(),
         node.config.groups,
         &node.config.stride,
         &node.config.dilation,
@@ -306,6 +313,8 @@ pub fn conv3d_values(
         &dims,
         &weight.dims(),
         bias.as_ref(),
+        dtype,
+        &input.device(),
         config.groups,
         &config.stride,
         &config.dilation,
@@ -345,6 +354,8 @@ pub fn conv_transpose1d_values(
         &input.dims(),
         &weight.dims(),
         bias.as_ref(),
+        dtype,
+        &input.device(),
         config.groups,
         &[config.stride],
         &[config.padding],
@@ -390,6 +401,8 @@ pub fn conv_transpose2d_values(
         &input.dims(),
         &weight.dims(),
         bias.as_ref(),
+        dtype,
+        &input.device(),
         config.groups,
         &config.stride,
         &config.padding,
@@ -435,6 +448,8 @@ pub fn conv_transpose3d_values(
         &input.dims(),
         &weight.dims(),
         bias.as_ref(),
+        dtype,
+        &input.device(),
         config.groups,
         &config.stride,
         &config.padding,
@@ -464,10 +479,15 @@ fn reject_derived_transpose_padding(auto_pad: &AutoPad, has_output_shape: bool) 
 }
 
 /// Refuse shapes that do not fit. Burn panics on them, and a panic ends a program in a browser.
+///
+/// A result that does not fit into the run is refused as well.
+#[allow(clippy::too_many_arguments)]
 fn check_convolution(
     input: &[usize],
     weight: &[usize],
     bias: Option<&Tensor<1>>,
+    dtype: DType,
+    device: &Device,
     groups: usize,
     stride: &[usize],
     dilation: &[usize],
@@ -479,7 +499,21 @@ fn check_convolution(
         )));
     }
     check_bias(bias, weight[0])?;
-    check_windows(&input[2..], &weight[2..], stride, dilation, padding)
+    let windows = check_windows(&input[2..], &weight[2..], stride, dilation, padding)?;
+    let output = [&[input[0], weight[0]], windows.as_slice()].concat();
+    check_result(&output, dtype, device)?;
+    // Burn's kernels know a padding that is the same on both sides. Any other becomes a copy.
+    if input.len() < 5 && padding.iter().all(|(before, after)| before == after) {
+        return Ok(());
+    }
+    let mut padded = input.to_vec();
+    for (size, (before, after)) in padded[2..].iter_mut().zip(padding) {
+        *size = size.saturating_add(*before).saturating_add(*after);
+    }
+    if padded == input {
+        return Ok(());
+    }
+    check_step(&padded, dtype, device)
 }
 
 /// Refuse shapes that do not fit a transposed convolution, see [`check_convolution`].
@@ -488,6 +522,8 @@ fn check_transposed_convolution(
     input: &[usize],
     weight: &[usize],
     bias: Option<&Tensor<1>>,
+    dtype: DType,
+    device: &Device,
     groups: usize,
     stride: &[usize],
     padding: &[usize],
@@ -500,20 +536,22 @@ fn check_transposed_convolution(
         )));
     }
     check_bias(bias, weight[1] * groups)?;
+    let mut output = vec![input[0], weight[1] * groups];
     for axis in 0..stride.len() {
         let extent = kernel_extent(weight[axis + 2], stride[axis], dilation[axis])?;
         let size = input[axis + 2]
             .checked_sub(1)
             .and_then(|steps| steps.checked_mul(stride[axis]))
-            .and_then(|size| size.checked_add(extent + padding_out[axis]))
-            .and_then(|size| size.checked_sub(2 * padding[axis]));
-        if size.is_none_or(|size| size == 0) {
-            return Err(TynxError::Shape(format!(
+            .and_then(|size| size.checked_add(extent)?.checked_add(padding_out[axis]))
+            .and_then(|size| size.checked_sub(padding[axis])?.checked_sub(padding[axis]))
+            .filter(|&size| size > 0);
+        output.push(size.ok_or_else(|| {
+            TynxError::Shape(format!(
                 "a transposed convolution leaves nothing of spatial axis {axis} in input {input:?}"
-            )));
-        }
+            ))
+        })?);
     }
-    Ok(())
+    check_result(&output, dtype, device)
 }
 
 fn check_bias(bias: Option<&Tensor<1>>, channels: usize) -> Result<()> {

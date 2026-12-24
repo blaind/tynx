@@ -64,6 +64,18 @@ pub(super) fn setting(
     }
 }
 
+/// The value of an input, wherever it is, if the environment has it.
+pub(super) fn present<'a>(
+    env: &'a Env,
+    argument: &Argument,
+    input_index: usize,
+) -> Option<&'a Value> {
+    env.get(&argument.name).or_else(|| {
+        let id = InitializerId::from_argument(argument, 0, input_index)?;
+        env.get(&env_key(&id))
+    })
+}
+
 /// Resolve a value for another graph, which stays on the host if it is there.
 pub(super) fn unmoved(
     env: &Env,
@@ -83,11 +95,7 @@ fn input_impl(
     input_index: usize,
     device: &Device,
 ) -> Result<Value> {
-    let initializer = InitializerId::from_argument(argument, 0, input_index);
-    let value = env
-        .get(&argument.name)
-        .or_else(|| initializer.and_then(|id| env.get(&env_key(&id))));
-    if let Some(value) = value
+    if let Some(value) = present(env, argument, input_index)
         && let Some(value) = value.clone().on_device(device)?
     {
         return Ok(value);

@@ -93,15 +93,22 @@ pub enum TynxError {
     #[error("run cancelled")]
     Cancelled,
 
-    /// The values a run held between graph steps exceeded its workspace limit.
+    /// The values a run would hold between graph steps exceed its workspace limit.
+    ///
+    /// The node has not computed its results.
     #[error(
-        "node '{node}' left {live_bytes} bytes of values alive, above the workspace limit of {limit} bytes"
+        "node '{node}' needs {needed_bytes} bytes and the run holds {held}, above the workspace limit of {limit} bytes",
+        held = .live_bytes.saturating_sub(*.needed_bytes)
     )]
     WorkspaceLimit {
-        /// Node after which the limit was exceeded.
+        /// Node that needs too much. A node inside a control-flow body follows the name of the
+        /// node with that body and ` > `.
         node: String,
-        /// Bytes of tensor values alive after that node.
+        /// Bytes of tensor values that would be alive after that node: what the run holds and
+        /// `needed_bytes`.
         live_bytes: u64,
+        /// Bytes that the node needs for its results, or for one value on the way to them.
+        needed_bytes: u64,
         /// Configured limit in bytes.
         limit: u64,
     },

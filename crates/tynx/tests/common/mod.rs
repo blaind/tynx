@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use burn::tensor::{Device, TensorData};
+use burn::tensor::{DType, Device, TensorData};
 use protobuf::{Message, MessageField};
 use tynx::{
     Env, PreparedSession, Session, Value,
@@ -19,6 +19,8 @@ use tynx::{
 };
 
 pub const FLOAT: i32 = 1;
+pub const UINT8: i32 = 2;
+pub const INT32: i32 = 6;
 pub const INT64: i32 = 7;
 pub const BOOL: i32 = 9;
 
@@ -156,7 +158,8 @@ pub fn initializer(tensor: &Tensor) -> TensorProto {
     match proto.data_type {
         FLOAT => proto.float_data = tensor.data.iter::<f32>().collect(),
         INT64 => proto.int64_data = tensor.data.iter::<i64>().collect(),
-        _ => proto.int32_data = tensor.data.iter::<bool>().map(i32::from).collect(),
+        BOOL => proto.int32_data = tensor.data.iter::<bool>().map(i32::from).collect(),
+        _ => proto.int32_data = tensor.data.iter::<i32>().collect(),
     }
     proto
 }
@@ -165,6 +168,8 @@ pub fn element(tensor: &Tensor) -> i32 {
     match tensor.data.dtype() {
         dtype if dtype.is_float() => FLOAT,
         dtype if dtype.is_bool() => BOOL,
+        DType::U8 => UINT8,
+        DType::I32 => INT32,
         _ => INT64,
     }
 }

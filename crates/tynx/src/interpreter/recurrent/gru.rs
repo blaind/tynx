@@ -38,6 +38,8 @@ pub(in crate::interpreter) fn gru(
         )));
     }
     let dtype = input.dtype();
+    let states = [sequence, 1, batch, hidden];
+    common::check_outputs(node.outputs.len(), states, dtype, device)?;
     let weight = weight.cast(dtype).reshape([3 * hidden, input_size]);
     let recurrent = recurrent.cast(dtype).reshape([3 * hidden, hidden]);
     let (input_bias, recurrent_bias) = match bias {

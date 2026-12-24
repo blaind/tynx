@@ -5,7 +5,7 @@ use onnx_ir::node::resize::{
     CoordinateTransformMode, NearestMode, ResizeMode, ResizeNode, ResizeScales, ResizeSizes,
 };
 
-use super::{Env, resolve, shape};
+use super::{Env, resolve, results, shape};
 use crate::{DynInt, DynTensor, Result, TynxError, Value};
 
 pub(super) fn resize(node: &ResizeNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
@@ -23,6 +23,9 @@ pub(super) fn resize(node: &ResizeNode, env: &Env, device: &Device) -> Result<Ve
         ));
     }
     let geometry = resolve_geometry(node, env, device, &dims)?;
+    let mut output_dims = dims[..2].to_vec();
+    output_dims.extend(geometry.iter().map(|(size, _)| size));
+    results::check_from(&value, &output_dims, device)?;
     let crop_roi = resolve_crop_roi(node, env, device)?;
     if dims.len() == 3 && crop_roi.is_some() {
         return Err(TynxError::UnsupportedOp(

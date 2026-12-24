@@ -17,7 +17,7 @@ use half::{bf16, f16};
 use protobuf::Message;
 use serde::{Deserialize, Serialize};
 use tynx::{
-    Env, PreparedSession, Session, Value,
+    Env, PreparedSession, RunOptions, Session, Value,
     onnx_ir::{Node, TensorProto},
 };
 
@@ -285,7 +285,9 @@ fn run_case(directory: &Path, device: &Device) -> Observation {
         };
         env.insert(argument.name.clone(), value);
     }
-    let asynchronous = finish(session.run_async(env.clone()));
+    // A run with a limit sizes every result before it computes it. Nothing exceeds this one.
+    let limited = RunOptions::new().with_workspace_limit(u64::MAX);
+    let asynchronous = finish(session.run_async_with(env.clone(), &limited));
     let actual = match session.run(env) {
         Ok(actual) => actual,
         Err(error) => return observed(CaseStatus::RuntimeUnsupported, error),

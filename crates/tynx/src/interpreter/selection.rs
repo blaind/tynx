@@ -7,8 +7,11 @@ use onnx_ir::node::{
     topk::{TopKInput, TopKNode},
 };
 
-use super::{Env, gather, resolve, shape};
-use crate::{DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value};
+use super::{Env, gather, resolve, results, shape};
+use crate::{
+    DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value,
+    workspace::{check_result, check_results},
+};
 
 pub(super) fn topk(node: &TopKNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     if !node.config.largest {
@@ -50,6 +53,13 @@ pub(super) fn topk(node: &TopKNode, env: &Env, device: &Device) -> Result<Vec<Va
         )));
     }
 
+    let mut output_dims = dims;
+    output_dims[node.config.axis] = k;
+    let results = [
+        (output_dims.as_slice(), results::element_type(&input)),
+        (&output_dims, DType::I64),
+    ];
+    check_results(&results, device)?;
     let (values, indices) = match input {
         Value::Tensor(tensor) => {
             let (values, indices) = tensor.topk(k, node.config.axis);
@@ -96,10 +106,11 @@ pub(super) fn one_hot(node: &OneHotNode, env: &Env, device: &Device) -> Result<V
     };
     let dtype = node.outputs[0].ty.elem_type();
 
-    let indices = one_hot_indices(indices_value, device)?.normalize_indices(depth)?;
     let mut output_dims = indices_dims.clone();
     output_dims.insert(axis, depth);
     shape::check_output("OneHot", &output_dims)?;
+    check_result(&output_dims, dtype, device)?;
+    let indices = one_hot_indices(indices_value, device)?.normalize_indices(depth)?;
     let mut indices_view_dims = indices_dims;
     indices_view_dims.insert(axis, 1);
     let indices = indices.reshape(indices_view_dims)?.expand(&output_dims)?;

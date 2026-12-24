@@ -4,7 +4,7 @@ use burn::tensor::{Device, TensorData};
 use onnx_ir::node::mel_weight_matrix::MelWeightMatrixNode;
 
 use super::{Env, resolve, shape};
-use crate::{DynTensor, Result, Scalar, TynxError, Value};
+use crate::{DynTensor, Result, Scalar, TynxError, Value, workspace::check_result};
 
 pub(super) fn mel_weight_matrix(
     node: &MelWeightMatrixNode,
@@ -50,6 +50,8 @@ pub(super) fn mel_weight_matrix(
         as f64
         / sample_rate as f64;
     shape::check_output("MelWeightMatrix", &[spectrogram_bins, edge_count])?;
+    let output_dims = [spectrogram_bins, num_mel_bins];
+    check_result(&output_dims, node.config.output_dtype, device)?;
     let edges = (0..edge_count)
         .map(|index| {
             let mel = low_mel + index as f64 * mel_step;
