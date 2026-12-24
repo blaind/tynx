@@ -235,7 +235,7 @@ impl WasmSession {
             return Ok(Value::Shape(data.iter::<i64>().collect()));
         }
         let rank = data.rank();
-        Value::from_tensor_data(data, rank, self.inner.device()).map_err(js_error)
+        Value::from_input_data(data, rank, self.inner.device()).map_err(js_error)
     }
 }
 

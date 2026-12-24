@@ -132,7 +132,7 @@ pub(crate) fn materialize(
     {
         return Ok(Value::Shape(data.iter::<i64>().collect()));
     }
-    Value::from_tensor_data(data, rank, device)
+    Value::from_input_data(data, rank, device)
 }
 
 #[cfg(test)]

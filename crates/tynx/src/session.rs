@@ -17,7 +17,7 @@ use std::{
 
 use burn::tensor::{DType, Device, TensorData};
 use onnx_ir::{
-    ModelProto, OnnxGraphBuilder,
+    GraphProto, ModelProto, OnnxGraphBuilder,
     ir::{ArgType, Argument, Node, OnnxGraph},
 };
 use protobuf::Message;
@@ -27,7 +27,10 @@ use crate::{
     device::host_device,
     host,
     initializer::env_key,
-    interpreter::{control_flow, execute_async, operator_kind, resolve, runs_on_host},
+    interpreter::{
+        NodeTypes, control_flow, execute_async, operator_kind, passes_input_on, resolve,
+        runs_on_host, takes_missing_integers,
+    },
     workspace::Workspace,
 };
 
@@ -289,15 +292,17 @@ impl Session {
         validate_model(data)?;
         let declared_input_names = declared_input_names(data)?;
         let declared_output_names = declared_output_names(data)?;
-        let (prepared, changed) = crate::interpreter::prepare_model(data)?;
-        let parse_data = if changed { prepared.as_slice() } else { data };
+        let prepared = crate::interpreter::prepare_model(data)?;
+        let parse_data = prepared.as_ref().map_or(data, |model| &model.data);
         let initializer_names = declared_initializer_names(parse_data)?;
         let mut graph = OnnxGraphBuilder::new()
             .simplify(simplify)
+            .with_custom_op_inference(Arc::new(NodeTypes))
             .parse_bytes(parse_data)?;
-        if changed {
+        if prepared.is_some_and(|model| model.has_placeholders) {
             crate::interpreter::restore_dynamic_conv_inputs(data, &mut graph)?;
         }
+        crate::interpreter::finish_model(&mut graph);
         let node_names = node_names(data, &graph, &initializer_names)?;
         crate::interpreter::preserve_attributes(data, &mut graph)?;
 
@@ -466,7 +471,7 @@ impl Session {
         for (name, value) in &mut outputs {
             *value = value
                 .clone()
-                .on_device(device)?
+                .moved_to(device)?
                 .ok_or_else(|| TynxError::MissingValue(name.clone()))?;
         }
         Ok(outputs)
@@ -504,8 +509,9 @@ impl Session {
 }
 
 fn validate_model(data: &[u8]) -> Result<()> {
-    // onnx-ir 0.22 supports default-domain ONNX opsets 1 through 24.
-    const MAX_DEFAULT_OPSET: i64 = 24;
+    // onnx-ir 0.22 knows the operators of opset 24. The newer versions up to this one were compared
+    // with their definitions, see `validate_newer_versions`.
+    const MAX_DEFAULT_OPSET: i64 = 27;
 
     let model =
         ModelProto::parse_from_bytes(data).map_err(|error| TynxError::Parse(error.to_string()))?;
@@ -532,6 +538,9 @@ fn validate_model(data: &[u8]) -> Result<()> {
             return Err(TynxError::Parse(format!(
                 "unsupported default-domain ONNX opset {opset}; this build supports opsets 1 through {MAX_DEFAULT_OPSET}"
             )));
+        }
+        if opset > 24 {
+            validate_newer_versions(graph)?;
         }
     }
     let mut values = graph
@@ -566,6 +575,32 @@ fn validate_model(data: &[u8]) -> Result<()> {
                 "graph output references unknown value '{}'",
                 output.name
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse what operators can do since an opset that the parser does not know.
+///
+/// Opset 25 lets 18 operators take 2-bit integers, which the parser refuses by their type, and
+/// gives Attention a window. Opset 26 has new operators only. Opset 27 has new operators and lets
+/// Range count in half precision, with the numbers computed in single precision by default.
+fn validate_newer_versions(graph: &GraphProto) -> Result<()> {
+    for node in &graph.node {
+        for attribute in &node.attribute {
+            let is_window = matches!(
+                attribute.name.as_str(),
+                "left_window_size" | "right_window_size"
+            );
+            if node.op_type == "Attention" && is_window && attribute.i != -1 {
+                return Err(TynxError::UnsupportedOp(format!(
+                    "Attention with {} (node '{}')",
+                    attribute.name, node.name
+                )));
+            }
+            if let Some(body) = attribute.g.as_ref() {
+                validate_newer_versions(body)?;
+            }
         }
     }
     Ok(())
@@ -727,6 +762,7 @@ impl PreparedSession {
             let compatible = match value {
                 Value::Int(_) | Value::Bool(_) => {
                     actual.clone().inner() == self.device.clone().inner()
+                        || value.is_missing_on(&self.device)
                 }
                 Value::Tensor(_) => {
                     actual == self.device && actual.is_autodiff() == self.device.is_autodiff()
@@ -939,6 +975,12 @@ fn count_outputs(node: &Node, env: &Env, workspace: &mut Workspace) {
     if matches!(node, Node::Constant(_)) {
         return;
     }
+    // A node that passes its input on only gives it another name.
+    if passes_input_on(node)
+        && let Some(input) = node.inputs().first()
+    {
+        workspace.remove(&input.name);
+    }
     for output in node.outputs() {
         if let Some(value) = env.get(&output.name) {
             workspace.insert(&output.name, value);
@@ -1072,27 +1114,36 @@ async fn execute_and_insert(
     bodies: Option<&BodyValues>,
     workspace: Option<&Workspace>,
 ) -> Result<()> {
-    let host = runs_on_host(node, env, device).then(host_device).flatten();
-    let device = host.as_ref().unwrap_or(device);
-    let values = execute_async(node, env, device, bodies, workspace)
-        .await
-        .map_err(|mut error| match &mut error {
-            TynxError::Cancelled => error,
-            // Code that sets a limit matches this error, so no other error goes around it.
-            TynxError::WorkspaceLimit { node: inner, .. } => {
-                *inner = if inner.is_empty() {
-                    node.name().to_string()
-                } else {
-                    format!("{}{BODY_NODE}{inner}", node.name())
-                };
-                error
-            }
-            _ => TynxError::Node {
-                node: node.name().to_string(),
-                operator: operator_kind(node),
-                source: Box::new(error),
-            },
-        })?;
+    let is_missing = takes_missing_integers(node, env, device);
+    let runs_on_host = is_missing || runs_on_host(node, env, device);
+    let host = runs_on_host.then(host_device).flatten();
+    // The device may store the result of such a node in half the bytes, so only that counts.
+    let workspace = workspace.filter(|_| !is_missing);
+    let values = execute_async(
+        node,
+        env,
+        host.as_ref().unwrap_or(device),
+        bodies,
+        workspace,
+    )
+    .await
+    .map_err(|mut error| match &mut error {
+        TynxError::Cancelled => error,
+        // Code that sets a limit matches this error, so no other error goes around it.
+        TynxError::WorkspaceLimit { node: inner, .. } => {
+            *inner = if inner.is_empty() {
+                node.name().to_string()
+            } else {
+                format!("{}{BODY_NODE}{inner}", node.name())
+            };
+            error
+        }
+        _ => TynxError::Node {
+            node: node.name().to_string(),
+            operator: operator_kind(node),
+            source: Box::new(error),
+        },
+    })?;
     if values.len() != node.outputs().len() {
         return Err(TynxError::Shape(format!(
             "node '{}' returned {} values for {} outputs",
@@ -1102,7 +1153,13 @@ async fn execute_and_insert(
         )));
     }
 
-    for (output, value) in node.outputs().iter().zip(values) {
+    for (output, mut value) in node.outputs().iter().zip(values) {
+        if is_missing && !matches!(output.ty, ArgType::Shape(_)) {
+            // It is data, so upload it once and not for every node that uses it.
+            value = value
+                .moved_to(device)?
+                .ok_or_else(|| TynxError::MissingValue(output.name.clone()))?;
+        }
         env.insert(output.name.clone(), value);
     }
     Ok(())
@@ -1157,6 +1214,25 @@ mod tests {
                 .to_string()
                 .contains("unsupported default-domain ONNX opset 999")
         );
+    }
+
+    #[test]
+    fn rejects_what_attention_can_do_since_opset_25() {
+        let model = |window: i64| {
+            let mut model = ModelProto::parse_from_bytes(&identity_model_bytes("x", "y")).unwrap();
+            model.opset_import[0].version = 25;
+            let node = &mut model.graph.as_mut().unwrap().node[0];
+            node.op_type = "Attention".to_string();
+            node.attribute.push(Default::default());
+            node.attribute[0].name = "left_window_size".to_string();
+            node.attribute[0].i = window;
+            model.write_to_bytes().unwrap()
+        };
+
+        validate_model(&model(-1)).unwrap();
+        let error = validate_model(&model(4)).unwrap_err().to_string();
+
+        assert!(error.contains("Attention with left_window_size"), "{error}");
     }
 
     #[test]

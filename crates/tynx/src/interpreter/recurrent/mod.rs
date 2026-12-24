@@ -2,6 +2,7 @@
 
 mod common;
 mod gru;
+pub(super) mod lengths;
 mod lstm;
 mod rnn;
 

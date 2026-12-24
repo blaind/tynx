@@ -39,11 +39,9 @@ const LP_POOL3D_PREFIX: &str = "__tynx_lppool3d_p";
 // The pinned onnx-ir revision only maps LpPool to 1D and 2D node types. Use
 // AveragePool3d as a typed carrier for rank-5 LpPool, retaining the norm in the
 // node name so execution can apply the original ONNX semantics.
-pub(super) fn prepare_model(data: &[u8]) -> Result<(Vec<u8>, bool)> {
-    let mut model =
-        ModelProto::parse_from_bytes(data).map_err(|error| TynxError::Parse(error.to_string()))?;
+pub(super) fn prepare_model(model: &mut ModelProto) -> Result<bool> {
     let Some(graph) = model.graph.as_mut() else {
-        return Ok((Vec::new(), false));
+        return Ok(false);
     };
     let mut changed = false;
     for node in &mut graph.node {
@@ -72,13 +70,7 @@ pub(super) fn prepare_model(data: &[u8]) -> Result<(Vec<u8>, bool)> {
         node.attribute.retain(|attribute| attribute.name != "p");
         changed = true;
     }
-    if !changed {
-        return Ok((Vec::new(), false));
-    }
-    model
-        .write_to_bytes()
-        .map(|bytes| (bytes, true))
-        .map_err(|error| TynxError::Parse(error.to_string()))
+    Ok(changed)
 }
 
 pub(super) fn preserve_attributes(data: &[u8], graph: &mut OnnxGraph) -> Result<()> {

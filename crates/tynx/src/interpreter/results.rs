@@ -7,7 +7,7 @@
 use burn::tensor::{BoolStore, DType, Device};
 use onnx_ir::ir::{ArgType, Argument, Node};
 
-use super::{Env, resolve, shape::value_dims};
+use super::{Env, extra, resolve, shape::value_dims};
 use crate::{
     Result, Scalar, Value,
     tensor::broadcast_shape,
@@ -121,6 +121,7 @@ fn rule(node: &Node) -> Option<Rule> {
         | Node::Sum(_)
         | Node::Where(_)
         | Node::Xor(_) => Rule::Broadcast,
+        Node::Custom(node) if node.domain == extra::DOMAIN => Rule::LikeFirst,
         _ => return None,
     })
 }
