@@ -11,10 +11,24 @@ const SIGN_MODEL = Uint8Array.from(
   ([byte]) => Number.parseInt(byte, 16),
 );
 
+const wasm = await readFile(
+  new URL("../wasm/tynx_wasm_bg.wasm", import.meta.url),
+);
+
+test("calls do not run the constructors of the module again", async () => {
+  const module = await WebAssembly.compile(wasm);
+  const exports = WebAssembly.Module.exports(module).map(({ name }) => name);
+  assert.ok(exports.includes("__wasm_call_ctors"));
+
+  // The linker adds this to the name of a function that it wraps to run the constructors.
+  const [section] = WebAssembly.Module.customSections(module, "name");
+  assert.ok(section, "the module has no names to look at");
+  const names = Buffer.from(section);
+  assert.ok(names.includes("tynx_wasm"));
+  assert.ok(!names.includes("command_export"));
+});
+
 test("runs an ONNX model through the npm API", async () => {
-  const wasm = await readFile(
-    new URL("../wasm/tynx_wasm_bg.wasm", import.meta.url),
-  );
   await initialize(wasm);
 
   const session = await Session.create(SIGN_MODEL);
