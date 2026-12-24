@@ -1,7 +1,6 @@
 """Gradient-mode guards for generator functions."""
 
 import functools
-import sys
 from collections.abc import Callable, Generator
 from typing import Any
 
@@ -26,9 +25,9 @@ def no_grad_generator(
                     with no_grad():
                         generator.close()
                     raise
-                except BaseException:
+                except BaseException as error:
                     with no_grad():
-                        response = generator.throw(*sys.exc_info()[:2])
+                        response = generator.throw(error)
                 else:
                     with no_grad():
                         response = generator.send(request)

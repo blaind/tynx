@@ -4,7 +4,7 @@ import math
 import random
 from collections.abc import Callable, Generator
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 import numpy as np
 import pytest
@@ -1888,7 +1888,6 @@ def test_invalid_model_raises_value_error(tmp_path: Path) -> None:
         tynx.Session(invalid_model)
 
 
-
 def test_power_with_an_infinite_exponent_matches_pytorch() -> None:
     base = tynx.Tensor([0.5, 1.0, 2.0])
 
@@ -1956,14 +1955,17 @@ def test_maximum_and_minimum_return_nan_from_either_operand() -> None:
     left = tynx.Tensor([math.nan, 1.0, 2.0])
     right = tynx.Tensor([1.0, math.nan, 3.0])
 
-    highest = tynx.maximum(left, right).tolist()
-    lowest = tynx.minimum(left, right).tolist()
+    def values(tensor: tynx.Tensor) -> list[float]:
+        return cast(list[float], tensor.tolist())
+
+    highest = values(tynx.maximum(left, right))
+    lowest = values(tynx.minimum(left, right))
 
     assert math.isnan(highest[0]) and math.isnan(highest[1]) and highest[2] == 3.0
     assert math.isnan(lowest[0]) and math.isnan(lowest[1]) and lowest[2] == 2.0
     compiled = tynx.compile(lambda a, b: tynx.maximum(a, b), fullgraph=True)
     for _ in range(2):
-        replayed = compiled(left, right).tolist()
+        replayed = values(compiled(left, right))
         assert math.isnan(replayed[0]) and math.isnan(replayed[1]) and replayed[2] == 3.0
 
 
@@ -1984,3 +1986,31 @@ def test_no_grad_decorator_covers_a_generator_body() -> None:
         next(generator)
     assert doubled.__name__ == "doubled"
     assert tynx.is_grad_enabled()
+
+
+def test_no_grad_generator_passes_on_throw_and_close() -> None:
+    events: list[str] = []
+
+    @tynx.no_grad()
+    def guarded(value: tynx.Tensor) -> Generator[bool, None, None]:
+        try:
+            yield (value * 2.0).requires_grad
+        except KeyError:
+            events.append("thrown")
+            yield (value * 2.0).requires_grad
+        finally:
+            events.append(f"closed with gradients {tynx.is_grad_enabled()}")
+
+    leaf = tynx.Tensor([1.0], requires_grad=True)
+    generator = guarded(leaf)
+
+    assert next(generator) is False
+    assert generator.throw(KeyError("stop")) is False
+    generator.close()
+    assert events == ["thrown", "closed with gradients False"]
+    assert tynx.is_grad_enabled()
+
+    unhandled = guarded(leaf)
+    next(unhandled)
+    with pytest.raises(ValueError, match="passed through"):
+        unhandled.throw(ValueError("passed through"))
