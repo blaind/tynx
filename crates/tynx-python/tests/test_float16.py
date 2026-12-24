@@ -506,3 +506,20 @@ def test_state_dict_round_trips_float16_state() -> None:
     assert target.weight.tolist() == source.weight.tolist()
     with pytest.raises(ValueError, match="dtype float32; expected shape"):
         target.load_state_dict(tynx.nn.Linear(3, 2).state_dict())
+
+
+def test_module_half_and_float_keep_accumulated_gradients() -> None:
+    layer = tynx.nn.Linear(2, 1)
+    layer(tynx.Tensor([[1.0, 2.0]])).sum().backward()
+
+    layer.half()
+    half_gradient = layer.weight.grad
+    assert half_gradient is not None
+    assert half_gradient.dtype == "float16"
+    assert half_gradient.tolist() == [[1.0, 2.0]]
+
+    layer.float()
+    gradient = layer.weight.grad
+    assert gradient is not None
+    assert gradient.dtype == "float32"
+    assert gradient.tolist() == [[1.0, 2.0]]

@@ -276,6 +276,16 @@ impl ParameterSlot {
         Ok(())
     }
 
+    /// Convert the value to another float type, keeping an accumulated gradient in that type.
+    pub fn cast(&self, dtype: DType, trainable: bool) -> Result<()> {
+        let gradient = self.grad();
+        self.rebind(self.value().cast(dtype), trainable)?;
+        if let Some(gradient) = gradient {
+            self.replace_grad(gradient.cast(dtype))?;
+        }
+        Ok(())
+    }
+
     /// Freeze or unfreeze this slot while retaining its current tensor value.
     pub fn set_trainable(&self, trainable: bool) -> Result<()> {
         let mut state = self.state.borrow_mut();
