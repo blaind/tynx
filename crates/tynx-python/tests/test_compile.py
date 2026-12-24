@@ -1,3 +1,4 @@
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -948,3 +949,17 @@ def test_compiled_function_called_inside_no_grad_is_still_captured() -> None:
     with tynx.no_grad():
         for _ in range(2):
             assert not compiled(leaf).requires_grad
+
+
+def test_detach_inside_a_compiled_function_stops_gradients_on_every_call() -> None:
+    @tynx.compile
+    def weighted(value: tynx.Tensor) -> tynx.Tensor:
+        return (value * value.detach()).sum()
+
+    for _ in range(3):
+        leaf = tynx.Tensor([3.0], requires_grad=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            weighted(leaf).backward()
+        assert leaf.grad is not None
+        assert leaf.grad.tolist() == [3.0]
