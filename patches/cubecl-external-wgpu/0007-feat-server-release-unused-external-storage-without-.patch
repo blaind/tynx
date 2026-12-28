@@ -9,7 +9,7 @@ external buffer back to its owner, and it also empties every pool,
 clears the info cache and relocates. A caller that registers an
 engine's buffers every frame and releases them every frame paid for
 its whole working set to be allocated again on the next frame: about
-16 ms of a 20 ms frame on an RTX 5090.
+16 ms of a 20 ms frame on a desktop GPU.
 
 `Client::release_unused_external` hands back the registrations nothing
 holds, on every stream of the device, and touches nothing else. The

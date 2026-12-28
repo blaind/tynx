@@ -90,7 +90,7 @@ F16 and I32 work:
   and only into a tensor this context adopted for writing.
 - `offset_alignment()` is the larger of the storage offset alignment and
   CubeCL's registration alignment, which also honours the uniform one: 64
-  rather than 32 on an RTX 5090, 256 under WebGPU's default limits.
+  rather than 32 on some Vulkan devices, 256 under WebGPU's default limits.
 - Adoption refuses a view whose binding, its length rounded up to whole
   32-bit words, passes the buffer's end or exceeds the device's storage
   binding limit.
@@ -109,7 +109,7 @@ F16 and I32 work:
 
 An open idea for the first run of a model: a caller that polls it still waits when
 the 32 places in the queue of CubeCL's device thread are taken while a kernel
-compiles. On an RTX 5090 the longest step of a first run without tuning takes 423 ms
+compiles. On a desktop GPU the longest step of a first run without tuning takes 423 ms
 for MobileNetV2 with a cold shader cache and 38 ms with a warm one, and 163 and 19 to
 22 ms for Candy. A trial with 512 places brought MobileNetV2 to 45 ms cold and 41 to
 44 ms warm, but moved the wait of Candy into the read of the outputs, 265 ms cold and

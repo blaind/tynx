@@ -421,7 +421,7 @@ impl ExternalWgpuContext {
     /// This is the larger of the device's minimum storage-buffer offset alignment and the
     /// alignment CubeCL registers buffers at, and at least one 32-bit word. CubeCL registers at
     /// the larger of the device's uniform and storage offset alignments, so the result can exceed
-    /// `min_storage_buffer_offset_alignment`: 64 rather than 32 on an RTX 5090 under Vulkan, and
+    /// `min_storage_buffer_offset_alignment`: 64 rather than 32 on some Vulkan devices, and
     /// 256 under WebGPU's default limits. Leases created by [`Self::lease_buffer`] carry it, so
     /// descriptor validation rejects other offsets.
     ///

@@ -1,8 +1,9 @@
 //! What Tynx knows about the kernels of Burn, for work that does not measure them.
 //!
 //! Burn has several kernels for most operations and lets CubeCL measure which one is the fastest.
-//! Work on an untuned stream, and all work in a browser, takes a guess instead. Where the order
-//! of Burn's kernels is a poor guess, this says more.
+//! On untuned streams, the tuner can use these ratings to choose among candidates.
+//! Builds without Burn autotuning, such as the npm package, select the default matrix strategy
+//! directly.
 
 use std::{any::Any, sync::Once};
 
@@ -20,10 +21,10 @@ pub(crate) fn register_guesses() {
 
 /// Rate a kernel for the matrix product that `key` describes, or `None` for anything else.
 ///
-/// `gemm` is the best or close to it for all but large products, and it compiles fast. On an RTX
-/// 5090 it needs 15 us for a vector of 4096 times a square matrix, and the next best 61 us. For two
-/// matrices of 2048 x 2048 it needs 5.2 ms, and the others, which work in tiles, 0.5 to 0.9 ms. But
-/// they take the driver several times as long to compile, and that is a pause in the first run.
+/// `gemm` is the best or close to it for all but large products, and it compiles fast. On a desktop
+/// GPU it takes a quarter of the time of the next best for a vector of 4096 times a square matrix.
+/// For two matrices of 2048 x 2048, the others, which work in tiles, are six to ten times as fast.
+/// But they take the driver several times as long to compile, and that is a pause in the first run.
 fn rate(key: &dyn Any, kernel: &str) -> Option<i32> {
     let size = &key.downcast_ref::<MatmulAutotuneKey>()?.definition;
     let multiplications = size.m.saturating_mul(size.n).saturating_mul(size.k);

@@ -14,7 +14,7 @@ the groups. Between equals the last tunable that accepts is taken, because the
 ones that are made for some inputs follow those that work for all. The pick is
 remembered for each key, so the tunables that decline are asked only once.
 
-On an RTX 5090 a run of MobileNetV2 takes 1.4 ms instead of 3.8, which is as fast
+On a desktop GPU a run of MobileNetV2 takes 1.4 ms instead of 3.8, which is as fast
 as with tuning, and the sum of 100 million numbers 0.4 ms instead of a second.
 The first run gets longer, because the better kernels are made for one size each:
 MobileNetV2 compiles 20 kernels instead of 10.

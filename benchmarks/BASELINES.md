@@ -6,7 +6,7 @@ the workload, backend, threading mode, and hardware are equivalent.
 ## 2026-07-22 CPU inference
 
 - Revision: `c2ab96a`
-- CPU: AMD Ryzen 9 9950X3D 16-Core Processor (16 cores, 32 logical CPUs)
+- CPU: x86-64 desktop, the same for all entries
 - Rust: `rustc 1.98.0-nightly (423e3d252 2026-05-24)`
 - Backend: Burn Flex, Rayon fixed to one thread
 - Case: `matmul-64x64`, f32
@@ -35,7 +35,7 @@ retroactively serve as a pre-autodiff measurement; it is the comparison point fo
 ## 2026-07-22 Python model capture dispatch
 
 - Revision: `336243d`
-- CPU: AMD Ryzen 9 9950X3D 16-Core Processor (16 cores, 32 logical CPUs)
+- CPU: x86-64 desktop, the same for all entries
 - Python: CPython 3.13.7 with a release-mode abi3 extension
 - Backend: Burn Flex CPU autodiff device
 - Case: 32 sequential ReLUs over one 16-element f32 tensor
@@ -59,7 +59,7 @@ the same Burn tensor operations, so it is not a claim of faster kernels or backe
 ## 2026-07-22 Python whole-step training capture
 
 - Revision: `6a8ff89`
-- CPU: AMD Ryzen 9 9950X3D 16-Core Processor (16 cores, 32 logical CPUs)
+- CPU: x86-64 desktop, the same for all entries
 - Python: CPython 3.13.7 with a release-mode abi3 extension
 - Backend: Burn Flex CPU autodiff device
 - Case: authored `32 -> 64 -> 8` MLP, batch 32, MSE, plain SGD
