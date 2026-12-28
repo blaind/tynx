@@ -64,8 +64,8 @@ function toWasm({ type, data, dims }: Tensor): WasmTensor {
 
 function fromWasm(tensor: WasmTensor): Tensor {
   const type = tensor.type as TensorType;
-  // The bytes are a fresh copy, so they start at the beginning of their buffer.
-  const { buffer } = tensor.bytes;
+  // The bytes are a fresh copy, so they fill a buffer of their own that is never shared.
+  const buffer = tensor.bytes.buffer as ArrayBuffer;
   const dims = Array.from(tensor.dims);
   tensor.free();
   return { type, data: new ARRAYS[type](buffer), dims } as Tensor;
