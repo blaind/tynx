@@ -38,11 +38,9 @@ use crate::{
 // The pinned onnx-ir revision requires Conv weight data while extracting the
 // kernel shape. Supply an allocation-free placeholder for parsing, then restore
 // the original dynamic argument before the session can execute the graph.
-pub(super) fn prepare_model(data: &[u8]) -> Result<(Vec<u8>, bool)> {
-    let mut model =
-        ModelProto::parse_from_bytes(data).map_err(|error| TynxError::Parse(error.to_string()))?;
+pub(super) fn prepare_model(model: &mut ModelProto) -> bool {
     let Some(graph) = model.graph.as_mut() else {
-        return Ok((Vec::new(), false));
+        return false;
     };
     let original_initializers = graph
         .initializer
@@ -70,13 +68,7 @@ pub(super) fn prepare_model(data: &[u8]) -> Result<(Vec<u8>, bool)> {
         injected = true;
     }
 
-    if !injected {
-        return Ok((Vec::new(), false));
-    }
-    let bytes = model
-        .write_to_bytes()
-        .map_err(|error| TynxError::Parse(error.to_string()))?;
-    Ok((bytes, true))
+    injected
 }
 
 pub(super) fn restore_dynamic_inputs(data: &[u8], graph: &mut OnnxGraph) -> Result<()> {

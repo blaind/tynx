@@ -629,7 +629,8 @@ fn the_interpreter_reads_only_through_the_gate() {
             let source = std::fs::read_to_string(&path).unwrap();
             let code = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
             for (index, line) in code.lines().enumerate() {
-                let host_sort = line.contains("sort_unstable()");
+                // Tensors have neither of them.
+                let host_sort = line.contains("sort_unstable()") || line.contains(".sort_by(");
                 let read = forbidden.iter().find(|read| line.contains(**read));
                 assert!(
                     read.is_none() || host_sort,

@@ -21,6 +21,15 @@ const NON_ZERO_MODEL: &[u8] = &[
     0x01, 0x0a, 0x03, 0x12, 0x01, 0x6e, 0x42, 0x04, 0x0a, 0x00, 0x10, 0x0d,
 ];
 
+/// `y = Cast(x)` from bytes to floats, the first step of many image models.
+const BYTES_MODEL: &[u8] = &[
+    0x08, 0x07, 0x3a, 0x41, 0x0a, 0x17, 0x0a, 0x01, 0x78, 0x12, 0x01, 0x79, 0x22, 0x04, 0x43, 0x61,
+    0x73, 0x74, 0x2a, 0x09, 0x0a, 0x02, 0x74, 0x6f, 0x18, 0x01, 0xa0, 0x01, 0x02, 0x12, 0x04, 0x63,
+    0x61, 0x73, 0x74, 0x5a, 0x0f, 0x0a, 0x01, 0x78, 0x12, 0x0a, 0x0a, 0x08, 0x08, 0x02, 0x12, 0x04,
+    0x0a, 0x02, 0x08, 0x03, 0x62, 0x0f, 0x0a, 0x01, 0x79, 0x12, 0x0a, 0x0a, 0x08, 0x08, 0x01, 0x12,
+    0x04, 0x0a, 0x02, 0x08, 0x03, 0x42, 0x04, 0x0a, 0x00, 0x10, 0x0d,
+];
+
 #[wasm_bindgen_test]
 async fn runs_onnx_on_swiftshader_webgpu() {
     // The second session reuses the WebGPU runtime the first one registered.
@@ -72,4 +81,22 @@ async fn a_dropped_run_does_not_break_later_ones() {
         assert_eq!(outputs[0].dims(), [1, 2]);
         assert_eq!(outputs[0].bytes(), positions.collect::<Vec<_>>());
     }
+}
+
+/// WebGPU has no 8-bit integers, so the bytes become floats before they reach it.
+#[wasm_bindgen_test]
+async fn takes_an_image_of_bytes() {
+    let session = WasmSession::with_webgpu(BYTES_MODEL)
+        .await
+        .expect("create WebGPU session");
+    let image = WasmTensor::new("uint8", vec![0, 128, 255], &[3]).unwrap();
+
+    let outputs = session
+        .run_tensors(vec!["x".to_string()], vec![image])
+        .await
+        .expect("run Cast model");
+
+    let floats = [0.0_f32, 128.0, 255.0].iter().flat_map(|x| x.to_le_bytes());
+    assert_eq!(outputs[0].element_type(), "float32");
+    assert_eq!(outputs[0].bytes(), floats.collect::<Vec<_>>());
 }

@@ -156,13 +156,17 @@ fn resolve_unbounded_geometry(
         .iter()
         .zip(&dims[2..])
         .map(|(&scale, &input)| {
-            let size = (input as f32 * scale).floor();
+            let size = scaled_size(input, scale);
             if size < 1.0 || size >= (isize::MAX as usize / size_of::<i64>()) as f32 {
                 return Err(TynxError::Shape(format!("invalid Resize dimension {size}")));
             }
             Ok((size as usize, f64::from(scale)))
         })
         .collect()
+}
+
+pub(super) fn scaled_size(input: usize, scale: f32) -> f32 {
+    (input as f32 * scale).floor()
 }
 
 // onnx-ir strips the batch and channel fields from constant inputs.

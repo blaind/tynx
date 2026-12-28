@@ -1,6 +1,9 @@
 //! Conservative ONNX backward-capability registry.
 
-use tynx_core::onnx_ir::{Node, ir::ArgType};
+use tynx_core::{
+    onnx_ir::{Node, ir::ArgType},
+    passes_input_on,
+};
 
 /// Backward behavior for one operator input relative to one output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -214,6 +217,8 @@ impl BackwardSupportRegistry {
                     "operator is discrete or shape-valued and deliberately stops gradients",
                 )
             }
+            // Tynx put it into the graph, and it returns the value as it is.
+            node if input_index == 0 && passes_input_on(node) => differentiable,
             _ => unsupported,
         }
     }

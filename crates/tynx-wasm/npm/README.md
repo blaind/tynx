@@ -30,4 +30,7 @@ for (const [name, { type, dims, data }] of Object.entries(outputs)) {
 `inputs` and `outputs` list the names, `inputTypes` and `outputTypes` the types.
 A run never blocks the page, and several runs may be under way at once.
 
+An image may go in as `uint8`, also on WebGPU, which has no 8-bit integers, if the
+model first turns it into floats with `Cast` or `DequantizeLinear`.
+
 The portable default is `backend: "cpu"`. WebGPU requires browser support for WebGPU.

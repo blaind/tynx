@@ -668,6 +668,34 @@ fn others() -> Vec<Case> {
         )
         .output(INT64, 2),
         case("Det", op("Det", &["x"]), x(&[2, 3, 3]), 8).output(FLOAT, 1),
+        case(
+            "RMSNormalization",
+            op("RMSNormalization", &["x", "s"]),
+            vec![ramp("x", &[2, 4]), floats("s", &[4], &[1.0; 4])],
+            32,
+        ),
+        case(
+            "RotaryEmbedding",
+            op("RotaryEmbedding", &["x", "cos", "sin"]),
+            vec![
+                ramp("x", &[1, 2, 3, 4]),
+                ramp("cos", &[1, 3, 2]),
+                ramp("sin", &[1, 3, 2]),
+            ],
+            96,
+        )
+        .output(FLOAT, 4),
+        case(
+            "NonMaxSuppression",
+            op("NonMaxSuppression", &["x", "scores", "most"]),
+            vec![
+                floats("x", &[1, 1, 4], &[0.0, 0.0, 1.0, 1.0]),
+                floats("scores", &[1, 1, 1], &[0.5]),
+                ints("most", &[2]),
+            ],
+            3 * 8,
+        )
+        .output(INT64, 2),
     ]
 }
 

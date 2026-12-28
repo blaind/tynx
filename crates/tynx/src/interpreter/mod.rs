@@ -16,6 +16,7 @@ mod deform_conv;
 mod dft;
 mod dropout;
 mod einsum;
+mod extra;
 mod extrema;
 mod eye_like;
 pub(crate) mod gather;
@@ -23,9 +24,11 @@ pub(crate) mod grid_sample;
 mod hardmax;
 mod imputer;
 mod integer;
+mod known_shape;
 mod logical;
 pub(crate) mod matrix;
 mod mel_weight_matrix;
+mod non_max_suppression;
 pub(crate) mod normalization;
 mod pad;
 mod pooling;
@@ -58,12 +61,19 @@ mod window;
 use std::collections::HashMap;
 
 use burn::tensor::Device;
-use onnx_ir::ir::{ArgType, Argument, Node, OnnxGraph};
+use onnx_ir::{
+    CustomNode, GraphProto, ModelProto,
+    ir::{ArgType, Argument, Node, OnnxGraph},
+};
+use protobuf::Message;
+
+pub(crate) use known_shape::NodeTypes;
 
 use crate::{
     InitializerId, Result, TynxError, Value,
     device::{host_device, is_host},
     host,
+    initializer::env_key,
     session::BodyValues,
     workspace::{RoomScope, Workspace},
 };
@@ -71,29 +81,77 @@ use crate::{
 /// Values available to nodes, keyed by ONNX argument name.
 pub type Env = HashMap<String, Value>;
 
-pub(crate) fn prepare_model(data: &[u8]) -> Result<(Vec<u8>, bool)> {
-    let (convolution_data, convolution_changed) = convolution::prepare_model(data)?;
-    let prepared = if convolution_changed {
-        convolution_data.as_slice()
-    } else {
-        data
-    };
-    let (scatter_data, scatter_changed) = scatter::prepare_model(prepared)?;
-    let prepared = if scatter_changed {
-        scatter_data.as_slice()
-    } else {
-        prepared
-    };
-    let (pooling_data, pooling_changed) = pooling::prepare_model(prepared)?;
+/// A model rewritten for the parser.
+pub(crate) struct PreparedModel {
+    pub(crate) data: Vec<u8>,
+    /// Whether [`restore_dynamic_conv_inputs`] has to put weights back.
+    pub(crate) has_placeholders: bool,
+}
 
-    if pooling_changed {
-        Ok((pooling_data, true))
-    } else if scatter_changed {
-        Ok((scatter_data, true))
-    } else if convolution_changed {
-        Ok((convolution_data, true))
-    } else {
-        Ok((Vec::new(), false))
+/// Rewrite what the parser refuses or gets wrong, or return `None` if there is nothing.
+pub(crate) fn prepare_model(data: &[u8]) -> Result<Option<PreparedModel>> {
+    let mut model =
+        ModelProto::parse_from_bytes(data).map_err(|error| TynxError::Parse(error.to_string()))?;
+    let has_placeholders = convolution::prepare_model(&mut model);
+    let mut changed = has_placeholders;
+    changed |= scatter::prepare_model(&mut model);
+    changed |= pooling::prepare_model(&mut model)?;
+    changed |= extra::prepare_model(&mut model);
+    visit_graphs(&mut model, &mut |graph| {
+        changed |= recurrent::lengths::prepare_graph(graph);
+    });
+    changed |= known_shape::prepare_model(&mut model);
+    if !changed {
+        return Ok(None);
+    }
+    let data = model
+        .write_to_bytes()
+        .map_err(|error| TynxError::Parse(error.to_string()))?;
+    Ok(Some(PreparedModel {
+        data,
+        has_placeholders,
+    }))
+}
+
+/// Visit the graph of a model and the bodies inside of it.
+fn visit_graphs(model: &mut ModelProto, visit: &mut dyn FnMut(&mut GraphProto)) {
+    fn visit_graph(graph: &mut GraphProto, visit: &mut dyn FnMut(&mut GraphProto)) {
+        visit(graph);
+        let attributes = graph.node.iter_mut().flat_map(|node| &mut node.attribute);
+        for body in attributes.filter_map(|attribute| attribute.g.as_mut()) {
+            visit_graph(body, visit);
+        }
+    }
+    if let Some(graph) = model.graph.as_mut() {
+        visit_graph(graph, visit);
+    }
+}
+
+/// Whether a node only passes its first input on, see [`known_shape`] and [`recurrent::lengths`].
+fn is_passing(node: &CustomNode) -> bool {
+    [known_shape::DOMAIN, recurrent::lengths::DOMAIN].contains(&node.domain.as_str())
+}
+
+/// Whether a node that Tynx added for the parser returns its first input unchanged.
+pub fn passes_input_on(node: &Node) -> bool {
+    matches!(node, Node::Custom(node) if is_passing(node))
+}
+
+/// Undo in a parsed graph what [`prepare_model`] did only for the parser.
+pub(crate) fn finish_model(graph: &mut OnnxGraph) {
+    recurrent::lengths::restore(graph);
+    for node in &mut graph.nodes {
+        match node {
+            // The settings behind the value would only stay alive longer in a run.
+            Node::Custom(node) if is_passing(node) => node.inputs.truncate(1),
+            Node::If(node) => {
+                finish_model(&mut node.config.then_branch);
+                finish_model(&mut node.config.else_branch);
+            }
+            Node::Loop(node) => finish_model(&mut node.config.body),
+            Node::Scan(node) => finish_model(&mut node.config.body),
+            _ => {}
+        }
     }
 }
 
@@ -181,6 +239,42 @@ pub(crate) fn runs_on_host(node: &Node, env: &Env, device: &Device) -> bool {
         && node.inputs().iter().enumerate().all(is_known)
 }
 
+/// Whether a node takes integers from the host that the device does not have.
+///
+/// An image often comes as 8-bit integers, and one of these operators turns it into floats.
+pub(crate) fn takes_missing_integers(node: &Node, env: &Env, device: &Device) -> bool {
+    let can_run = matches!(
+        node,
+        Node::Cast(_)
+            | Node::CastLike(_)
+            | Node::Constant(_)
+            | Node::DequantizeLinear(_)
+            | Node::Flatten(_)
+            | Node::Reshape(_)
+            | Node::Shape(_)
+            | Node::Size(_)
+            | Node::Squeeze(_)
+            | Node::Transpose(_)
+            | Node::Unsqueeze(_)
+    );
+    let embedded = |(index, input): (usize, &Argument)| {
+        InitializerId::from_argument(input, 0, index).map(|id| env_key(&id))
+    };
+    let mut inputs = node.inputs().iter().enumerate();
+    let is_missing = |input: (usize, &Argument)| {
+        let value = env.get(&input.1.name);
+        let value = value.or_else(|| env.get(&embedded(input)?));
+        value.is_some_and(|value| value.is_missing_on(device))
+    };
+    can_run
+        && inputs.next().is_some_and(is_missing)
+        && inputs.all(|input| {
+            input.1.is_optional()
+                || embedded(input).is_some()
+                || env.get(&input.1.name).is_some_and(Value::is_known)
+        })
+}
+
 fn execute_operator(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
     if let Some(value) = unary::on_number(node, env, device)? {
         return Ok(vec![value]);
@@ -231,6 +325,10 @@ fn dispatch(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
         Node::ConvTranspose3d(node) => convolution::conv_transpose3d(node, env, device),
         Node::Cos(node) => unary::cos(node, env, device),
         Node::Cosh(node) => unary::cosh(node, env, device),
+        Node::Custom(node) if node.domain == extra::DOMAIN => extra::run(node, env, device),
+        Node::Custom(node) if is_passing(node) => {
+            Ok(vec![resolve::unmoved(env, &node.inputs[0], 0, device)?])
+        }
         Node::CumSum(node) => cumsum::cumsum(node, env, device),
         Node::DequantizeLinear(node) => quantization::dequantize_linear(node, env, device),
         Node::DeformConv(node) => deform_conv::deform_conv(node, env, device),
@@ -301,6 +399,9 @@ fn dispatch(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
         Node::Mul(node) => binary::mul(node, env, device),
         Node::Neg(node) => unary::neg(node, env, device),
         Node::Not(node) => logical::not(node, env, device),
+        Node::NonMaxSuppression(node) => {
+            non_max_suppression::non_max_suppression(node, env, device)
+        }
         Node::NonZero(node) => selection::nonzero(node, env, device),
         Node::OneHot(node) => selection::one_hot(node, env, device),
         Node::Or(node) => logical::or(node, env, device),
@@ -371,6 +472,11 @@ fn dispatch(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
 }
 
 pub(crate) fn operator_kind(node: &Node) -> String {
+    if let Node::Custom(node) = node
+        && node.domain == extra::DOMAIN
+    {
+        return node.op_type.clone();
+    }
     node.to_string()
         .split_whitespace()
         .next()
