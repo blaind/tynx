@@ -235,9 +235,20 @@ pub fn conv1d_values(
         [config.dilation],
         config.groups,
     );
-    Ok(vec![Value::Tensor(DynTensor::R3(burn_conv1d(
-        input, weight, bias, options,
-    )))])
+    // Flex accumulates half-precision products in half precision. Round once
+    // at the output, including for grouped causal convolutions.
+    let output = if dtype == DType::F16 && crate::device::is_host(&input.device()) {
+        burn_conv1d(
+            input.cast(DType::F32),
+            weight.cast(DType::F32),
+            bias.map(|bias| bias.cast(DType::F32)),
+            options,
+        )
+        .cast(dtype)
+    } else {
+        burn_conv1d(input, weight, bias, options)
+    };
+    Ok(vec![Value::Tensor(DynTensor::R3(output))])
 }
 
 pub(super) fn conv2d(node: &Conv2dNode, env: &Env, device: &Device) -> Result<Vec<Value>> {

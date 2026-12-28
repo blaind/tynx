@@ -6,7 +6,7 @@
 //! steps here, each of them over a part of the values. Many threads share the first step, and no
 //! value goes through many additions.
 
-use burn::tensor::Tensor;
+use burn::tensor::{DType, Tensor};
 
 /// The most values that one step adds up, unless an axis of more is not worth a split.
 const LONGEST_STEP: usize = 1024;
@@ -80,12 +80,19 @@ fn count(dims: &[usize], axes: &[usize]) -> usize {
 /// The mean over `axes`, by [`sum_in_steps`].
 pub(crate) fn mean_in_steps<const D: usize>(tensor: Tensor<D>, axes: &[usize]) -> Tensor<D> {
     let count = count(&tensor.dims(), axes);
+    // A finite mean may have a sum or a divisor outside the range of half precision.
+    let dtype = tensor.dtype();
+    if matches!(dtype, DType::F16 | DType::BF16) {
+        return sum_in_steps(tensor.cast(DType::F32), axes)
+            .div_scalar(count as f64)
+            .cast(dtype);
+    }
     sum_in_steps(tensor, axes).div_scalar(count as f64)
 }
 
 #[cfg(test)]
 mod tests {
-    use burn::tensor::{Device, Tensor, TensorData};
+    use burn::tensor::{DType, Device, Tensor, TensorData};
 
     use super::{is_long, mean_in_steps, sum_in_steps};
 
@@ -123,6 +130,20 @@ mod tests {
         check([2, 1500, 1100], &[1, 2]);
         check([3, 4], &[0, 1]);
         check([3, 4], &[]);
+    }
+
+    #[test]
+    fn half_mean_keeps_the_sum_and_divisor_in_single_precision() {
+        for (length, value) in [(4096, 32.0_f32), (131072, 0.25)] {
+            let input = Tensor::<1>::from_data(
+                TensorData::new(vec![value; length], [length]),
+                &Device::flex(),
+            )
+            .cast(DType::F16);
+            let mean = mean_in_steps(input, &[0]);
+            assert_eq!(mean.dtype(), DType::F16);
+            assert_eq!(mean.into_data().iter::<f32>().next(), Some(value));
+        }
     }
 
     #[test]
