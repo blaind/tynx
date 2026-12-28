@@ -4,7 +4,7 @@ use burn::tensor::Device;
 use onnx_ir::ir::{ArgType, Argument};
 
 use super::Env;
-use crate::{InitializerId, Result, TynxError, Value, initializer::env_key};
+use crate::{InitializerId, Result, TynxError, Value, device::host_device, initializer::env_key};
 
 pub(super) fn first(
     env: &Env,
@@ -38,18 +38,56 @@ pub(super) fn input_at(
     input_impl(env, argument, input_index, device)
 }
 
+/// Resolve a setting that the operator reads on the host.
+///
+/// If the host knows it, because it is embedded in the model or was computed there, it does not
+/// take the way over the device and back.
+pub(super) fn setting(
+    env: &Env,
+    node_name: &str,
+    inputs: &[Argument],
+    index: usize,
+    device: &Device,
+) -> Result<Value> {
+    let argument = inputs.get(index).ok_or_else(|| {
+        TynxError::Shape(format!("node '{node_name}' has no input at index {index}"))
+    })?;
+    // The environment may hold an embedded value too, but as a tensor of the device.
+    let embedded = InitializerId::from_argument(argument, 0, index).and_then(|_| argument.value());
+    match (embedded, env.get(&argument.name), host_device()) {
+        (Some(data), _, Some(host)) => materialize(argument, data, &host),
+        (_, Some(value), _) => Ok(value.clone()),
+        _ => input_at(env, argument, index, device),
+    }
+}
+
+/// Resolve a value for another graph, which stays on the host if it is there.
+pub(super) fn unmoved(
+    env: &Env,
+    argument: &Argument,
+    input_index: usize,
+    device: &Device,
+) -> Result<Value> {
+    match env.get(&argument.name) {
+        Some(value) => Ok(value.clone()),
+        None => input_at(env, argument, input_index, device),
+    }
+}
+
 fn input_impl(
     env: &Env,
     argument: &Argument,
     input_index: usize,
     device: &Device,
 ) -> Result<Value> {
-    if let Some(value) = env.get(&argument.name) {
-        return Ok(value.clone());
-    }
     let initializer = InitializerId::from_argument(argument, 0, input_index);
-    if let Some(value) = initializer.and_then(|id| env.get(&env_key(&id))) {
-        return Ok(value.clone());
+    let value = env
+        .get(&argument.name)
+        .or_else(|| initializer.and_then(|id| env.get(&env_key(&id))));
+    if let Some(value) = value
+        && let Some(value) = value.clone().on_device(device)?
+    {
+        return Ok(value);
     }
     if let Some(data) = argument.value() {
         return materialize(argument, data, device);

@@ -3,8 +3,13 @@
 use std::{
     collections::BTreeMap,
     env, fs,
+    future::Future,
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
+    pin::pin,
+    task::{Context, Poll, Waker},
+    thread,
+    time::Duration,
 };
 
 use burn::tensor::{BoolStore, DType, Device, TensorData};
@@ -12,7 +17,7 @@ use half::{bf16, f16};
 use protobuf::Message;
 use serde::{Deserialize, Serialize};
 use tynx::{
-    Env, Session, Value,
+    Env, PreparedSession, Session, Value,
     onnx_ir::{Node, TensorProto},
 };
 
@@ -280,17 +285,49 @@ fn run_case(directory: &Path, device: &Device) -> Observation {
         };
         env.insert(argument.name.clone(), value);
     }
+    let asynchronous = finish(session.run_async(env.clone()));
     let actual = match session.run(env) {
         Ok(actual) => actual,
         Err(error) => return observed(CaseStatus::RuntimeUnsupported, error),
     };
+    let synchronous = compare_outputs(&session, &outputs, &actual);
+    if synchronous.status != CaseStatus::Pass {
+        return synchronous;
+    }
+    // A case only passes if an asynchronous run gives the reference values too.
+    match asynchronous {
+        Ok(actual) => {
+            let observation = compare_outputs(&session, &outputs, &actual);
+            Observation {
+                detail: match observation.status {
+                    CaseStatus::Pass => String::new(),
+                    _ => format!("run_async: {}", observation.detail),
+                },
+                ..observation
+            }
+        }
+        Err(error) => observed(CaseStatus::Mismatch, format!("run_async: {error}")),
+    }
+}
 
+/// Poll a run to its end without a runtime.
+fn finish(run: impl Future<Output = tynx::Result<Env>>) -> tynx::Result<Env> {
+    let mut run = pin!(run);
+    loop {
+        if let Poll::Ready(result) = run.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            return result;
+        }
+        thread::sleep(Duration::from_micros(50));
+    }
+}
+
+fn compare_outputs(session: &PreparedSession, outputs: &[Reference], actual: &Env) -> Observation {
     let stochastic = session
         .graph()
         .nodes
         .iter()
         .any(|node| matches!(node, Node::Bernoulli(_) | Node::RandomUniformLike(_)));
-    for (argument, reference) in session.outputs().iter().zip(&outputs) {
+    for (argument, reference) in session.outputs().iter().zip(outputs) {
         let Some(value) = actual.get(&argument.name) else {
             return observed(
                 CaseStatus::OutputUnsupported,

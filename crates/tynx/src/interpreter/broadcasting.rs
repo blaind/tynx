@@ -13,7 +13,7 @@ pub(super) fn expand(node: &ExpandNode, env: &Env, device: &Device) -> Result<Ve
     let input = resolve::first(env, &node.name, &node.inputs, device)?;
     let requested = match &node.config {
         ExpandConfig::Static(shape) => shape.clone(),
-        ExpandConfig::Runtime(reference) => shape::value_to_i64s(resolve::at(
+        ExpandConfig::Runtime(reference) => shape::value_to_i64s(resolve::setting(
             env,
             &node.name,
             &node.inputs,
@@ -29,7 +29,7 @@ pub(super) fn tile(node: &TileNode, env: &Env, device: &Device) -> Result<Vec<Va
     let input = resolve::first(env, &node.name, &node.inputs, device)?;
     let repeats = match &node.config.repeats {
         TileInput::Static(repeats) => repeats.clone(),
-        TileInput::Runtime(reference) => shape::value_to_i64s(resolve::at(
+        TileInput::Runtime(reference) => shape::value_to_i64s(resolve::setting(
             env,
             &node.name,
             &node.inputs,

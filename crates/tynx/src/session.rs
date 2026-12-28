@@ -4,23 +4,30 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     fs,
+    future::{Future, poll_fn},
     path::Path,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
+    time::Duration,
 };
 
-use burn::tensor::Device;
+use burn::tensor::{DType, Device, TensorData};
 use onnx_ir::{
     ModelProto, OnnxGraphBuilder,
-    ir::{Argument, Node, OnnxGraph},
+    ir::{ArgType, Argument, Node, OnnxGraph},
 };
 use protobuf::Message;
 
 use crate::{
-    Env, InitializerId, Result, TynxError, Value, execute, initializer::env_key,
-    interpreter::resolve,
+    Env, InitializerId, Result, TynxError, Value,
+    device::host_device,
+    host,
+    initializer::env_key,
+    interpreter::{control_flow, execute_async, resolve, runs_on_host},
 };
 
 /// A parsed ONNX model.
@@ -40,8 +47,64 @@ pub struct Session {
 pub struct PreparedSession {
     session: Session,
     device: Device,
-    initializers: HashMap<InitializerId, Value>,
-    plan: ExecutionPlan,
+    initializers: Arc<HashMap<InitializerId, Value>>,
+    bodies: Arc<BodyValues>,
+    plan: Arc<ExecutionPlan>,
+}
+
+/// The embedded values of a model's control-flow bodies on one device.
+#[derive(Debug, Default)]
+pub(crate) struct BodyValues {
+    // Each body is found by its address, which stays the same while a session holds the model.
+    graphs: HashMap<usize, HashMap<InitializerId, Value>>,
+}
+
+impl BodyValues {
+    /// Materialize the values of all bodies inside of `graph`.
+    fn prepare(graph: &OnnxGraph, device: &Device) -> Self {
+        let mut values = Self::default();
+        values.add_bodies(graph, device);
+        values
+    }
+
+    fn add_bodies(&mut self, graph: &OnnxGraph, device: &Device) {
+        for body in graph.nodes.iter().flat_map(control_flow::bodies) {
+            let mut own = HashMap::new();
+            for (id, input) in embedded_values(body) {
+                // A value that the device refuses is only an error if its branch runs.
+                if let Some(data) = input.value()
+                    && let Ok(value) = resolve::materialize(input, data, device)
+                {
+                    own.entry(id).or_insert(value);
+                }
+            }
+            self.graphs.insert(Self::address(body), own);
+            self.add_bodies(body, device);
+        }
+    }
+
+    fn of(&self, body: &OnnxGraph) -> Option<&HashMap<InitializerId, Value>> {
+        self.graphs.get(&Self::address(body))
+    }
+
+    fn address(body: &OnnxGraph) -> usize {
+        std::ptr::from_ref(body).addr()
+    }
+}
+
+/// The inputs of a graph's nodes that are embedded in the model.
+fn embedded_values(graph: &OnnxGraph) -> impl Iterator<Item = (InitializerId, &Argument)> {
+    graph
+        .nodes
+        .iter()
+        .enumerate()
+        .flat_map(|(node_index, node)| {
+            let inputs = node.inputs().iter().enumerate();
+            inputs.filter_map(move |(input_index, input)| {
+                let id = InitializerId::from_argument(input, node_index, input_index)?;
+                Some((id, input))
+            })
+        })
 }
 
 /// A flag that asks a run to stop.
@@ -100,6 +163,7 @@ impl CancelToken {
 pub struct RunOptions {
     cancel: Option<CancelToken>,
     workspace_limit: Option<u64>,
+    poll_budget: Option<Duration>,
 }
 
 impl RunOptions {
@@ -129,10 +193,25 @@ impl RunOptions {
         self.workspace_limit = Some(bytes);
         self
     }
+
+    /// Hand the thread back between two nodes once a poll of an asynchronous run took `budget`.
+    ///
+    /// The future is then pending although it waits for nothing, and it wakes its task at once.
+    /// Without a budget a poll goes on until the run has to await a value. A synchronous run
+    /// ignores the budget.
+    ///
+    /// A poll can take longer: a node is never interrupted, and the first use of an operator may
+    /// compile programs for the device. A task of a browser that is woken runs again before the
+    /// page is drawn, so a page has to poll the future from its frames or timers.
+    #[must_use]
+    pub fn with_poll_budget(mut self, budget: Duration) -> Self {
+        self.poll_budget = Some(budget);
+        self
+    }
 }
 
 thread_local! {
-    // The token of the run on this thread. Graph execution is synchronous, so nested graphs and
+    // The token of the run on this thread, for as long as the run is polled. Nested graphs and
     // recurrent loops find their run's token here without every operator carrying it.
     static CANCEL: RefCell<Option<CancelToken>> = const { RefCell::new(None) };
 }
@@ -399,25 +478,21 @@ impl Session {
     /// Materialize all unique embedded graph values on `device` for repeated inference.
     pub fn prepare(&self, device: &Device) -> Result<PreparedSession> {
         let mut initializers = HashMap::new();
-        for (node_index, node) in self.graph.nodes.iter().enumerate() {
-            for (input_index, input) in node.inputs().iter().enumerate() {
-                let Some(id) = InitializerId::from_argument(input, node_index, input_index) else {
-                    continue;
-                };
-                if initializers.contains_key(&id) {
-                    continue;
-                }
-                if let Some(data) = input.value() {
-                    initializers.insert(id, resolve::materialize(input, data, device)?);
-                }
+        for (id, input) in embedded_values(&self.graph) {
+            if initializers.contains_key(&id) {
+                continue;
+            }
+            if let Some(data) = input.value() {
+                initializers.insert(id, resolve::materialize(input, data, device)?);
             }
         }
 
         Ok(PreparedSession {
             session: self.clone(),
             device: device.clone(),
-            initializers,
-            plan: ExecutionPlan::new(&self.graph),
+            initializers: Arc::new(initializers),
+            bodies: Arc::new(BodyValues::prepare(&self.graph, device)),
+            plan: Arc::new(ExecutionPlan::new(&self.graph)),
         })
     }
 
@@ -427,8 +502,20 @@ impl Session {
     /// running a model more than once.
     pub fn run(&self, device: &Device, mut env: Env) -> Result<Env> {
         self.internalize_inputs(&mut env)?;
-        run_graph(&self.graph, &mut env, device)?;
-        self.collect_outputs(&env)
+        host::waiting(run_graph(&self.graph, &mut env, device, None))?;
+        self.outputs_on(&env, device)
+    }
+
+    /// The outputs of a run on its device, also those that were computed on the host.
+    fn outputs_on(&self, env: &Env, device: &Device) -> Result<Env> {
+        let mut outputs = self.collect_outputs(env)?;
+        for (name, value) in &mut outputs {
+            *value = value
+                .clone()
+                .on_device(device)?
+                .ok_or_else(|| TynxError::MissingValue(name.clone()))?;
+        }
+        Ok(outputs)
     }
 
     /// Collect internal execution values under the model's declared output names.
@@ -542,9 +629,10 @@ impl PreparedSession {
         &self.device
     }
 
-    /// Return the number of unique embedded values materialized during preparation.
+    /// Return the number of unique embedded values materialized during preparation, including
+    /// those of control-flow bodies.
     pub fn initializer_count(&self) -> usize {
-        self.initializers.len()
+        self.initializers.len() + self.bodies.graphs.values().map(HashMap::len).sum::<usize>()
     }
 
     /// Run inference using cached embedded values.
@@ -557,27 +645,109 @@ impl PreparedSession {
     /// A run that stops for its options returns [`TynxError::Cancelled`] or
     /// [`TynxError::WorkspaceLimit`] and drops the values it had computed. The session is
     /// unchanged and can run again.
-    pub fn run_with(&self, mut env: Env, options: &RunOptions) -> Result<Env> {
+    pub fn run_with(&self, env: Env, options: &RunOptions) -> Result<Env> {
+        let _cancel = CancelScope::enter(options.cancel.clone());
+        host::waiting(self.execute(env, options.workspace_limit))
+    }
+
+    /// Run inference like [`PreparedSession::run`], without ever waiting on the calling thread.
+    ///
+    /// Where a model computes a setting that an operator needs on the host, such as a shape, the
+    /// future is pending until the device delivers it. A browser needs this, because a page
+    /// cannot wait for the graphics card.
+    ///
+    /// The future needs no runtime and does not borrow the session: any executor can run it, and
+    /// so can a caller that polls it once per frame. One poll queues all the work up to the next
+    /// value it has to await. The outputs stay on the device; read them with
+    /// [`Value::into_data_async`]. Dropping the future drops the run.
+    ///
+    /// An operator is called again after each value it awaited, so device work that it queued
+    /// before is queued once more.
+    pub fn run_async(&self, env: Env) -> impl Future<Output = Result<Env>> + Send + use<> {
+        self.run_async_with(env, &RunOptions::default())
+    }
+
+    /// Run inference like [`PreparedSession::run_with`], without ever waiting on the calling
+    /// thread. See [`PreparedSession::run_async`].
+    ///
+    /// The token is also checked after every value that the run awaited.
+    pub fn run_async_with(
+        &self,
+        env: Env,
+        options: &RunOptions,
+    ) -> impl Future<Output = Result<Env>> + Send + use<> {
+        let session = self.clone();
+        let workspace_limit = options.workspace_limit;
+        host::suspending(options.cancel.clone(), options.poll_budget, async move {
+            session.execute(env, workspace_limit).await
+        })
+    }
+
+    /// Read the outputs of a run into host data, without ever waiting on the calling thread.
+    ///
+    /// The data has the number types that the model declares, also where the device keeps a
+    /// value in another one. The first poll queues all the reads.
+    pub fn read_outputs(
+        &self,
+        outputs: Env,
+    ) -> impl Future<Output = Result<HashMap<String, TensorData>>> + Send + use<> {
+        let declared = self.session.outputs.clone();
+        async move {
+            let mut reads = outputs
+                .into_iter()
+                .map(|(name, value)| (name, Box::pin(value.into_data_async())))
+                .collect::<Vec<_>>();
+            let mut outputs = HashMap::new();
+            poll_fn(|context| -> Poll<Result<()>> {
+                let mut index = 0;
+                while index < reads.len() {
+                    let Poll::Ready(data) = reads[index].1.as_mut().poll(context) else {
+                        index += 1;
+                        continue;
+                    };
+                    let (name, _) = reads.swap_remove(index);
+                    outputs.insert(name, data?);
+                }
+                if reads.is_empty() {
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await?;
+            for output in declared.iter() {
+                let dtype = match &output.ty {
+                    ArgType::Shape(_) => DType::I64,
+                    ty => ty.elem_type(),
+                };
+                if let Some(data) = outputs.remove(&output.name) {
+                    outputs.insert(output.name.clone(), data.convert_dtype(dtype));
+                }
+            }
+            Ok(outputs)
+        }
+    }
+
+    async fn execute(&self, mut env: Env, workspace_limit: Option<u64>) -> Result<Env> {
         self.validate_input_devices(&env)?;
         self.session.internalize_inputs(&mut env)?;
-        let mut workspace = options
-            .workspace_limit
-            .map(|limit| Workspace::new(limit, &env));
-        for (id, value) in &self.initializers {
+        let mut workspace = workspace_limit.map(|limit| Workspace::new(limit, &env));
+        for (id, value) in self.initializers.iter() {
             if !matches!(id, InitializerId::Unnamed { .. }) {
                 env.insert(env_key(id), value.clone());
             }
         }
-        let _cancel = CancelScope::enter(options.cancel.clone());
         run_graph_prepared(
             &self.session.graph,
             &mut env,
             &self.device,
             &self.initializers,
+            &self.bodies,
             &self.plan,
             workspace.as_mut(),
-        )?;
-        self.session.collect_outputs(&env)
+        )
+        .await?;
+        self.session.outputs_on(&env, &self.device)
     }
 
     fn validate_input_devices(&self, env: &Env) -> Result<()> {
@@ -741,15 +911,17 @@ fn declared_initializer_names(data: &[u8]) -> Result<HashMap<InitializerId, Stri
     Ok(names)
 }
 
-fn run_graph_prepared(
+async fn run_graph_prepared(
     graph: &OnnxGraph,
     env: &mut Env,
     device: &Device,
     initializers: &HashMap<InitializerId, Value>,
+    bodies: &BodyValues,
     plan: &ExecutionPlan,
     mut workspace: Option<&mut Workspace>,
 ) -> Result<()> {
     for (node_index, node) in graph.nodes.iter().enumerate() {
+        host::pause().await;
         check_cancelled()?;
         let node_plan = &plan.nodes[node_index];
         for (input_index, id) in &node_plan.unnamed_initializers {
@@ -764,7 +936,7 @@ fn run_graph_prepared(
             }
         }
 
-        execute_and_insert(node, env, device)?;
+        execute_and_insert(node, env, device, Some(bodies)).await?;
 
         for (input_index, _) in &node_plan.unnamed_initializers {
             env.remove(&env_key(&InitializerId::Unnamed {
@@ -793,16 +965,54 @@ fn run_graph_prepared(
     Ok(())
 }
 
-pub(crate) fn run_graph(graph: &OnnxGraph, env: &mut Env, device: &Device) -> Result<()> {
-    for node in &graph.nodes {
-        check_cancelled()?;
-        execute_and_insert(node, env, device)?;
-    }
-    Ok(())
+/// A run of a graph. It is boxed because a control-flow operator runs graphs inside of one.
+pub(crate) type GraphRun<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+
+/// Run a graph that is not prepared, or a body with its values from `bodies`.
+pub(crate) fn run_graph<'a>(
+    graph: &'a OnnxGraph,
+    env: &'a mut Env,
+    device: &'a Device,
+    bodies: Option<&'a BodyValues>,
+) -> GraphRun<'a> {
+    Box::pin(async move {
+        let own = bodies.and_then(|bodies| bodies.of(graph));
+        for (id, value) in own.into_iter().flatten() {
+            if !matches!(id, InitializerId::Unnamed { .. }) {
+                env.insert(env_key(id), value.clone());
+            }
+        }
+        for (node_index, node) in graph.nodes.iter().enumerate() {
+            host::pause().await;
+            check_cancelled()?;
+            let mut unnamed = Vec::new();
+            for (input_index, input) in node.inputs().iter().enumerate() {
+                let id = InitializerId::from_argument(input, node_index, input_index);
+                if let Some(id @ InitializerId::Unnamed { .. }) = id
+                    && let Some(value) = own.and_then(|own| own.get(&id))
+                {
+                    unnamed.push(env_key(&id));
+                    env.insert(env_key(&id), value.clone());
+                }
+            }
+            execute_and_insert(node, env, device, bodies).await?;
+            for name in unnamed {
+                env.remove(&name);
+            }
+        }
+        Ok(())
+    })
 }
 
-fn execute_and_insert(node: &Node, env: &mut Env, device: &Device) -> Result<()> {
-    let values = execute(node, env, device)?;
+async fn execute_and_insert(
+    node: &Node,
+    env: &mut Env,
+    device: &Device,
+    bodies: Option<&BodyValues>,
+) -> Result<()> {
+    let host = runs_on_host(node, env, device).then(host_device).flatten();
+    let device = host.as_ref().unwrap_or(device);
+    let values = execute_async(node, env, device, bodies).await?;
     if values.len() != node.outputs().len() {
         return Err(TynxError::Shape(format!(
             "node '{}' returned {} values for {} outputs",
@@ -821,13 +1031,13 @@ fn execute_and_insert(node: &Node, env: &mut Env, device: &Device) -> Result<()>
 #[cfg(test)]
 mod tests {
     use onnx_ir::{
-        DType, GraphProto, ModelProto, Node, TypeProto, ValueInfoProto,
+        GraphProto, ModelProto, Node, TypeProto, ValueInfoProto,
         node::identity::{IdentityNode, IdentityNodeBuilder},
     };
     use protobuf::{Message, MessageField};
 
     use super::*;
-    use crate::{Scalar, TensorData, TynxError, Value};
+    use crate::{Scalar, TynxError, Value};
 
     fn session_from_graph(graph: OnnxGraph) -> Session {
         Session {
@@ -1246,7 +1456,7 @@ mod tests {
             let _scope = CancelScope::enter(Some(CancelToken::cancelling_after(1)));
             let mut env = tensor_input();
             assert_eq!(
-                run_graph(&graph, &mut env, &device),
+                host::waiting(run_graph(&graph, &mut env, &device, None)),
                 Err(TynxError::Cancelled)
             );
             assert!(env.contains_key("a") && !env.contains_key("b"));

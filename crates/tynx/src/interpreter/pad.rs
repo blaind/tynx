@@ -44,7 +44,7 @@ fn resolve_pads(
             Ok(pads.clone())
         }
         PadInput::Runtime { input, axes } => {
-            let raw = shape::value_to_i64s(resolve::at(
+            let raw = shape::value_to_i64s(resolve::setting(
                 env,
                 &node.name,
                 &node.inputs,
@@ -55,7 +55,7 @@ fn resolve_pads(
                 None => (0..rank).collect::<Vec<_>>(),
                 Some(AxesInput::Static(axes)) => axes.clone(),
                 Some(AxesInput::Runtime(reference)) => normalize_axes(
-                    shape::value_to_i64s(resolve::at(
+                    shape::value_to_i64s(resolve::setting(
                         env,
                         &node.name,
                         &node.inputs,
@@ -115,7 +115,7 @@ fn resolve_constant(node: &PadNode, env: &Env, device: &Device) -> Result<Scalar
     match &node.config.constant_value {
         ConstantValueInput::Static(value) => Ok(Scalar::F64(*value as f64)),
         ConstantValueInput::Runtime(reference) => scalar_value(
-            resolve::at(env, &node.name, &node.inputs, reference.input_index, device)?,
+            resolve::setting(env, &node.name, &node.inputs, reference.input_index, device)?,
             device,
         ),
     }
@@ -124,9 +124,9 @@ fn resolve_constant(node: &PadNode, env: &Env, device: &Device) -> Result<Scalar
 fn scalar_value(value: Value, device: &Device) -> Result<Scalar> {
     match value {
         Value::Scalar(value) => Ok(value),
-        Value::Tensor(tensor) => scalar_from_data(tensor.into_data(), device),
-        Value::Int(tensor) => scalar_from_data(tensor.into_data(), device),
-        Value::Bool(tensor) => scalar_from_data(tensor.into_data(), device),
+        Value::Tensor(tensor) => scalar_from_data(tensor.read()?, device),
+        Value::Int(tensor) => scalar_from_data(tensor.read()?, device),
+        Value::Bool(tensor) => scalar_from_data(tensor.read()?, device),
         other => Err(TynxError::TypeMismatch(format!(
             "Pad constant must be scalar, got {other:?}"
         ))),

@@ -57,7 +57,7 @@ fn split_sizes(
     if let Some(sizes) = &node.config.split_sizes {
         return match sizes {
             SplitSizesInput::Static(sizes) => Ok(sizes.clone()),
-            SplitSizesInput::Runtime(reference) => shape::value_to_i64s(resolve::at(
+            SplitSizesInput::Runtime(reference) => shape::value_to_i64s(resolve::setting(
                 env,
                 &node.name,
                 &node.inputs,

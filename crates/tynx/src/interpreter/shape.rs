@@ -57,7 +57,7 @@ pub(super) fn constant_of_shape(
 ) -> Result<Vec<Value>> {
     let raw_shape = match &node.config.shape {
         ConstantOfShapeShape::Static(shape) => shape.clone(),
-        ConstantOfShapeShape::Runtime(reference) => value_to_i64s(resolve::at(
+        ConstantOfShapeShape::Runtime(reference) => value_to_i64s(resolve::setting(
             env,
             &node.name,
             &node.inputs,
@@ -120,7 +120,7 @@ pub(super) fn reshape(node: &ReshapeNode, env: &Env, device: &Device) -> Result<
     let input_dims = value_dims(&input);
     let requested = match &node.config.shape {
         ReshapeInput::Static(shape) => shape.clone(),
-        ReshapeInput::Runtime(reference) => value_to_i64s(resolve::at(
+        ReshapeInput::Runtime(reference) => value_to_i64s(resolve::setting(
             env,
             &node.name,
             &node.inputs,
@@ -179,7 +179,7 @@ pub(super) fn squeeze(node: &SqueezeNode, env: &Env, device: &Device) -> Result<
             .collect(),
         Some(SqueezeInput::Static(axes)) => normalize_axes(axes, input_dims.len())?,
         Some(SqueezeInput::Runtime(reference)) => normalize_axes(
-            &value_to_i64s(resolve::at(
+            &value_to_i64s(resolve::setting(
                 env,
                 &node.name,
                 &node.inputs,
@@ -211,7 +211,7 @@ pub(super) fn unsqueeze(node: &UnsqueezeNode, env: &Env, device: &Device) -> Res
     let mut dims = value_dims(&input);
     let raw_axes = match &node.config {
         UnsqueezeConfig::Static(axes) => axes.clone(),
-        UnsqueezeConfig::Runtime(reference) => value_to_i64s(resolve::at(
+        UnsqueezeConfig::Runtime(reference) => value_to_i64s(resolve::setting(
             env,
             &node.name,
             &node.inputs,
@@ -248,9 +248,9 @@ pub(super) fn reshape_value(value: Value, dims: Vec<usize>, device: &Device) -> 
 
     if dims.is_empty() {
         return match value {
-            Value::Tensor(tensor) => Value::from_tensor_data(tensor.into_data(), 0, device),
-            Value::Int(tensor) => Value::from_tensor_data(tensor.into_data(), 0, device),
-            Value::Bool(tensor) => Value::from_tensor_data(tensor.into_data(), 0, device),
+            Value::Tensor(tensor) => Value::from_tensor_data(tensor.read()?, 0, device),
+            Value::Int(tensor) => Value::from_tensor_data(tensor.read()?, 0, device),
+            Value::Bool(tensor) => Value::from_tensor_data(tensor.read()?, 0, device),
             Value::Scalar(scalar) => Ok(Value::Scalar(scalar)),
             other => Err(TynxError::TypeMismatch(format!(
                 "shape operation expects a tensor, got {other:?}"
@@ -259,18 +259,17 @@ pub(super) fn reshape_value(value: Value, dims: Vec<usize>, device: &Device) -> 
     }
 
     if dims.contains(&0) {
-        let data = match value {
-            Value::Tensor(tensor) => tensor.into_data(),
-            Value::Int(tensor) => tensor.into_data(),
-            Value::Bool(tensor) => tensor.into_data(),
+        let dtype = match value {
+            Value::Tensor(tensor) => tensor.dtype(),
+            Value::Int(tensor) => tensor.dtype(),
+            Value::Bool(tensor) => tensor.dtype(),
             other => {
                 return Err(TynxError::TypeMismatch(format!(
                     "empty shape operation expects a tensor, got {other:?}"
                 )));
             }
         };
-        let (bytes, _, dtype) = data.into_parts();
-        let data = TensorData::from_bytes(bytes, dims.clone(), dtype);
+        let data = TensorData::from_bytes_vec(Vec::new(), dims.clone(), dtype);
         return Value::from_tensor_data(data, dims.len(), device);
     }
 
@@ -309,7 +308,7 @@ pub(super) fn value_dims(value: &Value) -> Vec<usize> {
 pub(super) fn value_to_i64s(value: Value) -> Result<Vec<i64>> {
     match value {
         Value::Shape(values) => Ok(values),
-        Value::Int(tensor) => Ok(tensor.into_data().iter::<i64>().collect()),
+        Value::Int(tensor) => Ok(tensor.read()?.iter::<i64>().collect()),
         Value::Scalar(Scalar::I64(value)) => Ok(vec![value]),
         Value::Scalar(Scalar::U64(value)) => i64::try_from(value)
             .map(|value| vec![value])

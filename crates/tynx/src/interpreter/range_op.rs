@@ -57,18 +57,18 @@ fn input_value(
         RangeInput::Static(value) => Ok(*value as f64),
         RangeInput::StaticFloat(value) => Ok(*value),
         RangeInput::Runtime(reference) => {
-            let value = resolve::at(env, node_name, inputs, reference.input_index, device)?;
+            let value = resolve::setting(env, node_name, inputs, reference.input_index, device)?;
             match value {
                 Value::Scalar(Scalar::F64(value)) => Ok(value),
                 Value::Scalar(Scalar::I64(value)) => Ok(value as f64),
                 Value::Scalar(Scalar::U64(value)) => Ok(value as f64),
                 Value::Tensor(value) if value.dims().iter().product::<usize>() == 1 => value
-                    .into_data()
+                    .read()?
                     .iter::<f64>()
                     .next()
                     .ok_or_else(|| TynxError::Shape("empty Range input".to_string())),
                 Value::Int(value) if value.dims().iter().product::<usize>() == 1 => value
-                    .into_data()
+                    .read()?
                     .iter::<i64>()
                     .next()
                     .map(|value| value as f64)

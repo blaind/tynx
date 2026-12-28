@@ -35,7 +35,7 @@ pub(super) fn det(node: &DetNode, env: &Env, device: &Device) -> Result<Vec<Valu
         DynTensor::R2(tensor) => {
             let [rows, columns] = tensor.dims();
             let determinant = burn_det::<3, 2, 1>(tensor.reshape([1, rows, columns]));
-            Value::from_tensor_data(determinant.into_data(), 0, device)?
+            Value::from_tensor_data(DynTensor::R1(determinant).read()?, 0, device)?
         }
         DynTensor::R3(tensor) => Value::Tensor(DynTensor::R1(burn_det::<3, 2, 1>(tensor))),
         DynTensor::R4(tensor) => Value::Tensor(DynTensor::R2(burn_det::<4, 3, 2>(tensor))),
@@ -167,7 +167,7 @@ fn optional_zero_point(
             .map_err(|_| TynxError::Shape(format!("zero point {value} exceeds i64"))),
         Value::Int(tensor) if tensor.dims().iter().product::<usize>() == 1 => {
             let value = tensor
-                .into_data()
+                .read()?
                 .iter::<i64>()
                 .next()
                 .ok_or_else(|| TynxError::Shape("empty zero-point tensor".to_string()))?;

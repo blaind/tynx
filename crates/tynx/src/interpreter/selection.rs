@@ -26,7 +26,7 @@ pub(super) fn topk(node: &TopKNode, env: &Env, device: &Device) -> Result<Vec<Va
     let k = match &node.config.k {
         TopKInput::Static(k) => *k,
         TopKInput::Runtime(reference) => {
-            let values = shape::value_to_i64s(resolve::at(
+            let values = shape::value_to_i64s(resolve::setting(
                 env,
                 &node.name,
                 &node.inputs,
@@ -74,7 +74,8 @@ pub(super) fn one_hot(node: &OneHotNode, env: &Env, device: &Device) -> Result<V
     let depth = match &node.config.depth {
         OneHotDepthInput::Static(depth) => *depth,
         OneHotDepthInput::Runtime(reference) => {
-            let value = resolve::at(env, &node.name, &node.inputs, reference.input_index, device)?;
+            let value =
+                resolve::setting(env, &node.name, &node.inputs, reference.input_index, device)?;
             one_hot_depth(value)?
         }
     };
@@ -85,7 +86,7 @@ pub(super) fn one_hot(node: &OneHotNode, env: &Env, device: &Device) -> Result<V
     let axis = normalize_one_hot_axis(node.config.axis, output_rank)?;
     let (off, on) = match &node.config.values {
         OneHotValuesInput::Static(values) => (values[0] as f64, values[1] as f64),
-        OneHotValuesInput::Runtime(reference) => value_pair(resolve::at(
+        OneHotValuesInput::Runtime(reference) => value_pair(resolve::setting(
             env,
             &node.name,
             &node.inputs,
@@ -151,7 +152,7 @@ pub(super) fn nonzero(node: &NonZeroNode, env: &Env, device: &Device) -> Result<
             )));
         }
     };
-    Ok(vec![Value::Int(mask.nonzero())])
+    Ok(vec![Value::Int(mask.read_nonzero()?)])
 }
 
 fn normalize_one_hot_axis(axis: i64, output_rank: usize) -> Result<usize> {
@@ -200,9 +201,9 @@ fn one_hot_depth(value: Value) -> Result<usize> {
 
 fn value_pair(value: Value) -> Result<(f64, f64)> {
     let data = match value {
-        Value::Tensor(tensor) => tensor.into_data(),
-        Value::Int(tensor) => tensor.into_data(),
-        Value::Bool(tensor) => tensor.into_data(),
+        Value::Tensor(tensor) => tensor.read()?,
+        Value::Int(tensor) => tensor.read()?,
+        Value::Bool(tensor) => tensor.read()?,
         Value::Shape(values) if values.len() == 2 => {
             return Ok((values[0] as f64, values[1] as f64));
         }

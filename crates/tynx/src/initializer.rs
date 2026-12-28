@@ -35,12 +35,20 @@ impl InitializerId {
     }
 }
 
+/// Start of every [`env_key`]. ONNX names cannot begin like this.
+const ENV_PREFIX: &str = "\0tynx:";
+
+/// Whether an environment name is an [`env_key`], which only has a meaning in its own graph.
+pub(crate) fn is_env_key(name: &str) -> bool {
+    name.starts_with(ENV_PREFIX)
+}
+
 pub(crate) fn env_key(id: &InitializerId) -> String {
     match id {
-        InitializerId::Named(name) => format!("\0tynx:constant:{name}"),
-        InitializerId::Static(data_id) => format!("\0tynx:static:{data_id}"),
+        InitializerId::Named(name) => format!("{ENV_PREFIX}constant:{name}"),
+        InitializerId::Static(data_id) => format!("{ENV_PREFIX}static:{data_id}"),
         InitializerId::Unnamed { input_index, .. } => {
-            format!("\0tynx:current-constant:{input_index}")
+            format!("{ENV_PREFIX}current-constant:{input_index}")
         }
     }
 }

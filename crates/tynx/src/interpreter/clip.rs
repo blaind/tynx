@@ -70,7 +70,7 @@ fn bound(
         None => Ok(None),
         Some(ClipInput::Static(value)) => Ok(Some(Scalar::F64(*value))),
         Some(ClipInput::Runtime(reference)) => Ok(Some(
-            resolve::at(env, &node.name, &node.inputs, reference.input_index, device)?
+            resolve::setting(env, &node.name, &node.inputs, reference.input_index, device)?
                 .into_scalar()?,
         )),
     }

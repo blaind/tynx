@@ -117,7 +117,7 @@ fn resolve_unbounded_geometry(
     if let Some(sizes) = &node.config.sizes {
         let sizes = match sizes {
             ResizeSizes::Static(sizes) => sizes.clone(),
-            ResizeSizes::Runtime(reference) => shape::value_to_i64s(resolve::at(
+            ResizeSizes::Runtime(reference) => shape::value_to_i64s(resolve::setting(
                 env,
                 &node.name,
                 &node.inputs,
@@ -151,7 +151,7 @@ fn resolve_unbounded_geometry(
     let scales = match node.config.scales.as_ref() {
         Some(ResizeScales::Static(scales)) => scales.clone(),
         Some(ResizeScales::Runtime(reference)) => float_values(
-            resolve::at(env, &node.name, &node.inputs, reference.input_index, device)?,
+            resolve::setting(env, &node.name, &node.inputs, reference.input_index, device)?,
             "scales",
         )?,
         None => return Err(TynxError::Shape("Resize requires scales or sizes".into())),
@@ -202,7 +202,7 @@ fn spatial_values<'a, T: PartialEq>(
 
 fn float_values(value: Value, name: &str) -> Result<Vec<f32>> {
     match value {
-        Value::Tensor(tensor) => Ok(tensor.into_data().iter::<f32>().collect()),
+        Value::Tensor(tensor) => Ok(tensor.read()?.iter::<f32>().collect()),
         Value::Shape(values) => Ok(values.into_iter().map(|value| value as f32).collect()),
         other => Err(TynxError::TypeMismatch(format!(
             "Resize {name} must be a float tensor, got {other:?}"
@@ -239,7 +239,7 @@ fn resolve_crop_roi(node: &ResizeNode, env: &Env, device: &Device) -> Result<Opt
         ));
     }
     let roi = float_values(
-        resolve::at(env, &node.name, &node.inputs, 1, device)?,
+        resolve::setting(env, &node.name, &node.inputs, 1, device)?,
         "roi",
     )?;
     let [

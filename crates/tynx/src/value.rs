@@ -3,6 +3,7 @@
 use burn::tensor::{DType, Device, TensorData};
 
 use crate::{
+    device::is_host,
     error::{Result, TynxError},
     tensor::{DynBool, DynInt, DynTensor, ensure_dtype_supported},
 };
@@ -58,6 +59,34 @@ impl Value {
         }
     }
 
+    /// Whether the host knows this value without reading it from a device.
+    pub(crate) fn is_known(&self) -> bool {
+        self.device().is_none_or(|device| is_host(&device))
+    }
+
+    /// This value for a node on `device`, or `None` if it had to be read from another one.
+    ///
+    /// Sizes that were computed on the host are uploaded for a node that needs them on the device.
+    pub(crate) fn on_device(self, device: &Device) -> Result<Option<Self>> {
+        let Some(actual) = self.device() else {
+            return Ok(Some(self));
+        };
+        match (is_host(&actual), is_host(device)) {
+            (true, false) => {}
+            (false, true) => return Ok(None),
+            _ => return Ok(Some(self)),
+        }
+        // Reading host memory waits for nothing.
+        let data = match self {
+            Self::Tensor(tensor) => tensor.into_data(),
+            Self::Int(tensor) => tensor.into_data(),
+            Self::Bool(tensor) => tensor.into_data(),
+            Self::Scalar(_) | Self::Shape(_) => return Ok(Some(self)),
+        };
+        let rank = data.rank();
+        Self::from_tensor_data(data, rank, device).map(Some)
+    }
+
     /// Materialize tensor data as the corresponding runtime value.
     pub fn from_tensor_data(data: TensorData, rank: usize, device: &Device) -> Result<Self> {
         let dtype = data.dtype();
@@ -73,6 +102,34 @@ impl Value {
             dtype if is_integer(dtype) => Self::Int(DynInt::from_data(data, rank, device)?),
             _ => Self::Tensor(DynTensor::from_data(data, rank, device)?),
         })
+    }
+
+    /// Read the value into host data without waiting on the calling thread.
+    ///
+    /// A scalar becomes data of rank 0 and a shape becomes `i64` data of rank 1. The number type
+    /// is the one of this value, which can be wider than the one that the model declares.
+    pub async fn into_data_async(self) -> Result<TensorData> {
+        match self {
+            Self::Tensor(tensor) => tensor.into_data_async().await,
+            Self::Int(tensor) => tensor.into_data_async().await,
+            Self::Bool(tensor) => tensor.into_data_async().await,
+            Self::Scalar(Scalar::F64(value)) => {
+                Ok(TensorData::new(vec![value], Vec::<usize>::new()))
+            }
+            Self::Scalar(Scalar::I64(value)) => {
+                Ok(TensorData::new(vec![value], Vec::<usize>::new()))
+            }
+            Self::Scalar(Scalar::U64(value)) => {
+                Ok(TensorData::new(vec![value], Vec::<usize>::new()))
+            }
+            Self::Scalar(Scalar::Bool(value)) => {
+                Ok(TensorData::new(vec![value], Vec::<usize>::new()))
+            }
+            Self::Shape(values) => {
+                let length = values.len();
+                Ok(TensorData::new(values, [length]))
+            }
+        }
     }
 
     /// Borrow the value as a floating-point tensor.
