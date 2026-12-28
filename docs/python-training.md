@@ -27,6 +27,14 @@ dtypes raise instead of silently selecting another representation. The implicit 
 conversion uses ordinary IEEE narrowing, so values may round and finite values outside the
 `float32` range may overflow.
 
+For ONNX inference, `tynx.load(path)` returns a callable `Session`. Pass a one-element tensor for
+an ONNX scalar input. The session uses the declared input type to distinguish a scalar from a
+vector of length one. A `float16` input can use a `float16` tensor on a device with half-precision
+support, and half-precision tensor outputs keep their dtype. Other floating-point tensor outputs
+use Python's Tynx `float32` dtype. A model that loads successfully can still encounter unsupported
+operators at execution. For fine-tuning, use `tynx.load(path, trainable="auto")` and inspect the
+model's `trainability_report()` before training.
+
 The checked-in [examples](../examples/README.md) cover authored eager training, imported ONNX
 fine-tuning, and a captured imported PPO update.
 
