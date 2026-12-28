@@ -32,7 +32,7 @@ use super::{
 };
 use crate::{
     DynTensor, Result, TynxError, Value,
-    workspace::{check_result, check_step},
+    workspace::{check_result, check_step, check_tensor},
 };
 
 // The pinned onnx-ir revision requires Conv weight data while extracting the
@@ -190,6 +190,31 @@ impl_conv_node!(
     ConvTranspose3dNode,
 );
 
+fn widen(dtype: DType, device: &Device) -> bool {
+    dtype == DType::F16 && crate::device::is_host(device)
+}
+
+fn convolve<const D: usize, Options>(
+    input: Tensor<D>,
+    weight: Tensor<D>,
+    bias: Option<Tensor<1>>,
+    options: Options,
+    run: impl FnOnce(Tensor<D>, Tensor<D>, Option<Tensor<1>>, Options) -> Tensor<D>,
+) -> Tensor<D> {
+    // Flex can round each product and partial sum to half precision.
+    if widen(input.dtype(), &input.device()) {
+        run(
+            input.cast(DType::F32),
+            weight.cast(DType::F32),
+            bias.map(|bias| bias.cast(DType::F32)),
+            options,
+        )
+        .cast(DType::F16)
+    } else {
+        run(input, weight, bias, options)
+    }
+}
+
 pub(super) fn conv1d(node: &Conv1dNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let input = resolve::at(env, &node.name, &node.inputs, 0, device)?.into_tensor()?;
     let weight = resolve::at(env, &node.name, &node.inputs, 1, device)?.into_tensor()?;
@@ -235,19 +260,7 @@ pub fn conv1d_values(
         [config.dilation],
         config.groups,
     );
-    // Flex accumulates half-precision products in half precision. Round once
-    // at the output, including for grouped causal convolutions.
-    let output = if dtype == DType::F16 && crate::device::is_host(&input.device()) {
-        burn_conv1d(
-            input.cast(DType::F32),
-            weight.cast(DType::F32),
-            bias.map(|bias| bias.cast(DType::F32)),
-            options,
-        )
-        .cast(dtype)
-    } else {
-        burn_conv1d(input, weight, bias, options)
-    };
+    let output = convolve(input, weight, bias, options, burn_conv1d);
     Ok(vec![Value::Tensor(DynTensor::R3(output))])
 }
 
@@ -287,9 +300,8 @@ pub(super) fn conv2d(node: &Conv2dNode, env: &Env, device: &Device) -> Result<Ve
         node.config.dilation,
         node.config.groups,
     );
-    Ok(vec![Value::Tensor(DynTensor::R4(burn_conv2d(
-        input, weight, bias, options,
-    )))])
+    let output = convolve(input, weight, bias, options, burn_conv2d);
+    Ok(vec![Value::Tensor(DynTensor::R4(output))])
 }
 
 pub(super) fn conv3d(node: &Conv3dNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
@@ -333,9 +345,8 @@ pub fn conv3d_values(
     )?;
     let input = input.pad(padding, PadMode::Constant(0.0));
     let options = ConvOptions::new(config.stride, [0; 3], config.dilation, config.groups);
-    Ok(vec![Value::Tensor(DynTensor::R5(burn_conv3d(
-        input, weight, bias, options,
-    )))])
+    let output = convolve(input, weight, bias, options, burn_conv3d);
+    Ok(vec![Value::Tensor(DynTensor::R5(output))])
 }
 
 pub(super) fn conv_transpose1d(
@@ -380,9 +391,8 @@ pub fn conv_transpose1d_values(
         [config.dilation],
         config.groups,
     );
-    Ok(vec![Value::Tensor(DynTensor::R3(burn_conv_transpose1d(
-        input, weight, bias, options,
-    )))])
+    let output = convolve(input, weight, bias, options, burn_conv_transpose1d);
+    Ok(vec![Value::Tensor(DynTensor::R3(output))])
 }
 
 pub(super) fn conv_transpose2d(
@@ -427,9 +437,8 @@ pub fn conv_transpose2d_values(
         config.dilation,
         config.groups,
     );
-    Ok(vec![Value::Tensor(DynTensor::R4(burn_conv_transpose2d(
-        input, weight, bias, options,
-    )))])
+    let output = convolve(input, weight, bias, options, burn_conv_transpose2d);
+    Ok(vec![Value::Tensor(DynTensor::R4(output))])
 }
 
 pub(super) fn conv_transpose3d(
@@ -474,9 +483,8 @@ pub fn conv_transpose3d_values(
         config.dilation,
         config.groups,
     );
-    Ok(vec![Value::Tensor(DynTensor::R5(burn_conv_transpose3d(
-        input, weight, bias, options,
-    )))])
+    let output = convolve(input, weight, bias, options, burn_conv_transpose3d);
+    Ok(vec![Value::Tensor(DynTensor::R5(output))])
 }
 
 // Only explicit `pads` are executed; padding derived from `auto_pad` or `output_shape` is not.
@@ -485,6 +493,23 @@ fn reject_derived_transpose_padding(auto_pad: &AutoPad, has_output_shape: bool) 
         return Err(TynxError::UnsupportedOp(
             "ConvTranspose with auto_pad or output_shape".to_string(),
         ));
+    }
+    Ok(())
+}
+
+fn check_storage(
+    input: &[usize],
+    weight: &[usize],
+    output: &[usize],
+    dtype: DType,
+    device: &Device,
+) -> Result<()> {
+    check_result(output, dtype, device)?;
+    if widen(dtype, device) {
+        // The workspace retains the half result. Each temporary still has to be addressable.
+        for shape in [input, weight, output] {
+            check_tensor(shape, DType::F32, device)?;
+        }
     }
     Ok(())
 }
@@ -512,7 +537,7 @@ fn check_convolution(
     check_bias(bias, weight[0])?;
     let windows = check_windows(&input[2..], &weight[2..], stride, dilation, padding)?;
     let output = [&[input[0], weight[0]], windows.as_slice()].concat();
-    check_result(&output, dtype, device)?;
+    check_storage(input, weight, &output, dtype, device)?;
     // Burn's kernels know a padding that is the same on both sides. Any other becomes a copy.
     if input.len() < 5 && padding.iter().all(|(before, after)| before == after) {
         return Ok(());
@@ -524,7 +549,11 @@ fn check_convolution(
     if padded == input {
         return Ok(());
     }
-    check_step(&padded, dtype, device)
+    check_step(&padded, dtype, device)?;
+    if widen(dtype, device) {
+        check_tensor(&padded, DType::F32, device)?;
+    }
+    Ok(())
 }
 
 /// Refuse shapes that do not fit a transposed convolution, see [`check_convolution`].
@@ -562,7 +591,7 @@ fn check_transposed_convolution(
             ))
         })?);
     }
-    check_result(&output, dtype, device)
+    check_storage(input, weight, &output, dtype, device)
 }
 
 fn check_bias(bias: Option<&Tensor<1>>, channels: usize) -> Result<()> {

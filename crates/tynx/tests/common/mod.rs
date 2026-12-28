@@ -9,6 +9,7 @@ use std::{
 };
 
 use burn::tensor::{DType, Device, TensorData};
+use half::f16;
 use protobuf::{Message, MessageField};
 use tynx::{
     Env, PreparedSession, Session, Value,
@@ -23,6 +24,7 @@ pub const UINT8: i32 = 2;
 pub const INT32: i32 = 6;
 pub const INT64: i32 = 7;
 pub const BOOL: i32 = 9;
+pub const FLOAT16: i32 = 10;
 
 /// A named tensor of a model: an input with its value, or a constant.
 #[derive(Clone)]
@@ -157,6 +159,13 @@ pub fn initializer(tensor: &Tensor) -> TensorProto {
     proto.data_type = element(tensor);
     match proto.data_type {
         FLOAT => proto.float_data = tensor.data.iter::<f32>().collect(),
+        FLOAT16 => {
+            proto.raw_data = tensor
+                .data
+                .iter::<f16>()
+                .flat_map(f16::to_le_bytes)
+                .collect()
+        }
         INT64 => proto.int64_data = tensor.data.iter::<i64>().collect(),
         BOOL => proto.int32_data = tensor.data.iter::<bool>().map(i32::from).collect(),
         _ => proto.int32_data = tensor.data.iter::<i32>().collect(),
@@ -166,6 +175,7 @@ pub fn initializer(tensor: &Tensor) -> TensorProto {
 
 pub fn element(tensor: &Tensor) -> i32 {
     match tensor.data.dtype() {
+        DType::F16 => FLOAT16,
         dtype if dtype.is_float() => FLOAT,
         dtype if dtype.is_bool() => BOOL,
         DType::U8 => UINT8,
