@@ -249,7 +249,7 @@ jobs:
       - name: Build release wheel with wgpu
         run: |
           pip install maturin
-          maturin build --release --features wgpu -m crates/tynx-python/Cargo.toml --out dist
+          maturin build --release --features wgpu --compression-level 9 -m crates/tynx-python/Cargo.toml --out dist
       - name: Build fully-linked release binary
         run: |
           cargo build --release --tests -p tynx --features wgpu

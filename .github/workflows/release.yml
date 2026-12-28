@@ -56,7 +56,7 @@ jobs:
           NODE_USE_SYSTEM_CA: "1"
         with:
           command: build
-          args: --release --features wgpu -m crates/tynx-python/Cargo.toml --out dist
+          args: --release --features wgpu --compression-level 9 -m crates/tynx-python/Cargo.toml --out dist
           manylinux: ${{ matrix.manylinux || 'auto' }}
       - name: Verify wheel artifacts
         shell: bash
