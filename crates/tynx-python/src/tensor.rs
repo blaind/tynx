@@ -992,7 +992,11 @@ impl PyTensor {
                 TensorValue::Int(indices) => indices,
                 _ => unreachable!("an integer bounds cache is attached only to int64 tensors"),
             };
-            let values = indices.into_data().iter::<i64>().collect::<Vec<_>>();
+            let values = indices
+                .try_into_data()
+                .map_err(to_python_error)?
+                .iter::<i64>()
+                .collect::<Vec<_>>();
             raise_pending_device_error()?;
             let bounds = IntBounds::from_values(&values);
             *cache.borrow_mut() = Some(bounds);

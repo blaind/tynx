@@ -17,6 +17,7 @@ use burn::tensor::{
     },
     ops::{AvgPoolOptions, ConvOptions, MaxPoolOptions},
 };
+use burn_std::Reader;
 
 use crate::{
     device::{is_host, supports_dtype},
@@ -606,7 +607,31 @@ macro_rules! impl_metadata {
                 })
             }
 
+            /// Read the tensor back into host data, or say why the device never computed it.
+            pub fn try_into_data(self) -> Result<TensorData> {
+                let data = match self {
+                    Self::R1(tensor) => tensor.try_into_data(),
+                    Self::R2(tensor) => tensor.try_into_data(),
+                    Self::R3(tensor) => tensor.try_into_data(),
+                    Self::R4(tensor) => tensor.try_into_data(),
+                    Self::R5(tensor) => tensor.try_into_data(),
+                    Self::R6(tensor) => tensor.try_into_data(),
+                }
+                .map_err(|error| TynxError::DeviceSynchronization(error.to_string()))?;
+                // Burn copies from the device when the first caller looks into the data, and that
+                // caller could only panic.
+                data.bytes()
+                    .read(Reader::new())
+                    .map_err(|error| TynxError::DeviceSynchronization(error.to_string()))?;
+                Ok(data)
+            }
+
             /// Read the tensor back into host data.
+            ///
+            /// # Panics
+            ///
+            /// If the device never computed the tensor, for example because it had no memory for
+            /// it. [`Self::try_into_data`] returns the reason instead.
             pub fn into_data(self) -> TensorData {
                 match self {
                     Self::R1(tensor) => tensor.into_data(),
@@ -638,7 +663,7 @@ macro_rules! impl_metadata {
 
             /// Read the tensor for an operator, which an asynchronous run may have to repeat.
             pub(crate) fn read(self) -> Result<TensorData> {
-                host::read(self, Self::into_data, |tensor| {
+                host::read(self, Self::try_into_data, |tensor| {
                     Box::pin(tensor.into_data_async())
                 })
             }
@@ -2777,7 +2802,7 @@ impl DynInt {
         let device = self.device();
         let size = i64::try_from(size)
             .map_err(|_| TynxError::Shape("indexed dimension exceeds i64".into()))?;
-        let mut values = self.into_data().iter::<i64>().collect::<Vec<_>>();
+        let mut values = self.try_into_data()?.iter::<i64>().collect::<Vec<_>>();
         for value in &mut values {
             let original = *value;
             if allow_negative && *value < 0 {

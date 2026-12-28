@@ -1,0 +1,573 @@
+From c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49 Mon Sep 17 00:00:00 2001
+From: Mika Vatanen <blaind@blaind.net>
+Date: Thu, 24 Dec 2026 13:28:28 +0200
+Subject: [PATCH] fix(wgpu): fail what depends on an allocation the device had
+ no memory for
+
+wgpu hands out an invalid buffer when an allocation fails, and reports that
+only to the device's uncaptured-error handler, which on a registered device is
+its owner's. The device then drops every submission that names the buffer, and
+a read of the outputs returns whatever they held before: a wrong number and no
+error.
+
+The creation now runs in an out-of-memory error scope, as `create_buffer` does
+upstream since #2001. The failure becomes the allocation's, so every way out of
+the buffer and of all that is computed from it carries it: a read, an awaited
+read and `get_resource`. Everything else on the device stays usable.
+
+The two places that panicked on a failed allocation, which the scope would
+make reachable, report it as well. A read without staging memory returns the
+error. A launch without memory for its uniforms cannot fail its outputs any
+more, because its scope closed when it was queued, so it poisons the device,
+and `get_resource` and `check` now refuse a poisoned device as a read does.
+
+A browser cannot wait for the scope, so nothing changes there. The Vulkan path
+that allocates by itself reported its failures already.
+---
+ crates/cubecl-wgpu/src/compute/mem_manager.rs |  10 +-
+ crates/cubecl-wgpu/src/compute/schedule.rs    |  23 +-
+ crates/cubecl-wgpu/src/compute/server.rs      |   6 +-
+ crates/cubecl-wgpu/src/compute/storage.rs     |  49 +++-
+ crates/cubecl-wgpu/src/compute/stream.rs      |  43 +++-
+ crates/cubecl-wgpu/tests/full_device.rs       | 239 ++++++++++++++++++
+ 6 files changed, 335 insertions(+), 35 deletions(-)
+ create mode 100644 crates/cubecl-wgpu/tests/full_device.rs
+
+diff --git a/crates/cubecl-wgpu/src/compute/mem_manager.rs b/crates/cubecl-wgpu/src/compute/mem_manager.rs
+index 1ce29014..cf17eff6 100644
+--- a/crates/cubecl-wgpu/src/compute/mem_manager.rs
++++ b/crates/cubecl-wgpu/src/compute/mem_manager.rs
+@@ -146,11 +146,13 @@ impl AuxiliaryMemory {
+     /// long as a clone of it is held (the info cache holds one for cached
+     /// metadata buffers), on top of the per-flush retention in
+     /// `queued_uniforms`.
+-    pub(crate) fn reserve_uniform(&mut self, size: u64) -> (ManagedMemoryHandle, WgpuResource) {
++    pub(crate) fn reserve_uniform(
++        &mut self,
++        size: u64,
++    ) -> Result<(ManagedMemoryHandle, WgpuResource), IoError> {
+         let slice = self
+             .uniforms
+-            .reserve(size, PageUpdate::Allow, &mut self.failures)
+-            .expect("Must have enough memory for a uniform");
++            .reserve(size, PageUpdate::Allow, &mut self.failures)?;
+         self.queued_uniforms.push(slice.clone());
+         let retained = slice.clone();
+         let handle = self
+@@ -162,7 +164,7 @@ impl AuxiliaryMemory {
+             .storage()
+             .get(&handle)
+             .expect("Failed to get the uniform's storage!");
+-        (retained, resource)
++        Ok((retained, resource))
+     }
+ 
+     /// Give back every uniform page nothing uses. The info cache holds
+diff --git a/crates/cubecl-wgpu/src/compute/schedule.rs b/crates/cubecl-wgpu/src/compute/schedule.rs
+index 3460b60d..50500341 100644
+--- a/crates/cubecl-wgpu/src/compute/schedule.rs
++++ b/crates/cubecl-wgpu/src/compute/schedule.rs
+@@ -7,7 +7,7 @@ use crate::{
+ use alloc::sync::Arc;
+ use core::sync::atomic::AtomicUsize;
+ use cubecl_common::{bytes::Bytes, pool::LeaseHandle, profile::TimingMethod};
+-use cubecl_core::server::{BufferBinding, DeviceCaptures, ServerError};
++use cubecl_core::server::{BufferBinding, DeviceCaptures, IoError, ServerError};
+ use cubecl_core::{CubeCount, MemoryConfiguration, server::MetadataBindingInfo, zspace::SmallVec};
+ use cubecl_ir::MemoryDeviceProperties;
+ use cubecl_server::{
+@@ -184,15 +184,24 @@ impl ScheduledWgpuBackend {
+ 
+ pub type Addresses = SmallVec<[u64; 8]>;
+ 
++/// What a launch binds, what it only keeps alive because its kernel reaches it by address, and
++/// those addresses.
++type LaunchResources = (Vec<WgpuResource>, Vec<WgpuResource>, Option<Addresses>);
++
+ impl BindingsResource {
+     /// Converts metadata and scalar bindings into WGPU resources for a stream.
+-    pub fn into_resources(
++    ///
++    /// # Errors
++    ///
++    /// Fails when the device has no memory for the uniforms.
++    pub(crate) fn into_resources(
+         mut self,
+         stream: &mut WgpuStream,
+-    ) -> (Vec<WgpuResource>, Vec<WgpuResource>, Option<Addresses>) {
++    ) -> Result<LaunchResources, IoError> {
+         let info = (!self.info.data.is_empty())
+-            .then(|| stream.info_uniform(core::mem::take(&mut self.info.data)));
+-        match self.compiler_info {
++            .then(|| stream.info_uniform(core::mem::take(&mut self.info.data)))
++            .transpose()?;
++        Ok(match self.compiler_info {
+             CompilerInfo::Vulkan { params_transfer } => {
+                 let addresses = self
+                     .resources
+@@ -207,7 +216,7 @@ impl BindingsResource {
+                     ParamsTransfer::Immediate => (vec![], self.resources, Some(addresses)),
+                     ParamsTransfer::Uniform => {
+                         let address_buffer =
+-                            stream.create_uniform(bytemuck::cast_slice(&addresses));
++                            stream.create_uniform(bytemuck::cast_slice(&addresses))?;
+                         (vec![address_buffer], self.resources, None)
+                     }
+                 }
+@@ -218,7 +227,7 @@ impl BindingsResource {
+                 }
+                 (self.resources, vec![], None)
+             }
+-        }
++        })
+     }
+ }
+ 
+diff --git a/crates/cubecl-wgpu/src/compute/server.rs b/crates/cubecl-wgpu/src/compute/server.rs
+index 1442c102..3f92c057 100644
+--- a/crates/cubecl-wgpu/src/compute/server.rs
++++ b/crates/cubecl-wgpu/src/compute/server.rs
+@@ -523,9 +523,10 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
+     fn check(
+         &mut self,
+         handles: Vec<BufferBinding>,
+-        _stream_id: StreamId,
++        stream_id: StreamId,
+     ) -> Result<(), ServerError> {
+-        self.scheduler.ensure_written(handles.iter())
++        self.scheduler.ensure_written(handles.iter())?;
++        self.scheduler.stream(&stream_id).ensure_trusted()
+     }
+ 
+     unsafe fn launch(
+@@ -979,6 +980,7 @@ impl<C: WgpuCompiler> ServerStorage for WgpuServer<C> {
+         }
+         self.scheduler.execute_streams(streams);
+         let stream = self.scheduler.stream(&binding.stream);
++        stream.ensure_trusted()?;
+         Ok(stream.memory.managed_resource(
+             binding.memory,
+             binding.offset_start,
+diff --git a/crates/cubecl-wgpu/src/compute/storage.rs b/crates/cubecl-wgpu/src/compute/storage.rs
+index 24b3c2c7..96ae149f 100644
+--- a/crates/cubecl-wgpu/src/compute/storage.rs
++++ b/crates/cubecl-wgpu/src/compute/storage.rs
+@@ -313,22 +313,47 @@ fn invalid(reason: String) -> IoError {
+ }
+ 
+ impl WgpuStorage {
+-    #[cfg(feature = "spirv")]
+     fn create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> Result<WgpuMemory, IoError> {
++        // wgpu currently doesn't expose this, even though it's used internally for acceleration
++        // structures. While we could use the acceleration structure input flag, that would
++        // then require ray tracing to be supported. So we need to allocate manually, then import
++        // the native buffer into wgpu using `from_raw_managed`.
++        // This actually skips some of the buffer batching stuff we don't really want in `gpu_allocator`.
++        #[cfg(feature = "spirv")]
+         if self.vk_storage {
+-            // wgpu currently doesn't expose this, even though it's used internally for acceleration
+-            // structures. While we could use the acceleration structure input flag, that would
+-            // then require ray tracing to be supported. So we need to allocate manually, then import
+-            // the native buffer into wgpu using `from_raw_managed`.
+-            // This actually skips some of the buffer batching stuff we don't really want in `gpu_allocator`.
+-            crate::backend::vulkan::create_storage_buffer(&self.device, desc)
+-        } else {
+-            Ok(WgpuMemory::new(self.device.create_buffer(desc), None))
++            return crate::backend::vulkan::create_storage_buffer(&self.device, desc);
+         }
++        Ok(WgpuMemory::new(
++            create_wgpu_buffer(&self.device, desc)?,
++            None,
++        ))
+     }
++}
+ 
+-    #[cfg(not(feature = "spirv"))]
+-    fn create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> Result<WgpuMemory, IoError> {
+-        Ok(WgpuMemory::new(self.device.create_buffer(desc), None))
++/// Creates a buffer, or on native returns [`IoError::OutOfMemory`] when the device has no room
++/// for it.
++///
++/// wgpu hands out an invalid buffer then, and tells only the device's uncaptured-error handler.
++/// The device drops every submission that names such a buffer, with all the other work in it, so a
++/// read of that work's outputs returns whatever they held before.
++fn create_wgpu_buffer(
++    device: &wgpu::Device,
++    desc: &wgpu::BufferDescriptor<'_>,
++) -> Result<wgpu::Buffer, IoError> {
++    // A browser reports the failure asynchronously, to the uncaptured-error handler.
++    #[cfg(target_family = "wasm")]
++    return Ok(device.create_buffer(desc));
++
++    #[cfg(not(target_family = "wasm"))]
++    {
++        let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
++        let buffer = device.create_buffer(desc);
++        match cubecl_environment::future::block_on(scope.pop()) {
++            Some(_) => Err(IoError::OutOfMemory {
++                size: desc.size,
++                backtrace: BackTrace::capture(),
++            }),
++            None => Ok(buffer),
++        }
+     }
+ }
+diff --git a/crates/cubecl-wgpu/src/compute/stream.rs b/crates/cubecl-wgpu/src/compute/stream.rs
+index 231fc0c2..005b9743 100644
+--- a/crates/cubecl-wgpu/src/compute/stream.rs
++++ b/crates/cubecl-wgpu/src/compute/stream.rs
+@@ -253,6 +253,11 @@ impl WgpuStream {
+         }
+     }
+ 
++    /// Fail once the device is poisoned: nothing on it can be trusted any more.
++    pub(crate) fn ensure_trusted(&self) -> Result<(), ServerError> {
++        self.poison.check()
++    }
++
+     /// Refuse `operation` while a capture is recording on this stream.
+     ///
+     /// A software graph records dispatches and nothing else, so everything a
+@@ -353,6 +358,10 @@ impl WgpuStream {
+                 // hardware backends do.
+                 self.info_cache.mode(self.capturing.cache_mode());
+ 
++                let (resources, custom_handles, addresses) = match resources.into_resources(self) {
++                    Ok(resources) => resources,
++                    Err(err) => return self.lose_launch(err),
++                };
+                 if self.capturing.is_recording() {
+                     // Cross-stream input pins belong to the graph for its whole
+                     // lifetime, not to the next submission.
+@@ -360,7 +369,6 @@ impl WgpuStream {
+                         .shared
+                         .bindings
+                         .append(&mut shared_inputs.bindings);
+-                    let (resources, custom_handles, addresses) = resources.into_resources(self);
+                     self.record_pipeline(pipeline, &resources, &custom_handles, addresses, &count);
+                     return;
+                 }
+@@ -369,7 +377,6 @@ impl WgpuStream {
+                 self.shared_bindings
+                     .bindings
+                     .append(&mut shared_inputs.bindings);
+-                let (resources, custom_handles, addresses) = resources.into_resources(self);
+                 self.register_pipeline(pipeline, &resources, &custom_handles, addresses, &count);
+             }
+         }
+@@ -407,7 +414,11 @@ impl WgpuStream {
+             // memory is 32 bytes aligned (see WgpuStorage).
+             let align = wgpu::COPY_BUFFER_ALIGNMENT;
+             let aligned_len = resource.size.div_ceil(align) * align;
+-            let (staging, binding) = self.auxiliary.reserve_staging(aligned_len).unwrap();
++            // The buffer is fine, so without staging memory this read fails and not the buffer.
++            let (staging, binding) = match self.auxiliary.reserve_staging(aligned_len) {
++                Ok(reserved) => reserved,
++                Err(err) => return Box::pin(async move { Err(err.into()) }),
++            };
+ 
+             self.tasks_count += 1;
+             self.encoder.copy_buffer_to_buffer(
+@@ -699,8 +710,20 @@ impl WgpuStream {
+         })
+     }
+ 
+-    pub(crate) fn create_uniform(&mut self, data: &[u8]) -> WgpuResource {
+-        let (handle, resource) = self.auxiliary.reserve_uniform(data.len() as u64);
++    /// Skip a launch that found no memory for its arguments.
++    ///
++    /// Its scope closed when it was queued, so its outputs cannot carry the failure any more. So
++    /// nothing may pass for a result from here on. A page of uniforms is small, and a device
++    /// without memory for one is about to be lost: wgpu gives it up when a queue write finds none.
++    fn lose_launch(&mut self, err: IoError) {
++        log::error!("[cubecl-wgpu] a launch was lost, because it got no arguments: {err}");
++        self.poison.poison(format!(
++            "a launch was lost, because it got no arguments: {err}"
++        ));
++    }
++
++    pub(crate) fn create_uniform(&mut self, data: &[u8]) -> Result<WgpuResource, IoError> {
++        let (handle, resource) = self.auxiliary.reserve_uniform(data.len() as u64)?;
+         // A uniform created inside a recording window (e.g. a Vulkan address
+         // buffer) is referenced by the recorded task on every replay, so it is
+         // pinned to the recording instead of released on the next flush.
+@@ -708,7 +731,7 @@ impl WgpuStream {
+             self.recording.uniform_pins.push(handle);
+         }
+         self.write_to_buffer(&resource, data);
+-        resource
++        Ok(resource)
+     }
+ 
+     /// Stage the metadata info `words` into a uniform, reusing a cached one
+@@ -719,18 +742,18 @@ impl WgpuStream {
+     /// `words` is taken by value so a miss hands it to the cache as the key
+     /// without cloning. A hit's buffer bytes always equal the key bytes, so it
+     /// is byte-identical to what the miss path would have built and uploaded.
+-    pub(crate) fn info_uniform(&mut self, words: Vec<u64>) -> WgpuResource {
++    pub(crate) fn info_uniform(&mut self, words: Vec<u64>) -> Result<WgpuResource, IoError> {
+         let size = core::mem::size_of_val(words.as_slice());
+         if !self.info_cache.should_cache(size) {
+             return self.create_uniform(bytemuck::cast_slice(&words));
+         }
+         if let Some((_handle, resource)) = self.info_cache.get(&words) {
+-            return resource;
++            return Ok(resource);
+         }
+-        let (handle, resource) = self.auxiliary.reserve_uniform(size as u64);
++        let (handle, resource) = self.auxiliary.reserve_uniform(size as u64)?;
+         self.write_to_buffer(&resource, bytemuck::cast_slice(&words));
+         self.info_cache.insert(words, (handle, resource.clone()));
+-        resource
++        Ok(resource)
+     }
+ 
+     /// Copies into a mapped buffer, skipping staging. Returns `false` to fall back to the queue.
+diff --git a/crates/cubecl-wgpu/tests/full_device.rs b/crates/cubecl-wgpu/tests/full_device.rs
+new file mode 100644
+index 00000000..0791615e
+--- /dev/null
++++ b/crates/cubecl-wgpu/tests/full_device.rs
+@@ -0,0 +1,239 @@
++//! An allocation the device has no memory for reaches the caller as an error, and no wrong number.
++//!
++//! wgpu hands out an invalid buffer then, and tells only the device's uncaptured-error handler,
++//! which on a registered device is its owner's. The device drops all work on such a buffer, so
++//! whoever takes the result would get whatever its memory held.
++//!
++//! The devices here may use a small part of the card's memory. The driver counts what this process
++//! uses, so other programs keep theirs. SPIR-V kernels need a device that `CubeCL` requested, which
++//! takes no budget, and their allocations do not go through wgpu.
++#![cfg(not(any(target_family = "wasm", target_os = "macos", feature = "spirv")))]
++
++use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
++
++use cubecl_core as cubecl;
++use cubecl_core::prelude::*;
++use cubecl_environment::future::block_on;
++use cubecl_server::{
++    client::Client,
++    runtime::Runtime,
++    server::{Handle, ServerError},
++};
++use cubecl_wgpu::{
++    AutoCompiler, RuntimeOptions, WgpuRuntime, WgpuServer, WgpuSetup, init_device, wgpu,
++};
++
++/// Percent of the card's memory that a device may use.
++const SMALL: u8 = 2;
++const BLOCK: usize = 16 << 20;
++/// The smallest page of uniforms.
++const UNIFORMS: usize = 32 << 10;
++const WORDS: usize = BLOCK / size_of::<u32>();
++
++#[cube(launch)]
++fn add(input: &[u32], out: &mut [u32], amount: u32) {
++    if ABSOLUTE_POS < out.len() {
++        out[ABSOLUTE_POS] = input[ABSOLUTE_POS] + amount;
++    }
++}
++
++/// The tests are one process to the driver, so only one of them uses the memory at a time.
++static MEMORY: Mutex<()> = Mutex::new(());
++
++/// A registered device with little memory.
++struct SmallDevice {
++    client: Client,
++    device: wgpu::Device,
++    /// What the handler of its owner heard.
++    errors: Arc<Mutex<Vec<String>>>,
++    _alone: MutexGuard<'static, ()>,
++}
++
++impl SmallDevice {
++    /// `None` without a Vulkan adapter.
++    fn new() -> Option<Self> {
++        let alone = MEMORY.lock().unwrap_or_else(PoisonError::into_inner);
++        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
++            backends: wgpu::Backends::VULKAN,
++            memory_budget_thresholds: wgpu::MemoryBudgetThresholds {
++                for_resource_creation: Some(SMALL),
++                for_device_loss: None,
++            },
++            ..wgpu::InstanceDescriptor::new_without_display_handle()
++        });
++        let options = wgpu::RequestAdapterOptions {
++            power_preference: wgpu::PowerPreference::HighPerformance,
++            ..Default::default()
++        };
++        let adapter = block_on(instance.request_adapter(&options)).ok()?;
++        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
++            required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
++            required_limits: adapter.limits(),
++            // Small blocks, so that the device reserves little beyond what it is asked for.
++            memory_hints: wgpu::MemoryHints::MemoryUsage,
++            ..Default::default()
++        }))
++        .ok()?;
++        let errors = Arc::new(Mutex::new(Vec::new()));
++        let heard = errors.clone();
++        device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
++            heard.lock().unwrap().push(error.to_string());
++        }));
++        let setup = WgpuSetup {
++            instance,
++            backend: adapter.get_info().backend,
++            adapter,
++            device: device.clone(),
++            queue,
++        };
++        let registered = init_device(setup, RuntimeOptions::default());
++        Some(Self {
++            client: <WgpuRuntime>::client(&registered),
++            device,
++            errors,
++            _alone: alone,
++        })
++    }
++
++    /// Take its memory, until there is none for a page of uniforms. `None` if the driver has no
++    /// budget to keep to.
++    fn fill(&self) -> Option<Vec<wgpu::Buffer>> {
++        let mut taken = Vec::new();
++        let mut left: usize = 2 << 30;
++        for size in [BLOCK, 1 << 20, UNIFORMS] {
++            loop {
++                left = left.checked_sub(size)?;
++                let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
++                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
++                    label: None,
++                    size: size as u64,
++                    usage: wgpu::BufferUsages::STORAGE,
++                    mapped_at_creation: false,
++                });
++                if block_on(scope.pop()).is_some() {
++                    break;
++                }
++                taken.push(buffer);
++            }
++        }
++        Some(taken)
++    }
++
++    /// The buffer, by every way it can leave: a read, one that is awaited, the bare resource, and
++    /// a check, after which the caller uses what it wrote itself.
++    fn take(&self, handle: &Handle) -> [Result<Vec<u32>, ServerError>; 4] {
++        let words = |bytes: &[u8]| u32::from_bytes(bytes).to_vec();
++        let awaited = block_on(self.client.read_async(vec![handle.clone()]));
++        let resource = self
++            .client
++            .get_resource::<WgpuServer<AutoCompiler>>(handle.clone());
++        [
++            self.client.read_one(handle.clone()).map(|it| words(&it)),
++            awaited.map(|all| words(&all[0])),
++            resource.map(|_| Vec::new()),
++            self.client.check([handle]).map(|()| Vec::new()),
++        ]
++    }
++
++    fn launch_add(&self, input: &Handle, output: &Handle, amount: u32) {
++        let words = input.size() as usize / size_of::<u32>();
++        add::launch(
++            &self.client,
++            CubeCount::Static(words.div_ceil(256 * 64) as u32, 64, 1),
++            CubeDim::new_1d(256),
++            unsafe { BufferArg::from_raw_parts(input.clone(), words) },
++            unsafe { BufferArg::from_raw_parts(output.clone(), words) },
++            amount,
++        );
++    }
++
++    fn plus_one(&self, input: &Handle) -> Handle {
++        let output = self.client.empty(BLOCK);
++        self.launch_add(input, &output, 1);
++        output
++    }
++
++    fn filled(&self, words: usize, value: u32) -> Handle {
++        self.client
++            .create_from_slice(u32::as_bytes(&vec![value; words]))
++    }
++}
++
++macro_rules! small_device {
++    () => {
++        match SmallDevice::new() {
++            Some(small) => small,
++            None => return eprintln!("skipped, because there is no Vulkan adapter"),
++        }
++    };
++}
++
++macro_rules! or_skip {
++    ($taken:expr) => {
++        match $taken {
++            Some(taken) => taken,
++            None => return eprintln!("skipped, because this driver has no memory budget"),
++        }
++    };
++}
++
++#[test]
++fn only_what_depends_on_a_failed_allocation_fails() {
++    let small = small_device!();
++    let mut kept = vec![small.filled(WORDS, 0)];
++    let mut failed = None;
++    // 2 GiB, of which the device gets a few hundred MiB.
++    for step in 1..=128 {
++        let next = small.plus_one(&kept[step - 1]);
++        kept.push(next.clone());
++        if step % 8 != 0 {
++            continue;
++        }
++        match small.client.read_one(next) {
++            Ok(bytes) => assert!(u32::from_bytes(&bytes).iter().all(|&it| it == step as u32)),
++            Err(_) => {
++                failed = Some(step);
++                break;
++            }
++        }
++    }
++    let failed = or_skip!(failed);
++    for way_out in small.take(&kept[failed]) {
++        let err = way_out.expect_err("this was never computed");
++        assert!(err.to_string().contains("out of device memory"), "{err}");
++        assert!(!err.is_device_poisoned(), "{err}");
++    }
++
++    // What the device computed before is still right.
++    let [read, awaited, resource, checked] = small.take(&kept[1]);
++    assert_eq!(read.unwrap(), vec![1; WORDS]);
++    assert_eq!(awaited.unwrap(), vec![1; WORDS]);
++    assert!(resource.is_ok());
++    assert!(checked.is_ok());
++
++    // With its memory back, the device goes on.
++    kept.truncate(1);
++    small.client.memory_cleanup().unwrap();
++    let [again, ..] = small.take(&small.plus_one(&kept[0]));
++    assert_eq!(again.unwrap(), vec![1; WORDS]);
++    assert_eq!(*small.errors.lock().unwrap(), Vec::<String>::new());
++}
++
++/// Every launch needs a little memory for its arguments as well.
++#[test]
++fn nothing_passes_for_a_result_after_a_lost_launch() {
++    let small = small_device!();
++    let input = small.filled(1024, 0);
++    let output = small.filled(1024, u32::MAX);
++    small.client.flush().unwrap();
++    let _taken = or_skip!(small.fill());
++
++    // The first launch of all, so no page of uniforms is there yet.
++    small.launch_add(&input, &output, 1);
++
++    for way_out in small.take(&output) {
++        let err = way_out.expect_err("this was never computed");
++        assert!(err.to_string().contains("a launch was lost"), "{err}");
++    }
++    assert_eq!(*small.errors.lock().unwrap(), Vec::<String>::new());
++}
+-- 
+2.53.0
+

@@ -624,24 +624,29 @@ impl TensorValue {
         let shape = self.dims();
         match self {
             Self::Float(value) => {
-                let values = value.into_data().iter::<f32>().collect::<Vec<_>>();
+                let data = value.try_into_data().map_err(to_python_error)?;
+                let values = data.iter::<f32>().collect::<Vec<_>>();
                 nested_list(py, &values, &shape)
             }
             Self::Int(value) => {
-                let values = value.into_data().iter::<i64>().collect::<Vec<_>>();
+                let data = value.try_into_data().map_err(to_python_error)?;
+                let values = data.iter::<i64>().collect::<Vec<_>>();
                 nested_list(py, &values, &shape)
             }
             Self::Bool(value) => {
-                let values = value.into_data().iter::<bool>().collect::<Vec<_>>();
+                let data = value.try_into_data().map_err(to_python_error)?;
+                let values = data.iter::<bool>().collect::<Vec<_>>();
                 nested_list(py, &values, &shape)
             }
             // Every float16 and int32 value is exact as a Python float or int.
             Self::Storage(StorageValue::Float16(value)) => {
-                let values = value.into_data().iter::<f32>().collect::<Vec<_>>();
+                let data = value.try_into_data().map_err(to_python_error)?;
+                let values = data.iter::<f32>().collect::<Vec<_>>();
                 nested_list(py, &values, &shape)
             }
             Self::Storage(StorageValue::Int32(value)) => {
-                let values = value.into_data().iter::<i64>().collect::<Vec<_>>();
+                let data = value.try_into_data().map_err(to_python_error)?;
+                let values = data.iter::<i64>().collect::<Vec<_>>();
                 nested_list(py, &values, &shape)
             }
         }
@@ -652,7 +657,8 @@ impl TensorValue {
             Self::Storage(StorageValue::Float16(value)) => Self::Float(value).item(py),
             Self::Storage(StorageValue::Int32(value)) => Self::Int(value).item(py),
             Self::Float(value) => Ok(value
-                .into_data()
+                .try_into_data()
+                .map_err(to_python_error)?
                 .iter::<f32>()
                 .next()
                 .expect("one-element tensor data must contain one value")
@@ -661,7 +667,8 @@ impl TensorValue {
                 .into_any()
                 .unbind()),
             Self::Int(value) => Ok(value
-                .into_data()
+                .try_into_data()
+                .map_err(to_python_error)?
                 .iter::<i64>()
                 .next()
                 .expect("one-element tensor data must contain one value")
@@ -670,7 +677,8 @@ impl TensorValue {
                 .into_any()
                 .unbind()),
             Self::Bool(value) => Ok(value
-                .into_data()
+                .try_into_data()
+                .map_err(to_python_error)?
                 .iter::<bool>()
                 .next()
                 .expect("one-element tensor data must contain one value")
@@ -687,7 +695,8 @@ impl TensorValue {
         let shape = self.dims();
         macro_rules! convert {
             ($value:expr, $element:ty) => {{
-                let values = $value.into_data().iter::<$element>().collect::<Vec<_>>();
+                let data = $value.try_into_data().map_err(to_python_error)?;
+                let values = data.iter::<$element>().collect::<Vec<_>>();
                 let array = ArrayD::from_shape_vec(shape, values)
                     .map_err(|error| PyValueError::new_err(error.to_string()))?;
                 Ok(PyArrayDyn::<$element>::from_owned_array(py, array)

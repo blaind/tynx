@@ -1309,7 +1309,7 @@ fn validate_index_values(
 ) -> Result<()> {
     let size = i64::try_from(size)
         .map_err(|_| TynxError::Shape(format!("{operation} dimension exceeds i64")))?;
-    let values = indices.into_data().iter::<i64>().collect::<Vec<_>>();
+    let values = indices.try_into_data()?.iter::<i64>().collect::<Vec<_>>();
     if let Some(error) = tynx_core::take_device_error() {
         return Err(TynxError::AsynchronousDevice(error));
     }

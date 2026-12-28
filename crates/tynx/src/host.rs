@@ -114,13 +114,13 @@ impl Drop for ModeScope {
 /// An error may only mean that the data is not there yet, so an operator must return it.
 pub(crate) fn read<T>(
     tensor: T,
-    wait: fn(T) -> TensorData,
+    wait: fn(T) -> Result<TensorData>,
     start: fn(T) -> Read,
 ) -> Result<TensorData> {
     // The thread keeps the default mode meanwhile: a backend may run other work on it.
     let mut mode = MODE.take();
     let result = match &mut mode {
-        Mode::Wait => Ok(wait(tensor)),
+        Mode::Wait => wait(tensor),
         Mode::Refuse => Err(TynxError::DeviceSynchronization(
             "an asynchronous run read a device tensor outside of an operator".to_string(),
         )),
@@ -349,7 +349,7 @@ mod tests {
         }))
     }
 
-    fn block(_: i64) -> TensorData {
+    fn block(_: i64) -> Result<TensorData> {
         panic!("a read waited")
     }
 
@@ -397,7 +397,7 @@ mod tests {
         let calls = Cell::new(0);
         let operator = || {
             calls.set(calls.get() + 1);
-            read(5, |value| TensorData::new(vec![value], [1]), late)
+            read(5, |value| Ok(TensorData::new(vec![value], [1])), late)
         };
 
         let data = waiting(step(operator)).unwrap();
@@ -419,7 +419,7 @@ mod tests {
                 .contains("outside of an operator")
         );
         // The thread waits again once the run is over.
-        assert!(read(1, |value| TensorData::new(vec![value], [1]), late).is_ok());
+        assert!(read(1, |value| Ok(TensorData::new(vec![value], [1])), late).is_ok());
     }
 
     #[test]
