@@ -31,16 +31,16 @@ wgpu = { version = "=30.0.1", optional = true, default-features = false }
 
 [features]
 default = ["flex", "multithread", "simd"]
-external-wgpu = ["dep:burn-fusion", "dep:burn-ir", "dep:cubecl", "dep:cubecl-runtime"]
+external-wgpu = ["dep:burn-fusion", "dep:burn-ir", "dep:cubecl", "guess"]
 flex = ["burn/flex"]
-# Better guesses for kernels that are not measured. A crate that brings in `burn/wgpu` by itself
-# enables it.
+# Untuned streams use the CubeCL fork's kernel hints. Keep ordinary GPU builds
+# usable with released CubeCL when Tynx is a dependency of another workspace.
 guess = ["dep:cubecl-runtime", "dep:cubek-matmul"]
 multithread = ["burn/rayon"]
 simd = ["burn/simd"]
 training = ["burn/autodiff"]
-vulkan = ["burn/vulkan", "burn/autotune", "burn/fusion", "flex", "cubecl?/wgpu-spirv", "guess", "dep:wgpu", "dep:pollster"]
-wgpu = ["burn/wgpu", "burn/autotune", "burn/fusion", "flex", "cubecl?/wgpu", "guess", "dep:wgpu", "dep:pollster"]
+vulkan = ["burn/vulkan", "burn/autotune", "burn/fusion", "flex", "cubecl?/wgpu-spirv", "dep:wgpu", "dep:pollster"]
+wgpu = ["burn/wgpu", "burn/autotune", "burn/fusion", "flex", "cubecl?/wgpu", "dep:wgpu", "dep:pollster"]
 x86-v4 = ["burn/x86-v4"]
 
 [target.'cfg(target_family = "wasm")'.dependencies]

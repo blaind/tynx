@@ -20,7 +20,13 @@ d9f242cdec2531cb08ac57b2c06c66280f23b02a
 ```
 
 Tynx builds do not apply these files. The workspace `[patch.crates-io]` table
-points every CubeCL crate at that commit. Cargo ignores the patch table of a
+points every CubeCL crate at that commit. For `external-wgpu` or `guess`, copy that
+table into the consuming workspace. The pinned revision above supplies
+`set_guess_hint` and the device error handling that Tynx uses. Ordinary `wgpu`
+and `vulkan` builds can use released CubeCL.
+
+The following minimum applies only to the original buffer registration API.
+Cargo ignores the patch table of a
 dependency, so a workspace that builds Tynx as a dependency must point CubeCL
 at this branch itself, at `5fb24d94` or later. That commit is the only thing
 that keeps operations from writing their outputs into adopted engine buffers.
