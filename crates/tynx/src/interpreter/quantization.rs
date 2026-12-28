@@ -6,7 +6,7 @@ use onnx_ir::node::{
     quantize_linear::QuantizeLinearNode,
 };
 
-use super::{Env, matrix, resolve};
+use super::{Env, matrix, resolve, shape};
 use crate::{DynInt, DynTensor, Result, TynxError, Value, tensor::ensure_dtype_supported};
 
 pub(super) fn dequantize_linear(
@@ -149,6 +149,7 @@ fn reshape_parameter(
     input_rank: usize,
     axis: Option<i64>,
 ) -> Result<DynTensor> {
+    shape::check_not_empty("quantization", &parameter.dims())?;
     if parameter.rank() != 1 || input_rank == 1 {
         return Ok(parameter);
     }

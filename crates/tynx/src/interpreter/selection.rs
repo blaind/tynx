@@ -99,6 +99,7 @@ pub(super) fn one_hot(node: &OneHotNode, env: &Env, device: &Device) -> Result<V
     let indices = one_hot_indices(indices_value, device)?.normalize_indices(depth)?;
     let mut output_dims = indices_dims.clone();
     output_dims.insert(axis, depth);
+    shape::check_output("OneHot", &output_dims)?;
     let mut indices_view_dims = indices_dims;
     indices_view_dims.insert(axis, 1);
     let indices = indices.reshape(indices_view_dims)?.expand(&output_dims)?;

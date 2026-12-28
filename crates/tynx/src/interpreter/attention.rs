@@ -3,7 +3,7 @@
 use burn::tensor::{Device, TensorData};
 use onnx_ir::node::attention::{AttentionNode, AttentionQkMatmulOutputMode as QkOutputMode};
 
-use super::{Env, matrix, resolve};
+use super::{Env, matrix, resolve, shape};
 use crate::{DynBool, DynTensor, Result, TynxError, Value};
 
 pub(super) fn attention(node: &AttentionNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
@@ -15,6 +15,9 @@ pub(super) fn attention(node: &AttentionNode, env: &Env, device: &Device) -> Res
     let (query, q_heads) = prepare_query(query_input, node.config.q_num_heads)?;
     let (mut key, kv_heads) = prepare_kv(key_input, node.config.kv_num_heads, "key")?;
     let (mut value, value_heads) = prepare_kv(value_input, node.config.kv_num_heads, "value")?;
+    for tensor in [&query, &key, &value] {
+        shape::check_not_empty("Attention", &tensor.dims())?;
+    }
     if kv_heads != value_heads {
         return Err(TynxError::Shape(format!(
             "Attention key and value head counts differ: {kv_heads} and {value_heads}"

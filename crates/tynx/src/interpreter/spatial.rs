@@ -108,6 +108,8 @@ fn resolve_axis(
     auto_pad: &AutoPad,
     ceil_mode: bool,
 ) -> (usize, usize) {
+    // `check_windows` refuses a stride of zero afterwards.
+    let stride = stride.max(1);
     let effective_kernel = kernel
         .saturating_sub(1)
         .saturating_mul(dilation)
@@ -148,6 +150,35 @@ fn resolve_axis(
         }
     }
     (start, end)
+}
+
+/// Refuse a kernel that does not fit into the padded input.
+///
+/// Burn panics on some of them and returns made-up values for others.
+pub(super) fn check_windows(
+    input: &[usize],
+    kernel: &[usize],
+    stride: &[usize],
+    dilation: &[usize],
+    padding: &[(usize, usize)],
+) -> Result<()> {
+    for (axis, &(before, after)) in padding.iter().enumerate() {
+        if kernel[axis] == 0 || stride[axis] == 0 || dilation[axis] == 0 {
+            return Err(TynxError::Shape(
+                "the kernel, stride and dilation must be positive".to_string(),
+            ));
+        }
+        let extent = (kernel[axis] - 1)
+            .saturating_mul(dilation[axis])
+            .saturating_add(1);
+        let padded = input[axis].saturating_add(before).saturating_add(after);
+        if padded < extent {
+            return Err(TynxError::Shape(format!(
+                "a kernel over {extent} elements does not fit into {padded} elements of spatial axis {axis} for spatial size {input:?}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn rank3(tensor: DynTensor) -> Result<Tensor<3>> {

@@ -27,7 +27,7 @@ use crate::{
     device::host_device,
     host,
     initializer::env_key,
-    interpreter::{control_flow, execute_async, resolve, runs_on_host},
+    interpreter::{control_flow, execute_async, operator_kind, resolve, runs_on_host},
 };
 
 /// A parsed ONNX model.
@@ -37,6 +37,7 @@ pub struct Session {
     inputs: Arc<Vec<Argument>>,
     outputs: Arc<Vec<Argument>>,
     initializer_names: Arc<HashMap<InitializerId, String>>,
+    node_names: Arc<HashMap<String, String>>,
 }
 
 /// A parsed model whose embedded values have been materialized on one device.
@@ -347,6 +348,7 @@ impl Session {
         if changed {
             crate::interpreter::restore_dynamic_conv_inputs(data, &mut graph)?;
         }
+        let node_names = node_names(data, &graph, &initializer_names)?;
         crate::interpreter::preserve_attributes(data, &mut graph)?;
 
         if declared_input_names.len() != graph.inputs.len() {
@@ -400,6 +402,7 @@ impl Session {
             inputs: Arc::new(inputs),
             outputs: Arc::new(outputs),
             initializer_names: Arc::new(initializer_names),
+            node_names: Arc::new(node_names),
         })
     }
 
@@ -502,7 +505,8 @@ impl Session {
     /// running a model more than once.
     pub fn run(&self, device: &Device, mut env: Env) -> Result<Env> {
         self.internalize_inputs(&mut env)?;
-        host::waiting(run_graph(&self.graph, &mut env, device, None))?;
+        host::waiting(run_graph(&self.graph, &mut env, device, None))
+            .map_err(|error| self.with_model_name(error))?;
         self.outputs_on(&env, device)
     }
 
@@ -516,6 +520,22 @@ impl Session {
                 .ok_or_else(|| TynxError::MissingValue(name.clone()))?;
         }
         Ok(outputs)
+    }
+
+    /// Replace the parser's name of a failed node by its name in the model.
+    fn with_model_name(&self, error: TynxError) -> TynxError {
+        match error {
+            TynxError::Node {
+                node,
+                operator,
+                source,
+            } => TynxError::Node {
+                node: self.node_names.get(&node).cloned().unwrap_or(node),
+                operator,
+                source,
+            },
+            error => error,
+        }
     }
 
     /// Collect internal execution values under the model's declared output names.
@@ -746,7 +766,8 @@ impl PreparedSession {
             &self.plan,
             workspace.as_mut(),
         )
-        .await?;
+        .await
+        .map_err(|error| self.session.with_model_name(error))?;
         self.session.outputs_on(&env, &self.device)
     }
 
@@ -965,6 +986,76 @@ async fn run_graph_prepared(
     Ok(())
 }
 
+/// Names from the model for the nodes of the parsed graph, as far as they are certain.
+///
+/// The parser drops them and calls the nth node of an operator `relu3` or `conv2d3`. Counting the
+/// model's nodes gives the name back, unless the parser fused nodes. A node without a certain name
+/// is described by the weight that it uses.
+fn node_names(
+    data: &[u8],
+    graph: &OnnxGraph,
+    weights: &HashMap<InitializerId, String>,
+) -> Result<HashMap<String, String>> {
+    let model =
+        ModelProto::parse_from_bytes(data).map_err(|error| TynxError::Parse(error.to_string()))?;
+    let mut declared = HashMap::<String, Vec<&str>>::new();
+    for node in model.graph.iter().flat_map(|graph| &graph.node) {
+        let operator = node.op_type.to_lowercase();
+        declared.entry(operator).or_default().push(&node.name);
+        // The parser makes a Linear of both, and takes in an Add behind a MatMul.
+        if matches!(node.op_type.as_str(), "MatMul" | "Gemm") {
+            declared
+                .entry("linear".to_string())
+                .or_default()
+                .push(&node.name);
+        }
+    }
+    let count = |kind: fn(&Node) -> bool| graph.nodes.iter().filter(|node| kind(node)).count();
+    let linear = count(|node| matches!(node, Node::Linear(_)));
+    if linear > 0 && declared.contains_key("matmul") {
+        declared.remove("add");
+    }
+    if declared
+        .get("linear")
+        .is_some_and(|names| names.len() != linear)
+    {
+        declared.remove("linear");
+    }
+    // `conv2d3` is the third Conv.
+    let parts = |name: &str| {
+        let kind = name.trim_end_matches(|character: char| character.is_ascii_digit());
+        let index = name[kind.len()..].parse::<usize>().ok()?.checked_sub(1)?;
+        let operator = ["1d", "2d", "3d"]
+            .iter()
+            .find_map(|dims| kind.strip_suffix(dims))
+            .unwrap_or(kind);
+        Some((kind.to_string(), operator.to_string(), index))
+    };
+    let mut kinds = HashMap::<String, HashSet<String>>::new();
+    for node in &graph.nodes {
+        if let Some((kind, operator, _)) = parts(node.name()) {
+            kinds.entry(operator).or_default().insert(kind);
+        }
+    }
+    let declared_name = |node: &Node| {
+        let (_, operator, index) = parts(node.name())?;
+        let name = declared.get(&operator)?.get(index)?;
+        // Convolutions of several dimensions are counted apart.
+        (kinds[&operator].len() == 1 && !name.is_empty()).then(|| name.to_string())
+    };
+    let described_by_weight = |node: &Node| {
+        node.inputs().iter().enumerate().find_map(|(index, input)| {
+            let weight = weights.get(&InitializerId::from_argument(input, 0, index)?)?;
+            Some(format!("{} with {weight}", node.name()))
+        })
+    };
+    let names = graph.nodes.iter().filter_map(|node| {
+        let name = declared_name(node).or_else(|| described_by_weight(node))?;
+        Some((node.name().to_string(), name))
+    });
+    Ok(names.collect())
+}
+
 /// A run of a graph. It is boxed because a control-flow operator runs graphs inside of one.
 pub(crate) type GraphRun<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
@@ -1012,7 +1103,16 @@ async fn execute_and_insert(
 ) -> Result<()> {
     let host = runs_on_host(node, env, device).then(host_device).flatten();
     let device = host.as_ref().unwrap_or(device);
-    let values = execute_async(node, env, device, bodies).await?;
+    let values = execute_async(node, env, device, bodies)
+        .await
+        .map_err(|error| match error {
+            TynxError::Cancelled => error,
+            error => TynxError::Node {
+                node: node.name().to_string(),
+                operator: operator_kind(node),
+                source: Box::new(error),
+            },
+        })?;
     if values.len() != node.outputs().len() {
         return Err(TynxError::Shape(format!(
             "node '{}' returned {} values for {} outputs",
@@ -1045,6 +1145,7 @@ mod tests {
             outputs: Arc::new(graph.outputs.clone()),
             graph: Arc::new(graph),
             initializer_names: Arc::new(HashMap::new()),
+            node_names: Arc::new(HashMap::new()),
         }
     }
 

@@ -22,6 +22,7 @@ pub(super) fn expand(node: &ExpandNode, env: &Env, device: &Device) -> Result<Ve
         )?)?,
     };
     let output_dims = expand_dims(&shape::value_dims(&input), &requested)?;
+    shape::check_output("Expand", &output_dims)?;
     Ok(vec![expand_value(input, output_dims, device)?])
 }
 
@@ -51,6 +52,12 @@ pub(super) fn tile(node: &TileNode, env: &Env, device: &Device) -> Result<Vec<Va
             shape::value_dims(&input).len()
         )));
     }
+    let output_dims = shape::value_dims(&input)
+        .iter()
+        .zip(&repeats)
+        .map(|(dim, &repeat)| dim.saturating_mul(repeat))
+        .collect::<Vec<_>>();
+    shape::check_output("Tile", &output_dims)?;
 
     Ok(vec![match input {
         Value::Tensor(tensor) => Value::Tensor(tensor.repeat(&repeats)),

@@ -1,19 +1,99 @@
 //! Rank-preserving unary operators.
 
 use burn::tensor::Device;
-use onnx_ir::node::{
-    abs::AbsNode, acos::AcosNode, acosh::AcoshNode, asin::AsinNode, asinh::AsinhNode,
-    atan::AtanNode, atanh::AtanhNode, ceil::CeilNode, celu::CeluNode, cos::CosNode, cosh::CoshNode,
-    elu::EluNode, erf::ErfNode, exp::ExpNode, floor::FloorNode, gelu::GeluNode,
-    hard_sigmoid::HardSigmoidNode, hard_swish::HardSwishNode, leaky_relu::LeakyReluNode,
-    log::LogNode, mish::MishNode, neg::NegNode, reciprocal::ReciprocalNode, relu::ReluNode,
-    round::RoundNode, selu::SeluNode, shrink::ShrinkNode, sigmoid::SigmoidNode, sign::SignNode,
-    sin::SinNode, sinh::SinhNode, softplus::SoftplusNode, softsign::SoftsignNode, sqrt::SqrtNode,
-    swish::SwishNode, tan::TanNode, tanh::TanhNode, thresholded_relu::ThresholdedReluNode,
+use onnx_ir::{
+    ir::Node,
+    node::{
+        abs::AbsNode, acos::AcosNode, acosh::AcoshNode, asin::AsinNode, asinh::AsinhNode,
+        atan::AtanNode, atanh::AtanhNode, ceil::CeilNode, celu::CeluNode, cos::CosNode,
+        cosh::CoshNode, elu::EluNode, erf::ErfNode, exp::ExpNode, floor::FloorNode, gelu::GeluNode,
+        hard_sigmoid::HardSigmoidNode, hard_swish::HardSwishNode, leaky_relu::LeakyReluNode,
+        log::LogNode, mish::MishNode, neg::NegNode, reciprocal::ReciprocalNode, relu::ReluNode,
+        round::RoundNode, selu::SeluNode, shrink::ShrinkNode, sigmoid::SigmoidNode, sign::SignNode,
+        sin::SinNode, sinh::SinhNode, softplus::SoftplusNode, softsign::SoftsignNode,
+        sqrt::SqrtNode, swish::SwishNode, tan::TanNode, tanh::TanhNode,
+        thresholded_relu::ThresholdedReluNode,
+    },
 };
 
 use super::{Env, resolve};
-use crate::{Result, Scalar, TynxError, Value};
+use crate::{DynTensor, Result, Scalar, TynxError, Value, device::host_device};
+
+/// Run a unary operator on a single number, or return `None` if it has another input.
+///
+/// The operators below work on tensors. Exports compute sizes with single numbers, for example
+/// the floor of a dimension times a scale.
+pub(super) fn on_number(node: &Node, env: &Env, device: &Device) -> Result<Option<Value>> {
+    let is_unary = matches!(
+        node,
+        Node::Abs(_)
+            | Node::Acos(_)
+            | Node::Acosh(_)
+            | Node::Asin(_)
+            | Node::Asinh(_)
+            | Node::Atan(_)
+            | Node::Atanh(_)
+            | Node::Ceil(_)
+            | Node::Celu(_)
+            | Node::Cos(_)
+            | Node::Cosh(_)
+            | Node::Elu(_)
+            | Node::Erf(_)
+            | Node::Exp(_)
+            | Node::Floor(_)
+            | Node::Gelu(_)
+            | Node::HardSigmoid(_)
+            | Node::HardSwish(_)
+            | Node::LeakyRelu(_)
+            | Node::Log(_)
+            | Node::Mish(_)
+            | Node::Neg(_)
+            | Node::Reciprocal(_)
+            | Node::Relu(_)
+            | Node::Selu(_)
+            | Node::Shrink(_)
+            | Node::Sigmoid(_)
+            | Node::Sign(_)
+            | Node::Sin(_)
+            | Node::Sinh(_)
+            | Node::Softplus(_)
+            | Node::Softsign(_)
+            | Node::Sqrt(_)
+            | Node::Swish(_)
+            | Node::Tan(_)
+            | Node::Tanh(_)
+            | Node::ThresholdedRelu(_)
+    );
+    if !is_unary {
+        return Ok(None);
+    }
+    let input = &node.inputs()[0];
+    let number = match resolve::first(env, node.name(), node.inputs(), device)? {
+        Value::Scalar(Scalar::F64(number)) => number,
+        Value::Scalar(Scalar::I64(number)) => {
+            return match node {
+                Node::Abs(_) => Ok(number.wrapping_abs()),
+                Node::Neg(_) => Ok(number.wrapping_neg()),
+                Node::Sign(_) => Ok(number.signum()),
+                _ => Err(TynxError::TypeMismatch(
+                    "the operator does not take an integer".to_string(),
+                )),
+            }
+            .map(|number| Some(Value::Scalar(Scalar::I64(number))));
+        }
+        _ => return Ok(None),
+    };
+    let host = host_device().unwrap_or_else(|| device.clone());
+    let tensor = DynTensor::full(&[1], number, &host, input.ty.elem_type())?;
+    let mut inner = Env::new();
+    inner.insert(input.name.clone(), Value::Tensor(tensor));
+    match super::dispatch(node, &inner, &host)?.pop() {
+        Some(Value::Tensor(tensor)) => Value::from_tensor_data(tensor.read()?, 0, &host).map(Some),
+        _ => Err(TynxError::Shape(
+            "a unary operator returned no tensor".to_string(),
+        )),
+    }
+}
 
 pub(super) fn relu(node: &ReluNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let input = resolve::first(env, &node.name, &node.inputs, device)?.into_tensor()?;

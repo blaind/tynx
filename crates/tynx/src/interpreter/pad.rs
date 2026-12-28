@@ -153,6 +153,7 @@ fn constant_pad(
                 .ok_or_else(|| TynxError::Shape("padded dimension overflowed usize".into()))
         })
         .collect::<Result<Vec<_>>>()?;
+    shape::check_output("Pad", &output_dims)?;
     let slices = dims
         .iter()
         .zip(pads)
@@ -195,6 +196,12 @@ fn scalar_i64(value: Scalar) -> Result<i64> {
 }
 
 fn nonconstant_pad(input: Value, pads: &[(usize, usize)], reflect: bool) -> Result<Value> {
+    let output_dims = shape::value_dims(&input)
+        .iter()
+        .zip(pads)
+        .map(|(dim, (before, after))| dim.saturating_add(*before).saturating_add(*after))
+        .collect::<Vec<_>>();
+    shape::check_output("Pad", &output_dims)?;
     macro_rules! apply {
         ($tensor:expr, $kind:ident) => {{
             let mut tensor = $tensor;

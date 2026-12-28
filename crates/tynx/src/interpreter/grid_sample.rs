@@ -8,7 +8,7 @@ use onnx_ir::node::grid_sample::{
     GridSampleMode as OnnxGridSampleMode, GridSampleNode, GridSamplePaddingMode as OnnxPaddingMode,
 };
 
-use super::{Env, resolve};
+use super::{Env, resolve, shape};
 use crate::{DynTensor, Result, TynxError, Value};
 
 /// Interpolation algorithm used by [`grid_sample_values`].
@@ -80,6 +80,8 @@ pub fn grid_sample_values(
             right: format!("{grid_device:?}"),
         });
     }
+    shape::check_not_empty("GridSample", &input.dims())?;
+    shape::check_not_empty("GridSample", &grid.dims())?;
     let grid = grid.cast(input.dtype());
 
     match (input, grid) {

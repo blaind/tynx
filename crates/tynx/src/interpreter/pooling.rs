@@ -24,10 +24,10 @@ use onnx_ir::{
 use protobuf::Message;
 
 use super::{
-    Env, resolve,
-    spatial::{padding1d, padding2d, padding3d, rank3, rank4, rank5},
+    Env, resolve, shape,
+    spatial::{check_windows, padding1d, padding2d, padding3d, rank3, rank4, rank5},
 };
-use crate::{DynInt, DynTensor, Result, TynxError, Value};
+use crate::{DynInt, DynTensor, Result, TynxError, Value, tensor::stored_dtype};
 
 const COLUMN_MAJOR_PREFIX: &str = "__tynx_maxpool_column_major__";
 const LP_POOL3D_PREFIX: &str = "__tynx_lppool3d_p";
@@ -176,6 +176,7 @@ pub(super) fn average_pool1d(
 ) -> Result<Vec<Value>> {
     let input = rank3(resolve::first(env, &node.name, &node.inputs, device)?.into_tensor()?)?;
     let dims = input.dims();
+    shape::check_not_empty("a pool", &dims)?;
     let padding = padding1d(
         dims[2],
         node.config.kernel_size,
@@ -185,6 +186,13 @@ pub(super) fn average_pool1d(
         &node.config.auto_pad,
         node.config.ceil_mode,
     );
+    check_windows(
+        &[dims[2]],
+        &[node.config.kernel_size],
+        &[node.config.stride],
+        &[node.config.dilation],
+        &padding,
+    )?;
     let output = grouped_average_pool1d(
         input,
         node.config.kernel_size,
@@ -212,6 +220,7 @@ pub(super) fn average_pool2d(
 ) -> Result<Vec<Value>> {
     let input = rank4(resolve::first(env, &node.name, &node.inputs, device)?.into_tensor()?)?;
     let dims = input.dims();
+    shape::check_not_empty("a pool", &dims)?;
     let padding = padding2d(
         [dims[2], dims[3]],
         node.config.kernel_size,
@@ -221,6 +230,13 @@ pub(super) fn average_pool2d(
         &node.config.auto_pad,
         node.config.ceil_mode,
     );
+    check_windows(
+        &[dims[2], dims[3]],
+        &node.config.kernel_size,
+        &node.config.strides,
+        &node.config.dilation,
+        &padding,
+    )?;
     let output = grouped_average_pool2d(
         input,
         node.config.kernel_size,
@@ -248,6 +264,7 @@ pub(super) fn average_pool3d(
 ) -> Result<Vec<Value>> {
     let input = rank5(resolve::first(env, &node.name, &node.inputs, device)?.into_tensor()?)?;
     let dims = input.dims();
+    shape::check_not_empty("a pool", &dims)?;
     let padding = padding3d(
         [dims[2], dims[3], dims[4]],
         node.config.kernel_size,
@@ -257,6 +274,13 @@ pub(super) fn average_pool3d(
         &node.config.auto_pad,
         node.config.ceil_mode,
     );
+    check_windows(
+        &[dims[2], dims[3], dims[4]],
+        &node.config.kernel_size,
+        &node.config.strides,
+        &node.config.dilation,
+        &padding,
+    )?;
     if let Some(p) = lp_pool3d_p(&node.name) {
         let p = p as f64;
         let output = grouped_sum_pool3d(
@@ -302,6 +326,7 @@ pub(super) fn max_pool1d(node: &MaxPool1dNode, env: &Env, device: &Device) -> Re
     let (input, integer_dtype) = float_for_max_pool(input)?;
     let input = rank3(input)?;
     let dims = input.dims();
+    shape::check_not_empty("a pool", &dims)?;
     if node.outputs.len() > 1 {
         let [(left, right)] = padding1d(
             dims[2],
@@ -312,6 +337,13 @@ pub(super) fn max_pool1d(node: &MaxPool1dNode, env: &Env, device: &Device) -> Re
             &node.config.auto_pad,
             false,
         );
+        check_windows(
+            &[dims[2]],
+            &[node.config.kernel_size],
+            &[node.config.stride],
+            &[node.config.dilation],
+            &[(left, right)],
+        )?;
         if left != right {
             return Err(TynxError::UnsupportedOp(
                 "MaxPool indices with asymmetric padding".to_string(),
@@ -329,14 +361,15 @@ pub(super) fn max_pool1d(node: &MaxPool1dNode, env: &Env, device: &Device) -> Re
         );
         let [batch, channels, length] = dims;
         let indices_device = indices.device();
+        let index_type = stored_dtype(DType::I64, &indices_device);
         let offsets =
-            Tensor::<1, Int>::arange(0..(batch * channels) as i64, (&indices_device, DType::I64))
+            Tensor::<1, Int>::arange(0..(batch * channels) as i64, (&indices_device, index_type))
                 .reshape([batch, channels, 1])
                 .mul_scalar(length as i64);
-        let indices = indices.cast(DType::I64).add(offsets);
+        let indices = indices.cast(index_type).add(offsets);
         return Ok(vec![
             restore_max_pool(DynTensor::R3(output), integer_dtype),
-            Value::Int(DynInt::R3(indices.cast(DType::I64))),
+            Value::Int(DynInt::R3(indices.cast(index_type))),
         ]);
     }
     let padding = padding1d(
@@ -348,6 +381,13 @@ pub(super) fn max_pool1d(node: &MaxPool1dNode, env: &Env, device: &Device) -> Re
         &node.config.auto_pad,
         node.config.ceil_mode,
     );
+    check_windows(
+        &[dims[2]],
+        &[node.config.kernel_size],
+        &[node.config.stride],
+        &[node.config.dilation],
+        &padding,
+    )?;
     let output = burn_max_pool1d(
         input.pad(padding, PadMode::Constant(f32::NEG_INFINITY)),
         MaxPoolOptions {
@@ -366,6 +406,7 @@ pub(super) fn max_pool2d(node: &MaxPool2dNode, env: &Env, device: &Device) -> Re
     let (input, integer_dtype) = float_for_max_pool(input)?;
     let input = rank4(input)?;
     let dims = input.dims();
+    shape::check_not_empty("a pool", &dims)?;
     if node.outputs.len() > 1 {
         let [(top, bottom), (left, right)] = padding2d(
             [dims[2], dims[3]],
@@ -376,6 +417,13 @@ pub(super) fn max_pool2d(node: &MaxPool2dNode, env: &Env, device: &Device) -> Re
             &node.config.auto_pad,
             false,
         );
+        check_windows(
+            &[dims[2], dims[3]],
+            &node.config.kernel_size,
+            &node.config.strides,
+            &node.config.dilation,
+            &[(top, bottom), (left, right)],
+        )?;
         if top != bottom || left != right {
             return Err(TynxError::UnsupportedOp(
                 "MaxPool indices with asymmetric padding".to_string(),
@@ -393,11 +441,12 @@ pub(super) fn max_pool2d(node: &MaxPool2dNode, env: &Env, device: &Device) -> Re
         );
         let [batch, channels, height, width] = dims;
         let indices_device = indices.device();
+        let index_type = stored_dtype(DType::I64, &indices_device);
         let offsets =
-            Tensor::<1, Int>::arange(0..(batch * channels) as i64, (&indices_device, DType::I64))
+            Tensor::<1, Int>::arange(0..(batch * channels) as i64, (&indices_device, index_type))
                 .reshape([batch, channels, 1, 1])
                 .mul_scalar((height * width) as i64);
-        let indices = indices.cast(DType::I64);
+        let indices = indices.cast(index_type);
         let indices = if node.name.starts_with(COLUMN_MAJOR_PREFIX) {
             let row = indices.clone().div_scalar(width as i64);
             let column = indices.remainder_scalar(width as i64);
@@ -408,7 +457,7 @@ pub(super) fn max_pool2d(node: &MaxPool2dNode, env: &Env, device: &Device) -> Re
         let indices = indices.add(offsets);
         return Ok(vec![
             restore_max_pool(DynTensor::R4(output), integer_dtype),
-            Value::Int(DynInt::R4(indices.cast(DType::I64))),
+            Value::Int(DynInt::R4(indices.cast(index_type))),
         ]);
     }
     let padding = padding2d(
@@ -420,6 +469,13 @@ pub(super) fn max_pool2d(node: &MaxPool2dNode, env: &Env, device: &Device) -> Re
         &node.config.auto_pad,
         node.config.ceil_mode,
     );
+    check_windows(
+        &[dims[2], dims[3]],
+        &node.config.kernel_size,
+        &node.config.strides,
+        &node.config.dilation,
+        &padding,
+    )?;
     let output = burn_max_pool2d(
         input.pad(padding, PadMode::Constant(f32::NEG_INFINITY)),
         MaxPoolOptions {
@@ -439,6 +495,7 @@ pub(super) fn max_pool3d(node: &MaxPool3dNode, env: &Env, device: &Device) -> Re
     let (input, integer_dtype) = float_for_max_pool(input)?;
     let input = rank5(input)?;
     let dims = input.dims();
+    shape::check_not_empty("a pool", &dims)?;
     let padding = padding3d(
         [dims[2], dims[3], dims[4]],
         node.config.kernel_size,
@@ -448,6 +505,13 @@ pub(super) fn max_pool3d(node: &MaxPool3dNode, env: &Env, device: &Device) -> Re
         &node.config.auto_pad,
         node.config.ceil_mode,
     );
+    check_windows(
+        &[dims[2], dims[3], dims[4]],
+        &node.config.kernel_size,
+        &node.config.strides,
+        &node.config.dilation,
+        &padding,
+    )?;
     let input = input.pad(padding, PadMode::Constant(f32::NEG_INFINITY));
     let [batch, channels, depth, height, width] = input.dims();
     let spatial = input.reshape([batch * channels * depth, 1, height, width]);
@@ -520,6 +584,7 @@ pub(super) fn global_max_pool(
 pub(super) fn lp_pool1d(node: &LpPool1dNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let input = rank3(resolve::first(env, &node.name, &node.inputs, device)?.into_tensor()?)?;
     let dims = input.dims();
+    shape::check_not_empty("a pool", &dims)?;
     let padding = padding1d(
         dims[2],
         node.config.kernel_size,
@@ -529,6 +594,13 @@ pub(super) fn lp_pool1d(node: &LpPool1dNode, env: &Env, device: &Device) -> Resu
         &node.config.auto_pad,
         node.config.ceil_mode,
     );
+    check_windows(
+        &[dims[2]],
+        &[node.config.kernel_size],
+        &[node.config.stride],
+        &[node.config.dilation],
+        &padding,
+    )?;
     let p = node.config.p;
     let sum = grouped_sum_pool1d(
         input.abs().powf_scalar(p),
@@ -543,6 +615,7 @@ pub(super) fn lp_pool1d(node: &LpPool1dNode, env: &Env, device: &Device) -> Resu
 pub(super) fn lp_pool2d(node: &LpPool2dNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let input = rank4(resolve::first(env, &node.name, &node.inputs, device)?.into_tensor()?)?;
     let dims = input.dims();
+    shape::check_not_empty("a pool", &dims)?;
     let padding = padding2d(
         [dims[2], dims[3]],
         node.config.kernel_size,
@@ -552,6 +625,13 @@ pub(super) fn lp_pool2d(node: &LpPool2dNode, env: &Env, device: &Device) -> Resu
         &node.config.auto_pad,
         node.config.ceil_mode,
     );
+    check_windows(
+        &[dims[2], dims[3]],
+        &node.config.kernel_size,
+        &node.config.strides,
+        &node.config.dilation,
+        &padding,
+    )?;
     let p = node.config.p;
     let sum = grouped_sum_pool2d(
         input.abs().powf_scalar(p),

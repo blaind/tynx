@@ -28,7 +28,7 @@ use protobuf::Message;
 
 use super::{
     Env, resolve,
-    spatial::{padding1d, padding2d, padding3d, rank3, rank4, rank5},
+    spatial::{check_windows, padding1d, padding2d, padding3d, rank3, rank4, rank5},
 };
 use crate::{DynTensor, Result, TynxError, Value};
 
@@ -223,6 +223,15 @@ pub fn conv1d_values(
         &config.auto_pad,
         false,
     );
+    check_convolution(
+        &dims,
+        &weight.dims(),
+        bias.as_ref(),
+        config.groups,
+        &[config.stride],
+        &[config.dilation],
+        &[(left, right)],
+    )?;
     let options = ConvOptions::new_with_padding(
         [config.stride],
         [(left, right)],
@@ -253,6 +262,15 @@ pub(super) fn conv2d(node: &Conv2dNode, env: &Env, device: &Device) -> Result<Ve
         &node.config.auto_pad,
         false,
     );
+    check_convolution(
+        &dims,
+        &weight.dims(),
+        bias.as_ref(),
+        node.config.groups,
+        &node.config.stride,
+        &node.config.dilation,
+        &[(top, bottom), (left, right)],
+    )?;
     let options = ConvOptions::new_with_padding(
         node.config.stride,
         [(top, bottom), (left, right)],
@@ -292,6 +310,15 @@ pub fn conv3d_values(
         &config.auto_pad,
         false,
     );
+    check_convolution(
+        &dims,
+        &weight.dims(),
+        bias.as_ref(),
+        config.groups,
+        &config.stride,
+        &config.dilation,
+        &padding,
+    )?;
     let input = input.pad(padding, PadMode::Constant(0.0));
     let options = ConvOptions::new(config.stride, [0; 3], config.dilation, config.groups);
     Ok(vec![Value::Tensor(DynTensor::R5(burn_conv3d(
@@ -322,6 +349,16 @@ pub fn conv_transpose1d_values(
     let dtype = input.dtype();
     let weight = rank3(weight.cast(dtype))?;
     let bias = bias_value(bias, dtype)?;
+    check_transposed_convolution(
+        &input.dims(),
+        &weight.dims(),
+        bias.as_ref(),
+        config.groups,
+        &[config.stride],
+        &[config.padding],
+        &[config.padding_out],
+        &[config.dilation],
+    )?;
     let options = ConvTransposeOptions::new(
         [config.stride],
         [config.padding],
@@ -357,6 +394,16 @@ pub fn conv_transpose2d_values(
     let dtype = input.dtype();
     let weight = rank4(weight.cast(dtype))?;
     let bias = bias_value(bias, dtype)?;
+    check_transposed_convolution(
+        &input.dims(),
+        &weight.dims(),
+        bias.as_ref(),
+        config.groups,
+        &config.stride,
+        &config.padding,
+        &config.padding_out,
+        &config.dilation,
+    )?;
     let options = ConvTransposeOptions::new(
         config.stride,
         config.padding,
@@ -392,6 +439,16 @@ pub fn conv_transpose3d_values(
     let dtype = input.dtype();
     let weight = rank5(weight.cast(dtype))?;
     let bias = bias_value(bias, dtype)?;
+    check_transposed_convolution(
+        &input.dims(),
+        &weight.dims(),
+        bias.as_ref(),
+        config.groups,
+        &config.stride,
+        &config.padding,
+        &config.padding_out,
+        &config.dilation,
+    )?;
     let options = ConvTransposeOptions::new(
         config.stride,
         config.padding,
@@ -412,6 +469,80 @@ fn reject_derived_transpose_padding(auto_pad: &AutoPad, has_output_shape: bool) 
         ));
     }
     Ok(())
+}
+
+/// Refuse shapes that do not fit. Burn panics on them, and a panic ends a program in a browser.
+fn check_convolution(
+    input: &[usize],
+    weight: &[usize],
+    bias: Option<&Tensor<1>>,
+    groups: usize,
+    stride: &[usize],
+    dilation: &[usize],
+    padding: &[(usize, usize)],
+) -> Result<()> {
+    if groups == 0 || weight[1] * groups != input[1] || !weight[0].is_multiple_of(groups) {
+        return Err(TynxError::Shape(format!(
+            "a convolution with weight {weight:?} and {groups} groups does not fit input {input:?}"
+        )));
+    }
+    check_bias(bias, weight[0])?;
+    check_windows(&input[2..], &weight[2..], stride, dilation, padding)
+}
+
+/// Refuse shapes that do not fit a transposed convolution, see [`check_convolution`].
+#[allow(clippy::too_many_arguments)]
+fn check_transposed_convolution(
+    input: &[usize],
+    weight: &[usize],
+    bias: Option<&Tensor<1>>,
+    groups: usize,
+    stride: &[usize],
+    padding: &[usize],
+    padding_out: &[usize],
+    dilation: &[usize],
+) -> Result<()> {
+    if groups == 0 || weight[0] != input[1] || !weight[0].is_multiple_of(groups) {
+        return Err(TynxError::Shape(format!(
+            "a transposed convolution with weight {weight:?} and {groups} groups does not fit input {input:?}"
+        )));
+    }
+    check_bias(bias, weight[1] * groups)?;
+    for axis in 0..stride.len() {
+        let extent = kernel_extent(weight[axis + 2], stride[axis], dilation[axis])?;
+        let size = input[axis + 2]
+            .checked_sub(1)
+            .and_then(|steps| steps.checked_mul(stride[axis]))
+            .and_then(|size| size.checked_add(extent + padding_out[axis]))
+            .and_then(|size| size.checked_sub(2 * padding[axis]));
+        if size.is_none_or(|size| size == 0) {
+            return Err(TynxError::Shape(format!(
+                "a transposed convolution leaves nothing of spatial axis {axis} in input {input:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_bias(bias: Option<&Tensor<1>>, channels: usize) -> Result<()> {
+    match bias.map(Tensor::dims) {
+        Some([length]) if length != channels => Err(TynxError::Shape(format!(
+            "a convolution with {channels} output channels has a bias of length {length}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+fn kernel_extent(kernel: usize, stride: usize, dilation: usize) -> Result<usize> {
+    if kernel == 0 || stride == 0 || dilation == 0 {
+        return Err(TynxError::Shape(
+            "a convolution needs a positive kernel, stride and dilation".to_string(),
+        ));
+    }
+    (kernel - 1)
+        .checked_mul(dilation)
+        .and_then(|extent| extent.checked_add(1))
+        .ok_or_else(|| TynxError::Shape("a convolution kernel is too large".to_string()))
 }
 
 fn resolve_bias(
@@ -438,6 +569,7 @@ fn bias_value(bias: Option<DynTensor>, dtype: DType) -> Result<Option<Tensor<1>>
         ))),
     }
 }
+
 #[cfg(test)]
 mod tests {
     use burn::tensor::TensorData;

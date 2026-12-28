@@ -17,3 +17,10 @@ async fn runs_onnx_on_cpu_wasm() {
 
     assert_eq!(output, [-1.0, 0.0, 1.0]);
 }
+
+#[wasm_bindgen_test]
+async fn runs_named_tensors_on_cpu_wasm() {
+    let session = WasmSession::new(common::SIGN_MODEL).expect("parse Sign model");
+
+    common::runs_named_tensors(&session).await;
+}

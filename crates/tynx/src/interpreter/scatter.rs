@@ -60,7 +60,7 @@ pub(super) fn scatter_elements(
         ))
     })?;
     let indices_dims = shape::value_dims(&indices);
-    let indices = gather::indices_tensor(indices, device)?.normalize_indices(axis_size)?;
+    let indices = gather::indices_in(indices, axis_size, device)?;
     let update = scatter_elements_update(&node.config.reduction);
 
     let output = scatter_booleans_as_integers(data, updates, update, |data, updates, update| {
@@ -98,6 +98,16 @@ fn assign_elements(
     data_dims: &[usize],
     device: &Device,
 ) -> Result<Value> {
+    let updates_dims = shape::value_dims(&updates);
+    if updates_dims != indices_dims || indices_dims.len() != data_dims.len() {
+        return Err(TynxError::Shape(format!(
+            "ScatterElements indices {indices_dims:?} and updates {updates_dims:?} must have one shape of the data rank {}",
+            data_dims.len()
+        )));
+    }
+    if indices_dims.contains(&0) {
+        return Ok(data);
+    }
     let coordinates = element_coordinates(indices, indices_dims, axis, data_dims, device)?;
     let update_count = checked_product(indices_dims)?;
     Ok(match (data, updates) {

@@ -7,7 +7,7 @@ use burn::tensor::{
 use onnx_ir::node::stft::StftNode;
 
 use super::{Env, resolve};
-use crate::{DynTensor, Result, TynxError, Value};
+use crate::{DynTensor, Result, TynxError, Value, tensor::stored_dtype};
 
 pub(super) fn stft_node(node: &StftNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let signal = resolve::first(env, &node.name, &node.inputs, device)?.into_tensor()?;
@@ -119,7 +119,8 @@ fn matrix_dft(
     let n_freqs = frequency_count(node);
     let frames = signal.unfold(1, n_fft, node.config.frame_step);
     let window = window.unwrap_or_else(|| Tensor::<1>::ones([n_fft], (device, output_dtype)));
-    let windowed = frames.mul(window.reshape([1, 1, n_fft])).cast(DType::F64);
+    let precise = stored_dtype(DType::F64, device);
+    let windowed = frames.mul(window.reshape([1, 1, n_fft])).cast(precise);
     let [batch, n_frames, _] = windowed.dims();
 
     let mut real = Vec::with_capacity(n_freqs * n_fft);
@@ -131,14 +132,11 @@ fn matrix_dft(
             imaginary.push(0.0 - sine);
         }
     }
-    let real = Tensor::<2>::from_data(
-        TensorData::new(real, [n_freqs, n_fft]),
-        (device, DType::F64),
-    )
-    .transpose();
+    let real = Tensor::<2>::from_data(TensorData::new(real, [n_freqs, n_fft]), (device, precise))
+        .transpose();
     let imaginary = Tensor::<2>::from_data(
         TensorData::new(imaginary, [n_freqs, n_fft]),
-        (device, DType::F64),
+        (device, precise),
     )
     .transpose();
     let flattened = windowed.reshape([batch * n_frames, n_fft]);

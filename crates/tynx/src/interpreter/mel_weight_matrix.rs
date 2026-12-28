@@ -3,7 +3,7 @@
 use burn::tensor::{Device, TensorData};
 use onnx_ir::node::mel_weight_matrix::MelWeightMatrixNode;
 
-use super::{Env, resolve};
+use super::{Env, resolve, shape};
 use crate::{DynTensor, Result, Scalar, TynxError, Value};
 
 pub(super) fn mel_weight_matrix(
@@ -49,6 +49,7 @@ pub(super) fn mel_weight_matrix(
         .ok_or_else(|| TynxError::Shape("DFT length overflow".to_string()))?
         as f64
         / sample_rate as f64;
+    shape::check_output("MelWeightMatrix", &[spectrogram_bins, edge_count])?;
     let edges = (0..edge_count)
         .map(|index| {
             let mel = low_mel + index as f64 * mel_step;

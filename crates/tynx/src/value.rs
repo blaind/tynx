@@ -88,6 +88,9 @@ impl Value {
     }
 
     /// Materialize tensor data as the corresponding runtime value.
+    ///
+    /// A device without the data's number type keeps the 32-bit type of the same kind. A value
+    /// that does not fit it is an error.
     pub fn from_tensor_data(data: TensorData, rank: usize, device: &Device) -> Result<Self> {
         let dtype = data.dtype();
 

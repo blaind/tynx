@@ -172,6 +172,13 @@ pub(crate) fn runs_on_host(node: &Node, env: &Env, device: &Device) -> bool {
 }
 
 fn execute_operator(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
+    if let Some(value) = unary::on_number(node, env, device)? {
+        return Ok(vec![value]);
+    }
+    dispatch(node, env, device)
+}
+
+fn dispatch(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
     match node {
         Node::Abs(node) => unary::abs(node, env, device),
         Node::Acos(node) => unary::acos(node, env, device),
@@ -344,13 +351,15 @@ fn execute_operator(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value
         Node::Transpose(node) => shape::transpose(node, env, device),
         Node::Trilu(node) => trilu::trilu(node, env, device),
         Node::Unsqueeze(node) => shape::unsqueeze(node, env, device),
+        // The parser gives the older operator the configuration of a Resize.
+        Node::Upsample(node) => resize::resize(node, env, device),
         Node::Where(node) => where_op::where_op(node, env, device),
         Node::Xor(node) => logical::xor(node, env, device),
         _ => Err(TynxError::UnsupportedOp(operator_kind(node))),
     }
 }
 
-fn operator_kind(node: &Node) -> String {
+pub(crate) fn operator_kind(node: &Node) -> String {
     node.to_string()
         .split_whitespace()
         .next()
