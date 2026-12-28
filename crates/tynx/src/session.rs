@@ -289,6 +289,8 @@ impl Session {
 
     /// Load a model from bytes with optional graph simplification.
     pub fn from_bytes_with(data: &[u8], simplify: bool) -> Result<Self> {
+        #[cfg(feature = "guess")]
+        crate::kernels::register_guesses();
         validate_model(data)?;
         let declared_input_names = declared_input_names(data)?;
         let declared_output_names = declared_output_names(data)?;

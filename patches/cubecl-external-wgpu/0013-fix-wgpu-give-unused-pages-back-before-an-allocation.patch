@@ -1,0 +1,163 @@
+From a0f656db04fa57b056da6f982531711508c4fe95 Mon Sep 17 00:00:00 2001
+From: Mika Vatanen <blaind@blaind.net>
+Date: Thu, 24 Dec 2026 15:25:50 +0200
+Subject: [PATCH] fix(wgpu): give unused pages back before an allocation fails
+
+The streams keep the pages of dropped buffers for the next ones of about the
+same size. A run could fill the device with one size, drop everything, and the
+next run failed even for a buffer of 16 bytes, because that needs a page of
+another size, and all memory was in pages that nobody used.
+
+When the device refuses memory, every stream now gives its unused pages back,
+and the allocation gets one more try. That finishes the queued work and waits
+for the device, but only in the case that failed until now. External buffers
+stay registered, because their owners ask for them. While a stream records a
+graph no page may go, so nothing changes there.
+---
+ .../src/memory_management/memory_manage.rs    | 18 ++++++---
+ crates/cubecl-wgpu/src/compute/server.rs      | 39 ++++++++++++++++++-
+ crates/cubecl-wgpu/tests/full_device.rs       | 22 +++++++++++
+ 3 files changed, 71 insertions(+), 8 deletions(-)
+
+diff --git a/crates/cubecl-server/src/memory_management/memory_manage.rs b/crates/cubecl-server/src/memory_management/memory_manage.rs
+index dfab0229..3c7e2b73 100644
+--- a/crates/cubecl-server/src/memory_management/memory_manage.rs
++++ b/crates/cubecl-server/src/memory_management/memory_manage.rs
+@@ -231,25 +231,31 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
+             || "Manual memory cleanup ...".to_string(),
+         );
+ 
+-        self.persistent.cleanup(
++        self.external.cleanup(
+             &mut self.storage,
+             self.alloc_reserve_count,
+             cleanup,
+             failures,
+         );
+ 
+-        // Dedicated buffers never wait for an explicit cleanup: freed is done.
+-        if self.dedicated.reclaim(&mut self.storage, failures) {
+-            self.storage.flush();
+-        }
++        self.cleanup_allocated(cleanup, failures);
++    }
+ 
+-        self.external.cleanup(
++    /// Like [`cleanup`](Self::cleanup), but only of what this memory allocated itself: an owner of
++    /// external storage does not get it back.
++    pub fn cleanup_allocated(&mut self, cleanup: Cleanup, failures: &mut ErrorGraph) {
++        self.persistent.cleanup(
+             &mut self.storage,
+             self.alloc_reserve_count,
+             cleanup,
+             failures,
+         );
+ 
++        // Dedicated buffers never wait for an explicit cleanup: freed is done.
++        if self.dedicated.reclaim(&mut self.storage, failures) {
++            self.storage.flush();
++        }
++
+         self.pools.cleanup(
+             &mut self.storage,
+             self.alloc_reserve_count,
+diff --git a/crates/cubecl-wgpu/src/compute/server.rs b/crates/cubecl-wgpu/src/compute/server.rs
+index c3cecdbb..aaaf96bb 100644
+--- a/crates/cubecl-wgpu/src/compute/server.rs
++++ b/crates/cubecl-wgpu/src/compute/server.rs
+@@ -37,7 +37,8 @@ use cubecl_server::compiler::CompilationRecording;
+ #[cfg(feature = "spirv")]
+ use cubecl_server::compiler::{KernelCacheKey, compilation_store, store_compiled};
+ use cubecl_server::memory_management::{
+-    ExternalRelease, ManagedMemoryHandle, SharedMemoryBindings, StreamMemoryReport,
++    Cleanup, ExternalRelease, ManagedMemoryHandle, PageUpdate, SharedMemoryBindings,
++    StreamMemoryReport,
+     relocation::{RelocatingStreams, RelocationReason},
+ };
+ use cubecl_server::{
+@@ -339,6 +340,29 @@ impl<C: WgpuCompiler> WgpuServer<C> {
+ 
+         Ok((pipeline, compiler_info, io))
+     }
++
++    /// Give the pages that no buffer uses back to the device, and wait until it has them. Returns
++    /// whether there were any.
++    ///
++    /// The streams keep the pages of dropped buffers for the next ones of about the same size, so
++    /// a device can be full with nothing in use. Only for a device that just refused memory: it
++    /// finishes all work first.
++    fn release_unused_pages(&mut self) -> bool {
++        self.scheduler.flush_all();
++        let stream_ids: Vec<_> = self.scheduler.stream_ids().collect();
++        let mut released = false;
++        for stream_id in stream_ids {
++            let (stream, failures) = self.scheduler.stream_and_failures(&stream_id);
++            let before = stream.memory.bytes_allocated();
++            stream.memory.cleanup_allocated(Cleanup::Explicit, failures);
++            released |= stream.memory.bytes_allocated() < before;
++        }
++        // The device frees a buffer once the work that used it is done.
++        if released && let Err(err) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
++            log::warn!("wgpu: waiting for unused memory failed ({err})");
++        }
++        released
++    }
+ }
+ 
+ impl<C: WgpuCompiler> Server for WgpuServer<C> {
+@@ -372,7 +396,18 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
+         relocating.relocate_when_wanted();
+         let (stream, failures) = self.scheduler.stream_and_failures(&stream_id);
+         let update = stream.capturing.page_update();
+-        let reserved = match stream.memory.reserve(size, update, failures) {
++        let mut reserved = stream.memory.reserve(size, update, failures);
++        // Pages of other sizes may hold nothing but what was dropped. While a stream records, no
++        // page may go.
++        if matches!(reserved, Err(IoError::OutOfMemory { .. }))
++            && update == PageUpdate::Allow
++            && self.release_unused_pages()
++        {
++            let (stream, failures) = self.scheduler.stream_and_failures(&stream_id);
++            reserved = stream.memory.reserve(size, update, failures);
++        }
++        let (stream, failures) = self.scheduler.stream_and_failures(&stream_id);
++        let reserved = match reserved {
+             Ok(reserved) => reserved,
+             // The recording now misses whatever this memory was for, and
+             // `end_capture` reports that: the handle stays unbound, and
+diff --git a/crates/cubecl-wgpu/tests/full_device.rs b/crates/cubecl-wgpu/tests/full_device.rs
+index 5aacec45..9be18e46 100644
+--- a/crates/cubecl-wgpu/tests/full_device.rs
++++ b/crates/cubecl-wgpu/tests/full_device.rs
+@@ -343,6 +343,28 @@ fn a_recording_without_memory_for_arguments_fails_alone() {
+     assert_eq!(read.unwrap(), vec![5; 1024]);
+ }
+ 
++/// The pages of a run stay with the runtime for buffers of about the same size, so the next run
++/// may need them back.
++#[test]
++fn a_run_that_filled_the_device_leaves_no_trace() {
++    let small = small_device!(with_limit);
++    let input = small.filled(WORDS, 1);
++    for _ in 0..2 {
++        let kept = small.run(&input);
++        let fitted = small.fitted(&kept);
++        assert!((5..16).contains(&fitted), "{fitted}");
++        drop(kept);
++
++        small.compute(16);
++        small.compute(20 << 20);
++        // Another thread has a stream and pages of its own.
++        std::thread::scope(|scope| {
++            scope.spawn(|| small.compute(24 << 20));
++        });
++    }
++    assert_eq!(*small.errors.lock().unwrap(), Vec::<String>::new());
++}
++
+ /// The results take all memory before the first launch leaves the queue, and that one needs some
+ /// for its arguments.
+ #[test]
+-- 
+2.53.0
+

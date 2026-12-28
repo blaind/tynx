@@ -1471,7 +1471,7 @@ dependencies = [
 [[package]]
 name = "cubecl"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "cubecl-core",
  "cubecl-cpu",
@@ -1489,7 +1489,7 @@ dependencies = [
 [[package]]
 name = "cubecl-common"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "bytemuck",
  "cfg_aliases",
@@ -1513,7 +1513,7 @@ dependencies = [
 [[package]]
 name = "cubecl-core"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -1542,7 +1542,7 @@ dependencies = [
 [[package]]
 name = "cubecl-cpp"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1565,7 +1565,7 @@ dependencies = [
 [[package]]
 name = "cubecl-cpu"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "bytemuck",
  "crossbeam-utils",
@@ -1587,7 +1587,7 @@ dependencies = [
 [[package]]
 name = "cubecl-cuda"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1607,7 +1607,7 @@ dependencies = [
 [[package]]
 name = "cubecl-environment"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "async-channel",
  "backtrace",
@@ -1645,7 +1645,7 @@ dependencies = [
 [[package]]
 name = "cubecl-hip"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1677,7 +1677,7 @@ dependencies = [
 [[package]]
 name = "cubecl-ir"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "bumpalo",
  "cubecl-common",
@@ -1708,7 +1708,7 @@ dependencies = [
 [[package]]
 name = "cubecl-llvm"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "cc",
  "cubecl-core",
@@ -1727,7 +1727,7 @@ dependencies = [
 [[package]]
 name = "cubecl-macros"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "darling 0.24.1",
  "derive-new",
@@ -1744,7 +1744,7 @@ dependencies = [
 [[package]]
 name = "cubecl-macros-internal"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "darling 0.24.1",
  "inflections",
@@ -1756,7 +1756,7 @@ dependencies = [
 [[package]]
 name = "cubecl-metal"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "block2",
  "bytemuck",
@@ -1780,7 +1780,7 @@ dependencies = [
 [[package]]
 name = "cubecl-monitoring"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "cfg_aliases",
  "cubecl-ir",
@@ -1793,7 +1793,7 @@ dependencies = [
 [[package]]
 name = "cubecl-opt"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "cubecl-common",
  "cubecl-core",
@@ -1815,7 +1815,7 @@ dependencies = [
 [[package]]
 name = "cubecl-runtime"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "buildid",
  "bytemuck",
@@ -1845,7 +1845,7 @@ dependencies = [
 [[package]]
 name = "cubecl-server"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "buildid",
  "bytemuck",
@@ -1873,7 +1873,7 @@ dependencies = [
 [[package]]
 name = "cubecl-spirv"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "bitflags",
  "cubecl-common",
@@ -1896,7 +1896,7 @@ dependencies = [
 [[package]]
 name = "cubecl-std"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "cubecl-common",
  "cubecl-core",
@@ -1913,7 +1913,7 @@ dependencies = [
 [[package]]
 name = "cubecl-wgpu"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "ash",
  "bytemuck",
@@ -1946,7 +1946,7 @@ dependencies = [
 [[package]]
 name = "cubecl-zspace"
 version = "0.11.4"
-source = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49"
+source = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587"
 dependencies = [
  "derive-new",
  "serde",
@@ -6481,6 +6481,7 @@ dependencies = [
  "burn-std",
  "cubecl",
  "cubecl-runtime",
+ "cubek-matmul",
  "getrandom 0.4.3",
  "half",
  "log",

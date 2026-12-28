@@ -9,7 +9,7 @@ use serde::Deserialize;
 const CUBECL_VERSION: &str = "0.11.4";
 const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
 /// The CubeCL v0.11.4 fork commit that adds external WGPU buffer registration.
-const CUBECL_SOURCE: &str = "git+https://github.com/blaind/cubecl?rev=c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49#c1d95f8ee11a38e8c27bd8b511b9d14ea03cad49";
+const CUBECL_SOURCE: &str = "git+https://github.com/blaind/cubecl?rev=fcda5e3fae93b460d3b64a7b9d53e064778b4587#fcda5e3fae93b460d3b64a7b9d53e064778b4587";
 
 /// Every crate of the CubeCL workspace in the graph, all patched to the fork commit.
 const CUBECL_CRATES: &[&str] = &[
@@ -53,6 +53,10 @@ const WGPU_CRATES: &[(&str, &str)] = &[
     ("wgpu-naga-bridge", "30.0.1"),
     ("wgpu-types", "30.0.1"),
 ];
+
+/// Tynx rates the matrix kernels of Burn by the type of their key, which a second version of this
+/// crate would not have.
+const KERNEL_CRATE: (&str, &str) = ("cubek-matmul", "0.3.1");
 
 #[derive(Deserialize)]
 struct Lockfile {
@@ -112,6 +116,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
                 "external-wgpu,flex,training,wgpu",
                 "external_wgpu",
                 "--",
+                "kernels::",
                 "--test-threads=1",
             ])?;
             test(&[
@@ -184,7 +189,7 @@ fn verify_lockfile(lockfile: &Lockfile) -> Result<(), String> {
         }
     }
 
-    for (name, version) in WGPU_CRATES {
+    for (name, version) in WGPU_CRATES.iter().chain([&KERNEL_CRATE]) {
         let packages = lockfile
             .package
             .iter()
@@ -298,7 +303,8 @@ mod tests {
             version: "7.14.6085002".to_string(),
             source: Some(CRATES_IO_SOURCE.to_string()),
         }));
-        package.extend(WGPU_CRATES.iter().map(|(name, version)| Package {
+        let released = WGPU_CRATES.iter().chain([&KERNEL_CRATE]);
+        package.extend(released.map(|(name, version)| Package {
             name: (*name).to_string(),
             version: (*version).to_string(),
             source: Some(CRATES_IO_SOURCE.to_string()),
@@ -352,6 +358,20 @@ mod tests {
         let error = verify_lockfile(&lockfile).unwrap_err();
 
         assert!(error.contains("expected one wgpu package identity, found 2"));
+    }
+
+    #[test]
+    fn rejects_a_second_version_of_the_matrix_kernels() {
+        let mut lockfile = valid_lockfile();
+        lockfile.package.push(Package {
+            name: "cubek-matmul".to_string(),
+            version: "0.4.0".to_string(),
+            source: Some(CRATES_IO_SOURCE.to_string()),
+        });
+
+        let error = verify_lockfile(&lockfile).unwrap_err();
+
+        assert!(error.contains("expected one cubek-matmul package identity, found 2"));
     }
 
     #[test]

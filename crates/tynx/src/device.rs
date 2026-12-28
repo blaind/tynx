@@ -6,7 +6,7 @@ use burn::tensor::DType;
 
 use crate::error::{Result, TynxError};
 #[cfg(all(feature = "external-wgpu", feature = "wgpu"))]
-use crate::external_wgpu::engine_device_supports;
+use crate::external_wgpu::engine_features;
 
 static LAST_DEVICE_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
@@ -83,6 +83,7 @@ mod probe {
     static CONFIGURED: OnceLock<()> = OnceLock::new();
     static DEFAULT_DEVICE_USABLE: OnceLock<bool> = OnceLock::new();
     static DEFAULT_BUFFER_SIZE_LIMIT: OnceLock<u64> = OnceLock::new();
+    static DEFAULT_HAS_SUBGROUPS: OnceLock<bool> = OnceLock::new();
     #[cfg(all(test, feature = "vulkan"))]
     static CONFIGURED_SETUP: OnceLock<burn::backend::wgpu::WgpuSetup> = OnceLock::new();
 
@@ -126,6 +127,8 @@ mod probe {
                 .max_buffer_size
                 .min(limits.max_storage_buffer_binding_size);
             let _ = DEFAULT_BUFFER_SIZE_LIMIT.set(buffer_size_limit);
+            let features = setup.device.features();
+            let _ = DEFAULT_HAS_SUBGROUPS.set(features.contains(wgpu::Features::SUBGROUP));
 
             setup.device.on_uncaptured_error(Arc::new(|error| {
                 record_device_error(error.to_string());
@@ -139,6 +142,11 @@ mod probe {
 
     pub(super) fn default_device_configured() -> bool {
         CONFIGURED.get().is_some()
+    }
+
+    /// Whether that is known.
+    pub(super) fn default_device_lacks_subgroups() -> bool {
+        DEFAULT_HAS_SUBGROUPS.get() == Some(&false)
     }
 
     pub(super) fn default_buffer_size_limit() -> Option<u64> {
@@ -182,6 +190,8 @@ mod probe {
 /// containers, CI). This asks wgpu for the same adapter once per process and falls back to the
 /// Flex CPU device with a warning instead of crashing.
 pub fn default_device() -> burn::tensor::Device {
+    #[cfg(feature = "guess")]
+    crate::kernels::register_guesses();
     #[cfg(all(
         any(feature = "wgpu", feature = "vulkan"),
         feature = "flex",
@@ -203,10 +213,34 @@ pub fn default_device() -> burn::tensor::Device {
 /// only use what the engine enabled on its device.
 pub fn supports_dtype(device: &burn::tensor::Device, dtype: DType) -> bool {
     #[cfg(all(feature = "external-wgpu", feature = "wgpu"))]
-    if let Some(supported) = engine_device_supports(device, dtype) {
-        return supported;
+    if dtype == DType::F16
+        && let Some(features) = engine_features(device)
+    {
+        return features.f16;
     }
     device.supports_dtype(dtype)
+}
+
+/// Whether Burn adds up all values of a result on one thread of `device`.
+///
+/// Its better kernels for a sum need subgroups, and in a browser it does not take them.
+pub(crate) fn sums_on_one_thread(device: &burn::tensor::Device) -> bool {
+    if cfg!(target_family = "wasm") {
+        return !is_host(device);
+    }
+    #[cfg(all(feature = "external-wgpu", feature = "wgpu"))]
+    if let Some(features) = engine_features(device) {
+        return !features.subgroups;
+    }
+    #[cfg(all(
+        any(feature = "wgpu", feature = "vulkan"),
+        feature = "flex",
+        not(target_family = "wasm")
+    ))]
+    if probe::default_device_lacks_subgroups() {
+        return device.clone().inner() == burn::tensor::Device::default();
+    }
+    false
 }
 
 /// The device whose tensors live in host memory, so that reading one waits for nothing.

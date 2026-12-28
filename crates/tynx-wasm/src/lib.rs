@@ -1,5 +1,8 @@
 //! WebAssembly bindings for Tynx.
 
+#[cfg(target_family = "wasm")]
+mod constructors;
+
 #[cfg(all(feature = "webgpu", target_family = "wasm"))]
 use std::sync::OnceLock;
 
@@ -13,10 +16,12 @@ use tynx_core::{
 };
 use wasm_bindgen::prelude::*;
 
-/// Install a panic hook that reports Rust panics in the browser console.
+/// Install a panic hook that reports Rust panics in the browser console, and prepare the module.
 #[wasm_bindgen(start)]
 pub fn start() {
     console_error_panic_hook::set_once();
+    #[cfg(target_family = "wasm")]
+    constructors::run();
 }
 
 /// The element types that JavaScript can pass, by the names that `Tensor.type` uses.

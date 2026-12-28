@@ -15,6 +15,8 @@ burn-ir = { version = "0.22.1", optional = true, default-features = false }
 burn-std = { version = "0.22.1", default-features = false }
 cubecl = { version = "0.11.4", optional = true, default-features = false }
 cubecl-runtime = { version = "0.11.4", optional = true, default-features = false }
+# The release that Burn resolves: its matrix products are recognized by the type of their key.
+cubek-matmul = { version = "=0.3.1", optional = true, default-features = false }
 log = "0.4"
 # onnx-ir 0.22.0 is burn-onnx 96660512a3fa72cf21c4a77226659b37e95d9f64; tests/conformance.json
 # pins its corpus to the same revision.
@@ -31,11 +33,14 @@ wgpu = { version = "=30.0.1", optional = true, default-features = false }
 default = ["flex", "multithread", "simd"]
 external-wgpu = ["dep:burn-fusion", "dep:burn-ir", "dep:cubecl", "dep:cubecl-runtime"]
 flex = ["burn/flex"]
+# Better guesses for kernels that are not measured. A crate that brings in `burn/wgpu` by itself
+# enables it.
+guess = ["dep:cubecl-runtime", "dep:cubek-matmul"]
 multithread = ["burn/rayon"]
 simd = ["burn/simd"]
 training = ["burn/autodiff"]
-vulkan = ["burn/vulkan", "burn/autotune", "burn/fusion", "flex", "cubecl?/wgpu-spirv", "dep:wgpu", "dep:pollster"]
-wgpu = ["burn/wgpu", "burn/autotune", "burn/fusion", "flex", "cubecl?/wgpu", "dep:wgpu", "dep:pollster"]
+vulkan = ["burn/vulkan", "burn/autotune", "burn/fusion", "flex", "cubecl?/wgpu-spirv", "guess", "dep:wgpu", "dep:pollster"]
+wgpu = ["burn/wgpu", "burn/autotune", "burn/fusion", "flex", "cubecl?/wgpu", "guess", "dep:wgpu", "dep:pollster"]
 x86-v4 = ["burn/x86-v4"]
 
 [target.'cfg(target_family = "wasm")'.dependencies]

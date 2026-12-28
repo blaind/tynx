@@ -8,7 +8,10 @@ mod external_wgpu;
 mod host;
 mod initializer;
 mod interpreter;
+#[cfg(feature = "guess")]
+mod kernels;
 mod session;
+mod sums;
 mod tensor;
 mod value;
 mod workspace;

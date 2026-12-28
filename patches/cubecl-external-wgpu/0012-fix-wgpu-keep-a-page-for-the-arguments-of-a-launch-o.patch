@@ -1,0 +1,427 @@
+From 5ed9fa82a86caf3be01b521b5f0e78595fed0883 Mon Sep 17 00:00:00 2001
+From: Mika Vatanen <blaind@blaind.net>
+Date: Thu, 24 Dec 2026 15:25:50 +0200
+Subject: [PATCH] fix(wgpu): keep a page for the arguments of a launch on a
+ full device
+
+A launch is queued before its uniforms are allocated. When that failed, the
+launch could only be skipped, and because its outputs would have passed for
+results, it poisoned the device. A run that keeps many tensors gets there as
+soon as they fill the device, and then the program got no result any more, not
+even after it had dropped them all.
+
+The device now comes with one page of 64 KiB for this case. A launch without
+memory for its uniforms puts them there and is submitted at once, so the page
+is free for the next launch. All streams run on the thread of the server, so
+they share it. It costs nothing while there is memory. A browser reports a
+failed allocation too late to use the page, so it gets none.
+
+A recorded launch reads its uniforms at every replay and cannot use the page.
+Its capture fails now, as for any other failure in the window, and not the
+device. Only a launch with more than 64 KiB of uniforms still poisons it.
+---
+ crates/cubecl-wgpu/src/compute/mem_manager.rs |  95 ++++++++++++++--
+ crates/cubecl-wgpu/src/compute/schedule.rs    |   7 ++
+ crates/cubecl-wgpu/src/compute/stream.rs      |  43 ++++++--
+ crates/cubecl-wgpu/tests/full_device.rs       | 101 +++++++++++++++++-
+ 4 files changed, 225 insertions(+), 21 deletions(-)
+
+diff --git a/crates/cubecl-wgpu/src/compute/mem_manager.rs b/crates/cubecl-wgpu/src/compute/mem_manager.rs
+index 4051be0b..fe81f288 100644
+--- a/crates/cubecl-wgpu/src/compute/mem_manager.rs
++++ b/crates/cubecl-wgpu/src/compute/mem_manager.rs
+@@ -46,6 +46,91 @@ pub(crate) fn main_memory(
+     )
+ }
+ 
++fn uniform_storage(
++    device: &wgpu::Device,
++    properties: &MemoryDeviceProperties,
++    use_vulkan_compiler: bool,
++) -> WgpuStorage {
++    // TODO: In the future this should not need STORAGE, if cube writes out all
++    // uniforms as having <uniform> usage.
++    WgpuStorage::new(
++        properties.alignment as usize,
++        device.clone(),
++        BufferUsages::UNIFORM | BufferUsages::STORAGE | BufferUsages::COPY_DST,
++        use_vulkan_compiler,
++    )
++}
++
++/// Room for the uniforms of one launch, set aside for when the device has none.
++///
++/// A launch is queued before its uniforms are allocated. If that failed, it could only be
++/// skipped, and its outputs would pass for results. A run that fills the device with tensors
++/// gets there easily, so the room for one launch is allocated with the device.
++///
++/// Every stream has the same page. They all run on the server's thread, and a launch that used
++/// the page is submitted before the next one writes to it.
++#[derive(Debug, Clone)]
++pub(crate) struct SpareUniforms {
++    page: Option<WgpuResource>,
++    alignment: u64,
++    used: u64,
++}
++
++impl SpareUniforms {
++    /// Uniforms are shapes, strides and scalars, so this is far more than a launch needs.
++    const SIZE: u64 = 64 << 10;
++
++    pub(crate) fn new(
++        device: &wgpu::Device,
++        properties: &MemoryDeviceProperties,
++        use_vulkan_compiler: bool,
++    ) -> Self {
++        // A browser reports a failed allocation too late to use the page.
++        let page = if cfg!(target_family = "wasm") {
++            None
++        } else {
++            let mut storage = uniform_storage(device, properties, use_vulkan_compiler);
++            let page = storage
++                .alloc(Self::SIZE)
++                .and_then(|handle| storage.get(&handle));
++            page.inspect_err(|err| log::warn!("[cubecl-wgpu] no spare page for uniforms: {err}"))
++                .ok()
++        };
++        Self {
++            page,
++            alignment: properties.alignment,
++            used: 0,
++        }
++    }
++
++    /// Room for `size` bytes beside what the launch took before, or `None` if there is none.
++    pub(crate) fn take(&mut self, size: u64) -> Option<WgpuResource> {
++        let page = self.page.as_ref()?;
++        let offset = self.used;
++        let end = offset
++            .checked_add(size)?
++            .checked_next_multiple_of(self.alignment)?;
++        if end > page.size {
++            return None;
++        }
++        self.used = end;
++        Some(WgpuResource {
++            offset,
++            size,
++            ..page.clone()
++        })
++    }
++
++    pub(crate) fn is_used(&self) -> bool {
++        self.used > 0
++    }
++
++    /// The launch that used the page was submitted.
++    pub(crate) fn release(&mut self) {
++        self.used = 0;
++    }
++}
++
+ /// The memories a stream keeps for itself: staging buffers its reads map, and
+ /// the uniform buffers its launches read their info from.
+ ///
+@@ -90,16 +175,8 @@ impl AuxiliaryMemory {
+             MemoryManagementOptions::new(STAGING).mode(MemoryAllocationMode::Auto),
+         );
+ 
+-        // TODO: In the future this should not need STORAGE, if cube writes out all
+-        // uniforms as having <uniform> usage.
+         let uniforms = MemoryManagement::from_configuration(
+-            WgpuStorage::new(
+-                properties.alignment as usize,
+-                device.clone(),
+-                BufferUsages::UNIFORM | BufferUsages::STORAGE | BufferUsages::COPY_DST,
+-                use_vulkan_compiler,
+-            )
+-            .with_limit(limit),
++            uniform_storage(device, properties, use_vulkan_compiler).with_limit(limit),
+             properties,
+             MemoryConfiguration::ExclusivePages,
+             logger,
+diff --git a/crates/cubecl-wgpu/src/compute/schedule.rs b/crates/cubecl-wgpu/src/compute/schedule.rs
+index 5e246275..0ba1ecec 100644
+--- a/crates/cubecl-wgpu/src/compute/schedule.rs
++++ b/crates/cubecl-wgpu/src/compute/schedule.rs
+@@ -2,6 +2,7 @@ use crate::compute::device_poison::PoisonWatch;
+ use crate::{
+     CompilerInfo, ParamsTransfer, WgpuResource,
+     compute::storage::MemoryLimit,
++    mem_manager::SpareUniforms,
+     stream::WgpuStream,
+     timings::{TimestampQuerySetBudget, TimestampSampling},
+ };
+@@ -101,6 +102,8 @@ pub struct WgpuStreamFactory {
+     captures: DeviceCaptures,
+     /// Whether the device is poisoned, shared by every stream the factory creates.
+     poison: PoisonWatch,
++    /// The device's room for uniforms when it has no other, which every stream may use.
++    spare: SpareUniforms,
+     /// The queue's writes waiting on a submit, shared by every stream the factory creates where
+     /// buffers are mapped. Elsewhere each stream counts its own.
+     pending_write_count: Option<Arc<AtomicUsize>>,
+@@ -127,6 +130,7 @@ impl StreamFactory for WgpuStreamFactory {
+             self.use_vulkan_compiler,
+             &self.captures,
+             self.poison.clone(),
++            self.spare.clone(),
+             self.pending_write_count.clone().unwrap_or_default(),
+         ))
+     }
+@@ -165,6 +169,8 @@ impl ScheduledWgpuBackend {
+             && device.adapter_info().device_type == wgpu::DeviceType::IntegratedGpu)
+             .then(Arc::default);
+ 
++        let spare = SpareUniforms::new(&device, &memory_properties, use_vulkan_compiler);
++
+         Self {
+             factory: WgpuStreamFactory {
+                 device,
+@@ -181,6 +187,7 @@ impl ScheduledWgpuBackend {
+                 use_vulkan_compiler,
+                 captures,
+                 poison,
++                spare,
+                 pending_write_count,
+             },
+         }
+diff --git a/crates/cubecl-wgpu/src/compute/stream.rs b/crates/cubecl-wgpu/src/compute/stream.rs
+index fdbf38d0..a7ae2a29 100644
+--- a/crates/cubecl-wgpu/src/compute/stream.rs
++++ b/crates/cubecl-wgpu/src/compute/stream.rs
+@@ -1,6 +1,6 @@
+ use super::{
+     graph::{GraphRecording, ReplayDispatch, ReplayTask, WgpuGraph},
+-    mem_manager::{self, AuxiliaryMemory},
++    mem_manager::{self, AuxiliaryMemory, SpareUniforms},
+     poll::WgpuPoll,
+     timings::{QueryProfiler, TimestampQuerySetBudget, TimestampSampling},
+ };
+@@ -86,6 +86,8 @@ pub struct WgpuStream {
+     pub memory: MemoryManagement<WgpuStorage>,
+     /// The memories the stream keeps for its own reads and launches.
+     pub auxiliary: AuxiliaryMemory,
++    /// Where a launch puts its uniforms if the device has no memory for them.
++    spare: SpareUniforms,
+     pub device: wgpu::Device,
+     /// Whether the device is poisoned, shared with every other stream on the device.
+     poison: PoisonWatch,
+@@ -196,6 +198,7 @@ impl WgpuStream {
+         use_vulkan_compiler: bool,
+         captures: &DeviceCaptures,
+         poison: PoisonWatch,
++        spare: SpareUniforms,
+         pending_write_count: Arc<AtomicUsize>,
+     ) -> Self {
+         let timings = match timing_method {
+@@ -235,6 +238,7 @@ impl WgpuStream {
+         Self {
+             memory,
+             auxiliary,
++            spare,
+             compute_pass: None,
+             timings,
+             encoder: {
+@@ -386,6 +390,10 @@ impl WgpuStream {
+                     .bindings
+                     .append(&mut shared_inputs.bindings);
+                 self.register_pipeline(pipeline, &resources, &custom_handles, addresses, &count);
++                if self.spare.is_used() {
++                    self.submit();
++                    self.spare.release();
++                }
+             }
+         }
+     }
+@@ -718,12 +726,16 @@ impl WgpuStream {
+         })
+     }
+ 
+-    /// Skip a launch that found no memory for its arguments.
++    /// Skip a launch that found no memory for its arguments, not even in the spare page.
+     ///
+-    /// Its scope closed when it was queued, so its outputs cannot carry the failure any more. So
+-    /// nothing may pass for a result from here on. A page of uniforms is small, and a device
+-    /// without memory for one is about to be lost: wgpu gives it up when a queue write finds none.
++    /// A recording then does not seal, and what its launches write carries the failure. Otherwise
++    /// the scope of the launch closed when it was queued, so its outputs cannot carry it any more,
++    /// and nothing may pass for a result from here on.
+     fn lose_launch(&mut self, err: IoError) {
++        if self.capturing.is_recording() {
++            self.capturing.fail(err.into());
++            return;
++        }
+         log::error!("[cubecl-wgpu] a launch was lost, because it got no arguments: {err}");
+         self.poison.poison(format!(
+             "a launch was lost, because it got no arguments: {err}"
+@@ -731,7 +743,10 @@ impl WgpuStream {
+     }
+ 
+     pub(crate) fn create_uniform(&mut self, data: &[u8]) -> Result<WgpuResource, IoError> {
+-        let (handle, resource) = self.auxiliary.reserve_uniform(data.len() as u64)?;
++        let (handle, resource) = match self.auxiliary.reserve_uniform(data.len() as u64) {
++            Ok(reserved) => reserved,
++            Err(err) => return self.spare_uniform(data, err),
++        };
+         // A uniform created inside a recording window (e.g. a Vulkan address
+         // buffer) is referenced by the recorded task on every replay, so it is
+         // pinned to the recording instead of released on the next flush.
+@@ -758,12 +773,26 @@ impl WgpuStream {
+         if let Some((_handle, resource)) = self.info_cache.get(&words) {
+             return Ok(resource);
+         }
+-        let (handle, resource) = self.auxiliary.reserve_uniform(size as u64)?;
++        let (handle, resource) = match self.auxiliary.reserve_uniform(size as u64) {
++            Ok(reserved) => reserved,
++            Err(err) => return self.spare_uniform(bytemuck::cast_slice(&words), err),
++        };
+         self.write_to_buffer(&resource, bytemuck::cast_slice(&words));
+         self.info_cache.insert(words, (handle, resource.clone()));
+         Ok(resource)
+     }
+ 
++    /// Stage a uniform in the spare page, or return the `err` of the reservation before it.
++    fn spare_uniform(&mut self, data: &[u8], err: IoError) -> Result<WgpuResource, IoError> {
++        // A recorded launch reads its uniforms again at every replay, and the page changes.
++        if self.capturing.is_recording() {
++            return Err(err);
++        }
++        let resource = self.spare.take(data.len() as u64).ok_or(err)?;
++        self.write_to_buffer(&resource, data);
++        Ok(resource)
++    }
++
+     /// Copies into a mapped buffer, skipping staging. Returns `false` to fall back to the queue.
+     ///
+     /// Not ordered by the queue, so call it only after a submit, never for uniforms.
+diff --git a/crates/cubecl-wgpu/tests/full_device.rs b/crates/cubecl-wgpu/tests/full_device.rs
+index 4d297f14..5aacec45 100644
+--- a/crates/cubecl-wgpu/tests/full_device.rs
++++ b/crates/cubecl-wgpu/tests/full_device.rs
+@@ -158,6 +158,43 @@ impl SmallDevice {
+         );
+     }
+ 
++    /// Many launches after each other, as in a run of a model, with results of `RESULT` bytes that
++    /// are all kept. Reads nothing.
++    fn run(&self, input: &Handle) -> Vec<Handle> {
++        let launch = |step| {
++            let output = self.client.empty(RESULT);
++            self.launch_add(input, &output, step);
++            output
++        };
++        (0..100).map(launch).collect()
++    }
++
++    /// How many results of a run with an `input` of ones are right. The others have to fail.
++    fn fitted(&self, results: &[Handle]) -> usize {
++        let is_right = |(step, result): (u32, &Handle)| match self.client.read_one(result.clone()) {
++            Ok(bytes) => {
++                assert!(u32::from_bytes(&bytes).iter().all(|&it| it == step + 1));
++                true
++            }
++            Err(err) => {
++                assert!(err.to_string().contains("out of device memory"), "{err}");
++                assert!(!err.is_device_poisoned(), "{err}");
++                false
++            }
++        };
++        (0..).zip(results).filter(|&it| is_right(it)).count()
++    }
++
++    /// Compute with two buffers of `bytes`.
++    fn compute(&self, bytes: usize) {
++        let input = self.filled(bytes / 4, 7);
++        let output = self.client.empty(bytes);
++        self.launch_add(&input, &output, 1);
++        let [read, awaited, ..] = self.take(&output);
++        assert_eq!(read.unwrap(), vec![8; bytes / 4]);
++        assert_eq!(awaited.unwrap(), vec![8; bytes / 4]);
++    }
++
+     fn plus_one(&self, input: &Handle) -> Handle {
+         let output = self.client.empty(RESULT);
+         self.launch_add(input, &output, 1);
+@@ -256,19 +293,73 @@ fn a_runtime_takes_no_more_than_its_limit() {
+ 
+ /// Every launch needs a little memory for its arguments as well.
+ #[test]
+-fn nothing_passes_for_a_result_after_a_lost_launch() {
++fn a_full_device_still_has_room_for_the_arguments_of_a_launch() {
+     let small = small_device!(with_limit);
+     let input = small.filled(1024, 0);
+     let output = small.filled(1024, u32::MAX);
++    let other = small.filled(1024, u32::MAX);
+     small.client.flush().unwrap();
+     let _taken = small.fill();
+ 
+-    // The first launch of all, so there is no page for arguments yet.
++    // The first launches of all, so there is no page for arguments yet. Each has its own amount,
++    // so one that read the arguments of another would show.
++    let mut last = &input;
++    for amount in 1..=100 {
++        let next = if amount % 2 == 0 { &output } else { &other };
++        small.launch_add(last, next, amount);
++        last = next;
++    }
++
++    let [read, awaited, resource, checked] = small.take(last);
++    assert_eq!(read.unwrap(), vec![5050; 1024]);
++    assert_eq!(awaited.unwrap(), vec![5050; 1024]);
++    assert!(resource.is_ok());
++    assert!(checked.is_ok());
++    assert_eq!(*small.errors.lock().unwrap(), Vec::<String>::new());
++}
++
++/// A recorded launch reads its arguments at every replay, so they need memory of their own.
++#[test]
++fn a_recording_without_memory_for_arguments_fails_alone() {
++    let small = small_device!(with_limit);
++    let input = small.filled(1024, 0);
++    let output = small.filled(1024, 1);
++    small.client.graph_prepare().unwrap();
+     small.launch_add(&input, &output, 1);
++    assert!(small.client.read_one(output.clone()).is_ok());
++    let _taken = small.fill();
+ 
+-    for way_out in small.take(&output) {
+-        let err = way_out.expect_err("this was never computed");
+-        assert!(err.to_string().contains("a launch was lost"), "{err}");
++    small.client.start_capture().unwrap();
++    for amount in 0..100 {
++        small.launch_add(&input, &output, amount);
+     }
++    let err = small.client.stop_capture().err();
++    let err = err.expect("a launch is missing").to_string();
++    assert!(err.contains("out of device memory"), "{err}");
++    assert!(small.client.read_one(output.clone()).is_err());
++
++    small.launch_add(&input, &output, 5);
++    let [read, ..] = small.take(&output);
++    assert_eq!(read.unwrap(), vec![5; 1024]);
++}
++
++/// The results take all memory before the first launch leaves the queue, and that one needs some
++/// for its arguments.
++#[test]
++fn a_run_that_left_no_memory_for_arguments_has_right_results() {
++    let small = small_device!(with_limit);
++    let input = small.filled(WORDS, 1);
++    small.client.flush().unwrap();
++    let mut taken = small.fill();
++    let room = 8 * RESULT;
++    taken.drain(..room >> 20);
++
++    let run = |()| small.run(&input);
++    let kept = small.client.memory_dedicated_allocation((), run);
++    assert_eq!(small.fitted(&kept), 8);
++    drop((kept, taken));
++
++    small.compute(16);
++    small.compute(20 << 20);
+     assert_eq!(*small.errors.lock().unwrap(), Vec::<String>::new());
+ }
+-- 
+2.53.0
+

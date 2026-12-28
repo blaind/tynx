@@ -1,0 +1,386 @@
+From 095f1b51222dc0d97154ef9a5b9271d71b91d12d Mon Sep 17 00:00:00 2001
+From: Mika Vatanen <blaind@blaind.net>
+Date: Thu, 24 Dec 2026 18:36:18 +0200
+Subject: [PATCH] perf(tune): guess the most special kernel instead of the
+ fallback
+
+Work on an untuned stream took the first tunable of the plan. A set begins with
+its fallback, which works for every input and is the slowest. For a sum it is
+also the least exact one: it adds up all values on one thread, so 100 million
+ones gave 67108864, and random numbers were off by 2e-5.
+
+The guess now follows the priorities within each group, not only the order of
+the groups. Between equals the last tunable that accepts is taken, because the
+ones that are made for some inputs follow those that work for all. The pick is
+remembered for each key, so the tunables that decline are asked only once.
+
+On an RTX 5090 a run of MobileNetV2 takes 1.4 ms instead of 3.8, which is as fast
+as with tuning, and the sum of 100 million numbers 0.4 ms instead of a second.
+The first run gets longer, because the better kernels are made for one size each:
+MobileNetV2 compiles 20 kernels instead of 10.
+---
+ crates/cubecl-runtime/src/tune/base.rs        |  18 ++-
+ crates/cubecl-runtime/src/tune/operation.rs   | 103 ++++++++++++++++--
+ crates/cubecl-runtime/src/tune/patience.rs    |   1 +
+ .../cubecl-server/tests/integration_test.rs   |  70 +++++++++---
+ crates/cubecl-wgpu/tests/no_subgroups.rs      |   2 +-
+ 5 files changed, 165 insertions(+), 29 deletions(-)
+
+diff --git a/crates/cubecl-runtime/src/tune/base.rs b/crates/cubecl-runtime/src/tune/base.rs
+index 144e05b4..681f8dc6 100644
+--- a/crates/cubecl-runtime/src/tune/base.rs
++++ b/crates/cubecl-runtime/src/tune/base.rs
+@@ -262,6 +262,8 @@ pub(crate) struct Batch {
+ pub(crate) struct BatchEntry {
+     pub(crate) index: usize,
+     pub(crate) groups: Vec<GroupId>,
++    /// The priority within the group that brought it in first. `None` without a group.
++    pub(crate) priority: Option<i8>,
+ }
+ 
+ impl Batch {
+@@ -292,6 +294,7 @@ impl Batch {
+             None => self.entries.push(BatchEntry {
+                 index: planned.index,
+                 groups: vec![planned.group],
++                priority: Some(planned.priority),
+             }),
+         }
+     }
+@@ -300,6 +303,7 @@ impl Batch {
+         self.entries.push(BatchEntry {
+             index,
+             groups: Vec::new(),
++            priority: None,
+         });
+     }
+ }
+@@ -1002,19 +1006,20 @@ mod tests {
+         let key = FakeAutotuneKey;
+         let mut plan = TunePlan::new(&key, &[tunable0, tunable1, tunable2, tunable3, tunable4]);
+         let batch = plan.next();
+-        let entry = |index, groups: &[GroupId]| BatchEntry {
++        let entry = |index, groups: &[GroupId], priority| BatchEntry {
+             index,
+             groups: groups.to_vec(),
++            priority,
+         };
+ 
+         assert_eq!(
+             batch.entries,
+             vec![
+-                entry(1, &[ordered.id]),
+-                entry(2, &[cutoff.id]),
+-                entry(4, &[cutoff.id, ordered.id]),
+-                entry(3, &[ordered.id]),
+-                entry(0, &[]),
++                entry(1, &[ordered.id], Some(2)),
++                entry(2, &[cutoff.id], Some(2)),
++                entry(4, &[cutoff.id, ordered.id], Some(2)),
++                entry(3, &[ordered.id], Some(1)),
++                entry(0, &[], None),
+             ]
+         );
+         assert_eq!(batch.patience, HashMap::from_iter([(ordered.id, patience)]));
+@@ -1039,6 +1044,7 @@ mod tests {
+             vec![BatchEntry {
+                 index: 0,
+                 groups: vec![ordered.id],
++                priority: Some(2),
+             }]
+         );
+     }
+diff --git a/crates/cubecl-runtime/src/tune/operation.rs b/crates/cubecl-runtime/src/tune/operation.rs
+index 7e4bbf9f..3b4831bd 100644
+--- a/crates/cubecl-runtime/src/tune/operation.rs
++++ b/crates/cubecl-runtime/src/tune/operation.rs
+@@ -2,9 +2,11 @@ use alloc::boxed::Box;
+ use alloc::string::String;
+ use alloc::sync::Arc;
+ use alloc::vec::Vec;
++use core::cmp::Reverse;
+ use core::fmt::{Debug, Display};
+ use core::hash::Hash;
+ use cubecl_common::hash::StableHasher;
++use cubecl_environment::{collections::HashMap, sync::RwLock};
+ use cubecl_ir::features::Plane;
+ 
+ use alloc::format;
+@@ -54,6 +56,8 @@ pub struct TunableSet<K: AutotuneKey, F: TuneInputs, Output: 'static, Id = ()> {
+     bounds_gen: Option<Arc<dyn BoundsGenerator<K, F> + Send + Sync>>,
+     eviction: Option<Arc<dyn Eviction<K, F> + Send + Sync>>,
+     short_circuit: bool,
++    /// What [`best_guess`](Self::best_guess) picked for each key.
++    guesses: RwLock<HashMap<K, usize>>,
+ }
+ 
+ impl<K: AutotuneKey, F: TuneInputs, Output: 'static, Id> TunableSet<K, F, Output, Id> {
+@@ -66,6 +70,7 @@ impl<K: AutotuneKey, F: TuneInputs, Output: 'static, Id> TunableSet<K, F, Output
+             bounds_gen: None,
+             eviction: None,
+             short_circuit: true,
++            guesses: RwLock::new(HashMap::new()),
+         }
+     }
+ 
+@@ -133,21 +138,23 @@ impl<K: AutotuneKey, F: TuneInputs, Output: 'static, Id> TunableSet<K, F, Output
+ 
+     /// Run the most promising tunable that accepts these inputs, without a measurement.
+     ///
+-    /// The groups state for each key which tunables are worth a try, so their plan is the best
+-    /// guess there is. The others follow in order, because the first one always works.
++    /// The pick for a key is remembered, because asking the ones that decline costs time in every
++    /// call. Another one follows only if inputs with the same key are declined.
+     pub(crate) fn best_guess<'a>(&self, client: &Client, key: &K, inputs: F::At<'a>) -> Output
+     where
+         F::At<'a>: Clone,
+     {
+-        let mut plan = self.plan(key);
+-        let planned = core::iter::from_fn(|| {
+-            let batch = plan.next();
+-            (!batch.is_empty()).then(|| batch.indices())
+-        });
++        let known = self.guesses.read().get(key).copied();
++        if let Some(index) = known
++            && let Ok(output) = self.fastest(index).execute(inputs.clone())
++        {
++            return output;
++        }
++
+         // Without planes some tunables accept inputs for a kernel that does not compile. Only
+         // then this looks for them, because it waits for the compiler.
+         let has_planes = client.features().plane.contains(Plane::Ops);
+-        for index in planned.flatten().chain(0..self.len()) {
++        for index in self.guess_order(key) {
+             let refused = (!has_planes).then(|| client.refused_kernels());
+             let Ok(output) = self.fastest(index).execute(inputs.clone()) else {
+                 continue;
+@@ -157,11 +164,37 @@ impl<K: AutotuneKey, F: TuneInputs, Output: 'static, Id> TunableSet<K, F, Output
+             {
+                 continue;
+             }
++            self.guesses.write().insert(key.clone(), index);
+             return output;
+         }
+         panic!("All autotune operations failed, no viable operation found.")
+     }
+ 
++    /// Every tunable, the most promising one for `key` first.
++    ///
++    /// The groups state which tunables are worth a try for a key and how much, so that comes
++    /// first. What is left is the order of the set, and it is read from its end: a set begins with
++    /// what works for every input, which is the fallback, and goes on to what is made for some
++    /// inputs and declines the others. So the last one that accepts is the most special one.
++    fn guess_order(&self, key: &K) -> Vec<usize> {
++        let mut plan = self.plan(key);
++        let batches = core::iter::from_fn(|| {
++            let batch = plan.next();
++            (!batch.is_empty()).then_some(batch.entries)
++        });
++        let mut order: Vec<usize> = batches
++            .flat_map(|mut entries| {
++                // Without a group a tunable states nothing, so it trails its batch.
++                entries.sort_by_key(|entry| Reverse((entry.priority, entry.index)));
++                entries.into_iter().map(|entry| entry.index)
++            })
++            .collect();
++        // What the groups rule out is still better than nothing.
++        let ruled_out: Vec<usize> = (0..self.len()).filter(|it| !order.contains(it)).collect();
++        order.extend(ruled_out);
++        order
++    }
++
+     /// What the tunable at `index` is [identified](Tunable::identified) by. The index is one
+     /// the tuner stored for this set, so it panics out of range as [`fastest`](Self::fastest)
+     /// does.
+@@ -228,3 +261,57 @@ pub trait AutotuneKey:
+ }
+ 
+ impl AutotuneKey for String {}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::tune::{OrderedSettings, TuneGroup};
++
++    fn order(tunables: Vec<Tunable<String, (), ()>>) -> Vec<usize> {
++        let set =
++            TunableSet::<String, (), ()>::new(|_: &()| String::new(), |_: &String, _: &()| ());
++        let set = tunables.into_iter().fold(set, TunableSet::with);
++        set.guess_order(&String::new())
++    }
++
++    fn tunable() -> Tunable<String, (), ()> {
++        Tunable::new("fake", |()| Ok::<(), String>(()))
++    }
++
++    /// A set without groups begins with its fallback.
++    #[test]
++    fn a_guess_without_groups_starts_at_the_end() {
++        assert_eq!(
++            order(alloc::vec![tunable(), tunable(), tunable()]),
++            [2, 1, 0]
++        );
++    }
++
++    #[test]
++    fn a_guess_follows_the_groups_first() {
++        let likely = TuneGroup::new("likely", |_: &String| 2);
++        let unlikely = TuneGroup::new("unlikely", |_: &String| 1);
++        let tunables = alloc::vec![
++            tunable(),
++            tunable().group(&likely, |_| 3),
++            tunable().group(&likely, |_| 3),
++            tunable().group(&likely, |_| 1),
++            tunable().group(&unlikely, |_| 9),
++            tunable().group(&likely, |_| -1),
++        ];
++        assert_eq!(order(tunables), [2, 1, 0, 3, 4, 5]);
++    }
++
++    /// The members of an ordered group are all in one batch, and the best one is not the last.
++    #[test]
++    fn a_guess_follows_the_priorities_of_an_ordered_group() {
++        let ordered = TuneGroup::ordered("ordered", |_: &String| 1, OrderedSettings::default());
++        let tunables = alloc::vec![
++            tunable().group(&ordered, |_| 1),
++            tunable().group(&ordered, |_| 5),
++            tunable().group(&ordered, |_| 5),
++            tunable().group(&ordered, |_| 2),
++        ];
++        assert_eq!(order(tunables), [2, 1, 3, 0]);
++    }
++}
+diff --git a/crates/cubecl-runtime/src/tune/patience.rs b/crates/cubecl-runtime/src/tune/patience.rs
+index 204481c9..9cf0d8f8 100644
+--- a/crates/cubecl-runtime/src/tune/patience.rs
++++ b/crates/cubecl-runtime/src/tune/patience.rs
+@@ -165,6 +165,7 @@ mod tests {
+                 .map(|(index, groups)| BatchEntry {
+                     index,
+                     groups: groups.to_vec(),
++                    priority: Some(1),
+                 })
+                 .collect(),
+             patience: patience.iter().copied().collect(),
+diff --git a/crates/cubecl-server/tests/integration_test.rs b/crates/cubecl-server/tests/integration_test.rs
+index 92d560d7..a38f3f10 100644
+--- a/crates/cubecl-server/tests/integration_test.rs
++++ b/crates/cubecl-server/tests/integration_test.rs
+@@ -15,14 +15,14 @@ use cubecl_server::server::{
+ use cubecl_server::storage::BytesResource;
+ use cubecl_server::{
+     local_tuner,
+-    tune::{LocalTuner, TunableSet},
++    tune::{CloneInputGenerator, LocalTuner, Tunable, TunableSet},
+ };
+ use dummy::*;
+ use std::{
+     pin::pin,
+     sync::{
+         Arc, Mutex,
+-        atomic::{AtomicUsize, Ordering},
++        atomic::{AtomicBool, AtomicUsize, Ordering},
+         mpsc::{Receiver, channel},
+     },
+     task::{Context, Waker},
+@@ -401,7 +401,7 @@ fn autotune_basic_multiplication_execution() {
+     assert_eq!(obtained_resource, Vec::from([0, 4, 8]));
+ }
+ 
+-/// Work on an untuned stream starts no round: it takes a guess, here the first tunable. A pick that
++/// Work on an untuned stream starts no round: it takes a guess, here the last tunable. A pick that
+ /// another stream has settled still serves it.
+ #[test_log::test]
+ #[cfg(feature = "std")]
+@@ -419,20 +419,62 @@ fn an_untuned_stream_starts_no_round_and_uses_a_settled_pick() {
+     let untuned = StreamId::current().untuned();
+     assert!(untuned.is_untuned() && !StreamId::current().is_untuned());
+ 
+-    // The first multiplication is wrong, so the result tells which one ran.
+-    let set = TUNER.init(&id, || {
+-        dummy::multiplication_set(test_client(&DummyDevice), addition_shapes())
+-    });
+-    let multiply = |stream: StreamId| {
++    // The last addition is wrong, and nothing else runs it once a round has settled on the other.
++    let guesses = Arc::new(AtomicUsize::new(0));
++    let set = TUNER.init(&id, identified_addition_initializer(guesses.clone()));
++    let add = |stream: StreamId| {
+         let (handles, _) = addition_inputs(&client, &set);
+-        let out = handles[2].clone();
+         stream.executes(|| TUNER.execute(&id, &client, set.clone(), handles));
+-        client.read_one(out).unwrap().to_vec()
++        guesses.swap(0, Ordering::Relaxed)
+     };
+-    assert_eq!(multiply(untuned), [0, 1, 2]);
+-    assert_eq!(multiply(untuned), [0, 1, 2]);
+-    assert_eq!(multiply(StreamId::current()), [0, 4, 8]);
+-    assert_eq!(multiply(untuned), [0, 4, 8]);
++    assert_eq!(add(untuned), 1);
++    assert_eq!(add(untuned), 1);
++    assert!(add(StreamId::current()) > 0, "the round tries both");
++    assert_eq!(add(untuned), 0);
++}
++
++/// Asking a tunable that declines costs time, so a guess does it once for each key. If the pick
++/// declines later, the next one takes over.
++#[test_log::test]
++#[cfg(feature = "std")]
++#[serial_test::serial]
++fn a_guess_asks_the_tunables_that_decline_once() {
++    static TUNER: LocalTuner<String, String> =
++        local_tuner!("a_guess_asks_the_tunables_that_decline_once");
++    let client = test_client(&DummyDevice);
++    let id = "test".to_string();
++    // How often each tunable was asked
++    let asked = Arc::new([const { AtomicUsize::new(0) }; 3]);
++    let is_broken = Arc::new(AtomicBool::new(false));
++    let (counts, broken) = (asked.clone(), is_broken.clone());
++    let set = TUNER.init(&id, move || {
++        let ask = |index: usize, answer: Box<dyn Fn() -> bool + Send + Sync>| {
++            let counts = counts.clone();
++            Tunable::new(&format!("{index}"), move |_: ()| {
++                counts[index].fetch_add(1, Ordering::Relaxed);
++                answer().then_some(()).ok_or("not for this input")
++            })
++        };
++        let broken = broken.clone();
++        TunableSet::<String, (), ()>::new(|_: &()| "key".to_string(), CloneInputGenerator)
++            .with(ask(0, Box::new(|| true)))
++            .with(ask(1, Box::new(move || !broken.load(Ordering::Relaxed))))
++            .with(ask(2, Box::new(|| false)))
++    });
++    let asked_in = |runs: usize| {
++        for _ in 0..runs {
++            let untuned = StreamId::current().untuned();
++            untuned.executes(|| TUNER.execute(&id, &client, set.clone(), ()));
++        }
++        asked
++            .each_ref()
++            .map(|count| count.swap(0, Ordering::Relaxed))
++    };
++    assert_eq!(asked_in(3), [0, 3, 1]);
++
++    is_broken.store(true, Ordering::Relaxed);
++    assert_eq!(asked_in(1), [1, 2, 1]);
++    assert_eq!(asked_in(3), [3, 0, 0]);
+ }
+ 
+ /// A key no round has settled has no fastest identity, on a tuner that has settled another.
+diff --git a/crates/cubecl-wgpu/tests/no_subgroups.rs b/crates/cubecl-wgpu/tests/no_subgroups.rs
+index 265f4747..ac930568 100644
+--- a/crates/cubecl-wgpu/tests/no_subgroups.rs
++++ b/crates/cubecl-wgpu/tests/no_subgroups.rs
+@@ -95,8 +95,8 @@ fn a_guess_passes_over_a_kernel_that_the_device_cannot_run() {
+         };
+         let key = |_: &(Client, Handle, Handle)| "key".to_string();
+         TunableSet::<String, (Client, Handle, Handle), ()>::new(key, CloneInputGenerator)
+-            .with(tunable("sum_of_plane", launch_sum))
+             .with(tunable("double", launch_double))
++            .with(tunable("sum_of_plane", launch_sum))
+     });
+     for _ in 0..2 {
+         let output = client.empty(LENGTH * size_of::<u32>());
+-- 
+2.53.0
+

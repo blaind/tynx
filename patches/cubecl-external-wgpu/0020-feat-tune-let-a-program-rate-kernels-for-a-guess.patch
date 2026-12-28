@@ -1,0 +1,155 @@
+From fcda5e3fae93b460d3b64a7b9d53e064778b4587 Mon Sep 17 00:00:00 2001
+From: Mika Vatanen <blaind@blaind.net>
+Date: Thu, 24 Dec 2026 18:36:18 +0200
+Subject: [PATCH] feat(tune): let a program rate kernels for a guess
+
+The groups of a set say which tunables are worth a measurement, and many are
+rated the same. Without a measurement the order of the set decides between them,
+and it knows nothing of the size of the work. For matrix products that is a bad
+guess in both directions: the best kernel for a vector needs ten times as long
+as the others for two large matrices.
+
+`set_guess_hint` takes a function that rates a tunable for a key. It only
+decides between tunables that their groups rate the same, and tuned streams do
+not ask it.
+---
+ crates/cubecl-runtime/src/tune/hint.rs      | 31 ++++++++++++++++++
+ crates/cubecl-runtime/src/tune/mod.rs       |  2 ++
+ crates/cubecl-runtime/src/tune/operation.rs | 35 ++++++++++++++++++---
+ 3 files changed, 63 insertions(+), 5 deletions(-)
+ create mode 100644 crates/cubecl-runtime/src/tune/hint.rs
+
+diff --git a/crates/cubecl-runtime/src/tune/hint.rs b/crates/cubecl-runtime/src/tune/hint.rs
+new file mode 100644
+index 00000000..48aa9fba
+--- /dev/null
++++ b/crates/cubecl-runtime/src/tune/hint.rs
+@@ -0,0 +1,31 @@
++//! What a program knows about the tunables of a library.
++
++use core::any::Any;
++use cubecl_environment::sync::RwLock;
++
++/// Rates a tunable for a key, higher for a better one, or `None` for what it knows nothing about.
++///
++/// The key is the [autotune key](super::AutotuneKey) of the library that built the set, and the
++/// tunable its [name](super::Tunable::new) there.
++pub type GuessHint = fn(key: &dyn Any, tunable: &str) -> Option<i32>;
++
++static HINT: RwLock<Option<GuessHint>> = RwLock::new(None);
++
++/// Help streams [without tuning](cubecl_environment::stream::StreamId::untuned) to choose between
++/// tunables that the groups of their set rate the same.
++///
++/// A set can only say in its groups what is worth measuring, and leaves the rest to the
++/// measurement. Without one its order has to decide, which knows nothing of the size of the work.
++/// A program that has measured the kernels can say more. It never overrules a group, and a tuned
++/// stream does not ask it.
++///
++/// It counts for the keys that have no guess yet, so set it before the first work.
++pub fn set_guess_hint(hint: GuessHint) {
++    *HINT.write() = Some(hint);
++}
++
++/// What the program says about the tunable, the lowest rating if nothing.
++pub(crate) fn rating(key: &dyn Any, tunable: &str) -> i32 {
++    let hint = *HINT.read();
++    hint.and_then(|hint| hint(key, tunable)).unwrap_or(i32::MIN)
++}
+diff --git a/crates/cubecl-runtime/src/tune/mod.rs b/crates/cubecl-runtime/src/tune/mod.rs
+index 266acae2..5329d5fa 100644
+--- a/crates/cubecl-runtime/src/tune/mod.rs
++++ b/crates/cubecl-runtime/src/tune/mod.rs
+@@ -29,6 +29,7 @@
+ mod base;
+ mod bounds_generator;
+ mod eviction;
++mod hint;
+ mod input_generator;
+ mod key_generator;
+ mod local;
+@@ -53,6 +54,7 @@ mod util;
+ pub use base::*;
+ pub use bounds_generator::*;
+ pub use eviction::*;
++pub use hint::*;
+ pub use input_generator::*;
+ pub use key_generator::*;
+ pub use local::*;
+diff --git a/crates/cubecl-runtime/src/tune/operation.rs b/crates/cubecl-runtime/src/tune/operation.rs
+index 3b4831bd..73b4c56b 100644
+--- a/crates/cubecl-runtime/src/tune/operation.rs
++++ b/crates/cubecl-runtime/src/tune/operation.rs
+@@ -20,7 +20,7 @@ use super::{
+     AutotuneError, input_generator::InputGenerator, key_generator::KeyGenerator,
+     tune_inputs::TuneInputs,
+ };
+-use super::{Tunable, TunePlan};
++use super::{Tunable, TunePlan, hint};
+ 
+ /// A type-erased delegate for a tunable function.
+ ///
+@@ -173,9 +173,10 @@ impl<K: AutotuneKey, F: TuneInputs, Output: 'static, Id> TunableSet<K, F, Output
+     /// Every tunable, the most promising one for `key` first.
+     ///
+     /// The groups state which tunables are worth a try for a key and how much, so that comes
+-    /// first. What is left is the order of the set, and it is read from its end: a set begins with
+-    /// what works for every input, which is the fallback, and goes on to what is made for some
+-    /// inputs and declines the others. So the last one that accepts is the most special one.
++    /// first, and then what the program [knows](super::set_guess_hint). What is left is the order
++    /// of the set, and it is read from its end: a set begins with what works for every input,
++    /// which is the fallback, and goes on to what is made for some inputs and declines the others.
++    /// So the last one that accepts is the most special one.
+     fn guess_order(&self, key: &K) -> Vec<usize> {
+         let mut plan = self.plan(key);
+         let batches = core::iter::from_fn(|| {
+@@ -185,7 +186,10 @@ impl<K: AutotuneKey, F: TuneInputs, Output: 'static, Id> TunableSet<K, F, Output
+         let mut order: Vec<usize> = batches
+             .flat_map(|mut entries| {
+                 // Without a group a tunable states nothing, so it trails its batch.
+-                entries.sort_by_key(|entry| Reverse((entry.priority, entry.index)));
++                entries.sort_by_cached_key(|entry| {
++                    let rating = hint::rating(key, &self.tunables[entry.index].function.name);
++                    Reverse((entry.priority, rating, entry.index))
++                });
+                 entries.into_iter().map(|entry| entry.index)
+             })
+             .collect();
+@@ -266,6 +270,7 @@ impl AutotuneKey for String {}
+ mod tests {
+     use super::*;
+     use crate::tune::{OrderedSettings, TuneGroup};
++    use core::any::Any;
+ 
+     fn order(tunables: Vec<Tunable<String, (), ()>>) -> Vec<usize> {
+         let set =
+@@ -302,6 +307,26 @@ mod tests {
+         assert_eq!(order(tunables), [2, 1, 0, 3, 4, 5]);
+     }
+ 
++    /// A program that knows more decides within a batch, and never against the groups.
++    #[test]
++    fn a_hint_decides_between_equals() {
++        fn hint(key: &dyn Any, tunable: &str) -> Option<i32> {
++            let key = key.downcast_ref::<String>()?;
++            (key == "known" && tunable == "good").then_some(1)
++        }
++        crate::tune::set_guess_hint(hint);
++        let group = TuneGroup::new("group", |_: &String| 1);
++        let named = |name| Tunable::<String, (), ()>::new(name, |()| Ok::<(), String>(()));
++        let set =
++            TunableSet::<String, (), ()>::new(|_: &()| String::new(), |_: &String, _: &()| ())
++                .with(named("good"))
++                .with(named("good").group(&group, |_| 1))
++                .with(named("good").group(&group, |_| 2))
++                .with(named("other").group(&group, |_| 2));
++        assert_eq!(set.guess_order(&"known".into()), [2, 3, 0, 1]);
++        assert_eq!(set.guess_order(&"unknown".into()), [3, 2, 0, 1]);
++    }
++
+     /// The members of an ordered group are all in one batch, and the best one is not the last.
+     #[test]
+     fn a_guess_follows_the_priorities_of_an_ordered_group() {
+-- 
+2.53.0
+

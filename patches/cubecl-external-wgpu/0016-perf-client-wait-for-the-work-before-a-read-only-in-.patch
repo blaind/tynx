@@ -1,0 +1,199 @@
+From 371da4680d3c48edc803148ed2994225f436f817 Mon Sep 17 00:00:00 2001
+From: Mika Vatanen <blaind@blaind.net>
+Date: Thu, 24 Dec 2026 18:36:17 +0200
+Subject: [PATCH] perf(client): wait for the work before a read only in its
+ future
+
+`read_async` returns a future, but it first waited in the calling thread until
+the device thread had worked off everything before the read. In the first run of
+a model that includes the compilation of its kernels, so a program that polls the
+future once per frame stood still for hundreds of milliseconds.
+
+`DeviceHandle::submit_async` queues a task, and only its future waits for the
+result. A panic of the task still goes to whoever awaits it, and the device
+thread goes on.
+---
+ crates/cubecl-common/src/device/handle/mod.rs | 28 ++++++++++
+ .../cubecl-common/src/device/handle/tests.rs  | 20 ++++++++
+ crates/cubecl-runtime/src/client.rs           |  8 +--
+ .../cubecl-server/tests/integration_test.rs   | 51 +++++++++++++++++--
+ 4 files changed, 101 insertions(+), 6 deletions(-)
+
+diff --git a/crates/cubecl-common/src/device/handle/mod.rs b/crates/cubecl-common/src/device/handle/mod.rs
+index 11a24482..bac7f78f 100644
+--- a/crates/cubecl-common/src/device/handle/mod.rs
++++ b/crates/cubecl-common/src/device/handle/mod.rs
+@@ -4,6 +4,9 @@ pub use base::*;
+ 
+ use crate::device::{DeviceId, DeviceService, ServerUtilitiesHandle, ServiceId};
+ use core::any::Any;
++use cubecl_environment::future::channel::bounded;
++#[cfg(feature = "std")]
++use std::panic::{AssertUnwindSafe, catch_unwind};
+ 
+ #[cfg(feature = "std")]
+ #[allow(dead_code)]
+@@ -115,6 +118,31 @@ impl<S: ?Sized + 'static, I: DeviceHandleSpec> DeviceHandle<S, I> {
+         self.handle.submit(move |state| task(cast(state)))
+     }
+ 
++    /// Runs `task` on the device thread like [`submit_blocking`](Self::submit_blocking), but only
++    /// the future waits for it, and for everything that was submitted before.
++    ///
++    /// The task runs also if the future is dropped. Its panic is for whoever awaits the future.
++    pub fn submit_async<R: Send + 'static, T: FnOnce(&mut S) -> R + Send + 'static>(
++        &self,
++        task: T,
++    ) -> impl Future<Output = Result<R, CallError>> + Send + 'static {
++        let (sender, receiver) = bounded(1);
++        self.submit(move |state| {
++            #[cfg(feature = "std")]
++            let outcome =
++                catch_unwind(AssertUnwindSafe(|| task(state))).map_err(CallError::from_panic);
++            #[cfg(not(feature = "std"))]
++            let outcome = Ok(task(state));
++            // Nobody listens if the future is gone.
++            let _ = sender.try_send(outcome);
++        });
++        self.flush_queue();
++        async move {
++            let outcome = receiver.recv().await;
++            outcome.unwrap_or_else(|_| Err(CallError::disconnected()))
++        }
++    }
++
+     pub fn flush_queue(&self) {
+         self.handle.flush_queue();
+     }
+diff --git a/crates/cubecl-common/src/device/handle/tests.rs b/crates/cubecl-common/src/device/handle/tests.rs
+index fb5bdbe9..3e5644ea 100644
+--- a/crates/cubecl-common/src/device/handle/tests.rs
++++ b/crates/cubecl-common/src/device/handle/tests.rs
+@@ -45,6 +45,26 @@ fn test_recursive_execution_different_state() {
+     });
+ }
+ 
++/// A panic of the task is for whoever awaits it, and the device goes on.
++#[test]
++fn test_submit_async_returns_the_result_or_the_panic() {
++    use cubecl_environment::future::block_on;
++
++    let context = DeviceFixture::new(
++        DeviceHandle::<TestDeviceState<1>>::new,
++        DeviceHandle::<TestDeviceState<1>>::shutdown,
++    );
++
++    let failed = context.submit_async(|_state| -> usize { panic!("boom") });
++    let count = context.submit_async(|state| {
++        state.counter += 1;
++        state.counter
++    });
++
++    assert_eq!(block_on(count).unwrap(), 1);
++    assert_eq!(block_on(failed).unwrap_err().message(), Some("boom"));
++}
++
+ #[derive(Debug, Clone, Default, new)]
+ /// Type is only to create different type ids. Device ids come from the test fixture,
+ /// so this only exists to keep the [`Device`] implementation below compiling.
+diff --git a/crates/cubecl-runtime/src/client.rs b/crates/cubecl-runtime/src/client.rs
+index f23aa0e5..320d7181 100644
+--- a/crates/cubecl-runtime/src/client.rs
++++ b/crates/cubecl-runtime/src/client.rs
+@@ -301,9 +301,11 @@ impl Client {
+             return Box::pin(core::future::ready(Err(err)));
+         }
+         let stream_id = self.stream_id();
+-        self.device
+-            .submit_blocking(move |server| server.read(descriptors, stream_id))
+-            .unwrap_or_resume()
++        // Only the future waits for the work before the read, which may have to compile kernels.
++        let read = self
++            .device
++            .submit_async(move |server| server.read(descriptors, stream_id));
++        Box::pin(async move { read.await.unwrap_or_resume().await })
+     }
+ 
+     /// Given bindings, returns owned resources as bytes.
+diff --git a/crates/cubecl-server/tests/integration_test.rs b/crates/cubecl-server/tests/integration_test.rs
+index 710980bb..92d560d7 100644
+--- a/crates/cubecl-server/tests/integration_test.rs
++++ b/crates/cubecl-server/tests/integration_test.rs
+@@ -5,19 +5,29 @@ use cubecl_server::memory_management::MemoryScope;
+ 
+ use cubecl_common::bytes::Bytes;
+ use cubecl_common::device::{DeviceId, ServiceId};
+-use cubecl_environment::stream::StreamId;
++use cubecl_environment::{future::block_on, stream::StreamId};
+ use cubecl_ir::{ElemType, UIntKind};
+ use cubecl_server::client::Client;
++use cubecl_server::id::KernelId;
+ use cubecl_server::server::{
+     CubeCount, Handle, IoError, KernelArguments, ReduceOperation, ServerError,
+ };
++use cubecl_server::storage::BytesResource;
+ use cubecl_server::{
+     local_tuner,
+     tune::{LocalTuner, TunableSet},
+ };
+ use dummy::*;
+-use std::sync::Arc;
+-use std::sync::atomic::{AtomicUsize, Ordering};
++use std::{
++    pin::pin,
++    sync::{
++        Arc, Mutex,
++        atomic::{AtomicUsize, Ordering},
++        mpsc::{Receiver, channel},
++    },
++    task::{Context, Waker},
++    time::Duration,
++};
+ 
+ #[test_log::test]
+ fn created_resource_is_the_same_when_read() {
+@@ -30,6 +40,41 @@ fn created_resource_is_the_same_when_read() {
+     assert_eq!(resource, obtained_resource)
+ }
+ 
++/// A kernel that is not done before the test says so, like one that has to be compiled first.
++#[derive(Debug)]
++struct Held(Arc<Mutex<Receiver<()>>>);
++
++impl DummyKernel for Held {
++    fn compute(&self, resources: &mut [&mut BytesResource]) {
++        let held = self.0.lock().unwrap().recv_timeout(Duration::from_secs(20));
++        resources[0].write()[0] = held.is_ok() as u8;
++    }
++
++    fn id(&self) -> KernelId {
++        KernelId::new::<Self>()
++    }
++}
++
++/// Whoever polls the read goes on in the meantime. It would not get to the release here if the
++/// calling thread waited for the kernel.
++#[test_log::test]
++fn a_read_waits_for_the_kernels_only_in_its_future() {
++    let client = test_client(&DummyDevice);
++    let (release, held) = channel();
++    let output = client.empty(1);
++    client.launch(
++        Box::new(KernelTask::new(Held(Arc::new(Mutex::new(held))))),
++        CubeCount::Static(1, 1, 1),
++        KernelArguments::new().with_buffers(vec![output.clone().binding()]),
++    );
++
++    let mut read = pin!(client.read_async(vec![output]));
++    let mut context = Context::from_waker(Waker::noop());
++    assert!(read.as_mut().poll(&mut context).is_pending());
++    release.send(()).unwrap();
++    assert_eq!(block_on(read).unwrap()[0].to_vec(), [1]);
++}
++
+ #[test_log::test]
+ fn empty_allocates_memory() {
+     let client = test_client(&DummyDevice);
+-- 
+2.53.0
+
