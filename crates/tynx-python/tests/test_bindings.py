@@ -2014,3 +2014,49 @@ def test_no_grad_generator_passes_on_throw_and_close() -> None:
     next(unhandled)
     with pytest.raises(ValueError, match="passed through"):
         unhandled.throw(ValueError("passed through"))
+
+
+def test_onnx_inference_preserves_float16_storage(tmp_path: Path) -> None:
+    model = tmp_path / "half_identity.onnx"
+    model.write_bytes(
+        bytes.fromhex(
+            "08083a3e0a100a017812017922084964656e7469747912084964656e746974795a0f0a0178"
+            "120a0a08080a12040a020802620f0a0179120a0a08080a12040a02080242040a00100d"
+        )
+    )
+    output = tynx.load(model)(tynx.tensor([1.5, -2.0], dtype=tynx.float16))
+    assert isinstance(output, tynx.Tensor)
+    assert output.dtype == tynx.float16
+    assert output.tolist() == [1.5, -2.0]
+
+
+def test_onnx_clip_accepts_a_scalar_bound(tmp_path: Path) -> None:
+    model = tmp_path / "clip.onnx"
+    model.write_bytes(
+        bytes.fromhex(
+            "08083a4a0a110a01780a036d696e1201792204436c69701204436c69705a0f0a0178120a0a"
+            "08080112040a0208025a0d0a036d696e12060a0408011200620f0a0179120a0a0808011204"
+            "0a02080242040a00100d"
+        )
+    )
+    session = tynx.load(model)
+    x = tynx.tensor([-1.0, 1.0])
+    output = session(x, min=tynx.tensor(0.0))
+    assert isinstance(output, tynx.Tensor)
+    assert output.tolist() == [0.0, 1.0]
+    with pytest.raises(ValueError, match="expects a scalar"):
+        session(x, min=x)
+
+
+def test_onnx_double_comparison_uses_the_graph_dtype(tmp_path: Path) -> None:
+    model = tmp_path / "double_greater.onnx"
+    model.write_bytes(
+        bytes.fromhex(
+            "08083a5a0a120a01780a01741201792207477265617465721207477265617465722a190802"
+            "100b4201745210000000000000000000000000000000005a0f0a0178120a0a08080b12040a"
+            "020802620f0a0179120a0a08080912040a02080242040a00100d"
+        )
+    )
+    output = tynx.load(model)(tynx.tensor([-1.0, 1.0]))
+    assert isinstance(output, tynx.Tensor)
+    assert output.tolist() == [False, True]

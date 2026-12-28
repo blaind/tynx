@@ -1038,6 +1038,49 @@ impl PyTensor {
         self.source.value().detach().external_int_source(operation)
     }
 
+    /// Bind an inference input using the type declared by the ONNX graph.
+    pub(crate) fn inference_input(
+        &self,
+        input: &tynx_core::onnx_ir::ir::Argument,
+        device: &Device,
+    ) -> PyResult<Value> {
+        self.require_owner_thread()?;
+        let value = self.source.value().detach();
+        // Python represents a scalar as a one-element tensor. Preserve a real vector
+        // of length one when the model expects one.
+        if input.ty.is_scalar() || input.ty.rank() == 0 {
+            if self.numel() != 1 {
+                return Err(PyValueError::new_err(format!(
+                    "ONNX input '{}' expects a scalar",
+                    input.name
+                )));
+            }
+            let data = match value {
+                TensorValue::Float(t) | TensorValue::Storage(StorageValue::Float16(t)) => {
+                    t.try_into_data()
+                }
+                TensorValue::Int(t) => t.try_into_data(),
+                TensorValue::Bool(t) => t.try_into_data(),
+                TensorValue::Storage(storage) => return Err(storage.unsupported("Session")),
+            }
+            .map_err(to_python_error)?;
+            return Value::from_tensor_data(data, 0, device).map_err(to_python_error);
+        }
+        match value {
+            TensorValue::Storage(StorageValue::Float16(t))
+                if !input.ty.is_shape() && input.ty.elem_type() == DType::F16 =>
+            {
+                Ok(Value::Tensor(t))
+            }
+            // Python normalizes NumPy doubles to float32. Match the graph's constants
+            // and generated tensors on devices with double precision.
+            TensorValue::Float(t) if !input.ty.is_shape() && input.ty.elem_type() == DType::F64 => {
+                Ok(Value::Tensor(t.cast(DType::F64)))
+            }
+            value => value.into_runtime("Session"),
+        }
+    }
+
     pub(crate) fn detached_runtime_value(&self) -> PyResult<Value> {
         self.require_owner_thread()?;
         self.source.value().detach().into_runtime("this operation")

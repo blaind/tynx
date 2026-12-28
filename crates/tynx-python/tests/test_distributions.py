@@ -266,3 +266,13 @@ def test_float16_categorical_with_an_impossible_class_has_finite_entropy() -> No
     assert masked.entropy().dtype == "float16"
     assert masked.entropy().tolist() == pytest.approx([math.log(2.0)], abs=1e-3)
     assert certain.entropy().tolist() == pytest.approx([0.0009775], rel=1e-3)
+
+
+def test_categorical_samples_use_unclamped_probabilities(monkeypatch: pytest.MonkeyPatch) -> None:
+    def sample(logits: tynx.Tensor, seed: object) -> tynx.Tensor:
+        assert logits.tolist() == [[0.0, -math.inf]]
+        return tynx.tensor([0])
+
+    monkeypatch.setattr(tynx.distributions, "_categorical_sample", sample)
+    certain = tynx.distributions.Categorical(probs=tynx.tensor([[1.0, 0.0]]))
+    assert certain.sample().tolist() == [0]

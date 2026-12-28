@@ -121,7 +121,7 @@ pub(in crate::interpreter) fn gru(
             .clone()
             .mul(state.clone())
             .add(update.mul_scalar(-1.0).add_scalar(1.0).mul(candidate));
-        let mask = common::active_mask(lengths.as_deref(), timestep, batch, dtype, device);
+        let mask = common::padding_mask(lengths.as_deref(), timestep, device);
         let (next, output) = common::masked_state(next, state, mask);
         state = next;
         outputs[timestep] = output.reshape([1, batch, hidden]);

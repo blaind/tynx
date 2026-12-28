@@ -20,31 +20,21 @@ pub(super) fn range(node: &RangeNode, env: &Env, device: &Device) -> Result<Vec<
             "Range from {start} to {limit} by {delta} has no end"
         )));
     }
-    shape::check_output("Range", &[count as usize])?;
+    let length = count as usize;
+    shape::check_output("Range", &[length])?;
     let dtype = node.outputs[0].ty.elem_type();
-    check_result(&[count as usize], dtype, device)?;
+    check_result(&[length], dtype, device)?;
 
-    let mut values = Vec::new();
-    let mut current = start;
-    while if delta > 0.0 {
-        current < limit
-    } else {
-        current > limit
-    } {
-        values.push(current);
-        current += delta;
-    }
-
-    let length = values.len();
+    // Generate exactly the checked number of elements. Repeated addition can drift
+    // past the expected length or stop advancing when delta is smaller than one ulp.
+    let values = (0..length).map(|index| start + index as f64 * delta);
     let output = if dtype.is_float() {
         Value::Tensor(
-            DynTensor::from_data(TensorData::new(values, [length]), 1, device)?.cast(dtype),
+            DynTensor::from_data(TensorData::new(values.collect(), [length]), 1, device)?
+                .cast(dtype),
         )
     } else if dtype.is_int() || dtype.is_uint() {
-        let values = values
-            .into_iter()
-            .map(|value| value as i64)
-            .collect::<Vec<_>>();
+        let values = values.map(|value| value as i64).collect::<Vec<_>>();
         Value::Int(DynInt::from_data(TensorData::new(values, [length]), 1, device)?.cast(dtype))
     } else {
         return Err(TynxError::TypeMismatch(format!(
@@ -93,6 +83,28 @@ fn input_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_steps_produce_exactly_the_checked_length() {
+        let node = onnx_ir::node::range::RangeNodeBuilder::new("range")
+            .input_scalar("start", onnx_ir::DType::F64)
+            .input_scalar("limit", onnx_ir::DType::F64)
+            .input_scalar("delta", onnx_ir::DType::F64)
+            .output_tensor("output", 1, onnx_ir::DType::F64)
+            .config(onnx_ir::node::range::RangeConfig::new(
+                RangeInput::StaticFloat(0.0),
+                RangeInput::StaticFloat(1.0),
+                RangeInput::StaticFloat(0.1),
+            ))
+            .build();
+        let output = range(&node, &Env::new(), &Device::flex())
+            .unwrap()
+            .pop()
+            .unwrap()
+            .into_tensor()
+            .unwrap();
+        assert_eq!(output.dims(), [10]);
+    }
 
     #[test]
     fn creates_descending_integer_range() {

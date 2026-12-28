@@ -39,7 +39,7 @@ use tensor::{
     ones_py, rand_like_py, rand_py, randint_py, randn_like_py, randn_py, roll_py, sort_py,
     split_py, stack_py, topk_py, where_py, zeros_like_py, zeros_py,
 };
-use tynx_core::{Device, Env, PreparedSession, Scalar, Session, Value};
+use tynx_core::{DType, Device, Env, PreparedSession, Scalar, Session, Value};
 
 /// Validate Burn's process-default device override before its infallible parser sees it.
 #[pyfunction]
@@ -230,7 +230,7 @@ impl PySession {
                 value
                     .as_ref()
                     .expect("missing Session inputs were rejected above")
-                    .detached_runtime_value()?,
+                    .inference_input(input, self.inner.device())?,
             );
         }
         let mut result = self.inner.run(env).map_err(to_python_error)?;
@@ -254,7 +254,15 @@ impl PySession {
 
 fn runtime_output_to_python(py: Python<'_>, value: Value) -> PyResult<Py<PyAny>> {
     match value {
-        Value::Tensor(_) | Value::Int(_) | Value::Bool(_) => {
+        Value::Tensor(t) => {
+            // Keep half storage and normalize other floats to the Python compute dtype.
+            let t = match t.dtype() {
+                DType::F16 | DType::F32 => t,
+                _ => t.cast(DType::F32),
+            };
+            Ok(Py::new(py, PyTensor::from_external_float(t)?)?.into_any())
+        }
+        Value::Int(_) | Value::Bool(_) => {
             Ok(Py::new(py, PyTensor::from_runtime_value(value)?)?.into_any())
         }
         Value::Scalar(Scalar::F64(value)) => Ok(value.into_pyobject(py)?.unbind().into_any()),

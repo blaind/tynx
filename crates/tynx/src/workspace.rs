@@ -73,6 +73,19 @@ impl Workspace {
         }
     }
 
+    /// Inputs are the entire workspace when the graph has no nodes.
+    pub(crate) fn check_inputs(&self) -> Result<()> {
+        if self.live > self.limit {
+            return Err(TynxError::WorkspaceLimit {
+                node: "graph inputs".to_string(),
+                live_bytes: self.live,
+                needed_bytes: self.live,
+                limit: self.limit,
+            });
+        }
+        Ok(())
+    }
+
     /// Fail if the run holds more than its limit after `node`.
     ///
     /// The operators refuse results before they compute them, see [`check_results`]. This is left

@@ -1,4 +1,4 @@
-use burn::tensor::{DType, Device, Tensor, TensorData};
+use burn::tensor::{Bool, DType, Device, Tensor, TensorData};
 use onnx_ir::ir::Argument;
 
 use super::super::{Env, resolve};
@@ -190,35 +190,27 @@ pub(super) fn output_layout_lstm(
     (sequence, hidden, DynTensor::R3(cell))
 }
 
-pub(super) fn active_mask(
+pub(super) fn padding_mask(
     lengths: Option<&[usize]>,
     timestep: usize,
-    batch: usize,
-    dtype: DType,
     device: &Device,
-) -> Option<Tensor<2>> {
+) -> Option<Tensor<2, Bool>> {
     lengths.map(|lengths| {
-        let values = lengths
-            .iter()
-            .map(|length| if timestep < *length { 1.0_f32 } else { 0.0 })
-            .collect::<Vec<_>>();
-        Tensor::<2>::from_data(TensorData::new(values, [batch, 1]), (device, DType::F32))
-            .cast(dtype)
+        let values = lengths.iter().map(|&length| timestep >= length).collect();
+        Tensor::from_data(TensorData::new(values, [lengths.len(), 1]), device)
     })
 }
 
 pub(super) fn masked_state(
     candidate: Tensor<2>,
     previous: Tensor<2>,
-    mask: Option<Tensor<2>>,
+    mask: Option<Tensor<2, Bool>>,
 ) -> (Tensor<2>, Tensor<2>) {
     match mask {
         Some(mask) => {
-            let active = candidate.clone().mul(mask.clone());
-            let state = active
-                .clone()
-                .add(previous.mul(mask.mul_scalar(-1.0).add_scalar(1.0)));
-            (state, active)
+            // Multiplication by zero would carry NaN padding into later states.
+            let state = candidate.clone().mask_where(mask.clone(), previous);
+            (state, candidate.mask_fill(mask, 0.0))
         }
         None => (candidate.clone(), candidate),
     }

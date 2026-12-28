@@ -168,10 +168,10 @@ fn run_direction(
         common::initial_state(initial_cell, batch, hidden, dtype, device, "LSTM initial_c")?;
     // A zero-length lane returns zero final states even with nonzero initial states.
     if lengths.is_some_and(|values| values.contains(&0))
-        && let Some(mask) = common::active_mask(lengths, 0, batch, dtype, device)
+        && let Some(mask) = common::padding_mask(lengths, 0, device)
     {
-        hidden_state = hidden_state.mul(mask.clone());
-        cell_state = cell_state.mul(mask);
+        hidden_state = hidden_state.mask_fill(mask.clone(), 0.0);
+        cell_state = cell_state.mask_fill(mask, 0.0);
     }
     let recurrent = recurrent.transpose();
     let zero = Tensor::<3>::zeros([1, batch, hidden], (device, dtype));
@@ -215,7 +215,7 @@ fn run_direction(
             common::clip(next_cell.clone(), node.config.clip),
             node.config.hidden_activation,
         )?);
-        let mask = common::active_mask(lengths, timestep, batch, dtype, device);
+        let mask = common::padding_mask(lengths, timestep, device);
         let (next_hidden, output) = common::masked_state(next_hidden, hidden_state, mask.clone());
         let (next_cell, _) = common::masked_state(next_cell, cell_state, mask);
         hidden_state = next_hidden;
