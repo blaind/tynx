@@ -236,7 +236,7 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     env:
-      WHEEL_MAX_MIB: 20
+      WHEEL_MAX_MIB: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

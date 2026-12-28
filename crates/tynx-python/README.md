@@ -6,16 +6,16 @@ lightweight neural network runtime built on [Burn](https://github.com/tracel-ai/
 Tynx loads ONNX models at runtime with no code generation step, runs on CPU and GPU through Burn
 backends, and is growing into a full eager training library with a PyTorch-shaped API.
 
-This is an early alpha. The current training surface includes:
+This early alpha supports
 
-- eager float32 autograd plus int64 targets and boolean masks;
-- authored `nn` layers, composable losses, SGD/Adam/AdamW, parameter groups, and checkpoints;
-- callable trainable ONNX models with stable parameters, multiple inputs/outputs, and structured
-  trainability reports;
-- Categorical and Normal distributions for deployed RL workloads;
-- opt-in model and whole-training-step capture with native backward, optimizer, imported-model, and
-  random-state replay;
-- NumPy interchange and Flex CPU or WGPU execution from the same package.
+- eager float32 autograd, int64 targets, boolean masks and float16 inference
+- `nn` layers, composable losses, SGD, Adam, AdamW, parameter groups and checkpoints
+- trainable ONNX models with stable parameters, multiple inputs and outputs, and
+  structured trainability reports
+- Categorical and Normal distributions for reinforcement learning
+- opt-in model and training-step capture with native backward, optimizer, imported-model
+  and random-state replay
+- NumPy interchange and Flex CPU or WGPU execution in the same package
 
 The complete support table and differences from PyTorch/tinygrad are documented in the
 [Python training API](https://github.com/blaind/tynx/blob/main/docs/python-training.md). Runnable
@@ -39,11 +39,12 @@ def forward(x, activation="relu"):
     return x.relu() if activation == "relu" else x.sigmoid()
 ```
 
-The initial cache uses exact tensor signatures. Parameter value updates are read dynamically and do
-not recompile; structural parameter changes and different declared static values select another
-graph. Unsupported operations fall back for the whole function by default or raise with
-`fullgraph=True`. Closure variables, globals, and arbitrary object attributes are frozen at trace
-time, so changing values must be passed as Tensor inputs or declared static arguments.
+The cache uses exact tensor signatures. Parameter value updates reuse the graph. Changes
+to parameter structure or declared static values select another graph. Unsupported
+operations fall back to eager execution by default or raise with `fullgraph=True`.
+Calls with float16 or int32 tensor arguments run eagerly for that call only. Closure
+variables, globals and arbitrary object attributes are frozen at trace time. Pass changing
+values as tensor inputs or declared static arguments.
 
 Load an ONNX file for inference with `Session`, or request a slot-backed trainable model with
 `load(..., trainable="auto")`:

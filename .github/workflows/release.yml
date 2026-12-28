@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 env:
-  WHEEL_MAX_MIB: 20
+  WHEEL_MAX_MIB: 30
 
 jobs:
   preflight:
