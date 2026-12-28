@@ -55,8 +55,10 @@ pub(super) fn non_max_suppression(
     let boxes = boxes.read()?.iter::<f32>().collect::<Vec<_>>();
     let scores = scores.read()?.iter::<f32>().collect::<Vec<_>>();
     let corners = boxes
-        .chunks_exact(4)
-        .map(|sides| Corners::new([sides[0], sides[1], sides[2], sides[3]], is_center))
+        .as_chunks()
+        .0
+        .iter()
+        .map(|&sides| Corners::new(sides, is_center))
         .collect::<Vec<_>>();
 
     let mut selected = Vec::new();
