@@ -36,6 +36,8 @@ pub(in crate::interpreter) fn rnn(
         )));
     }
     let dtype = input.dtype();
+    let states = [sequence, 1, batch, hidden];
+    common::check_outputs(node.outputs.len(), states, dtype, device)?;
     let weight = weight.cast(dtype).reshape([hidden, input_size]);
     let recurrent = recurrent.cast(dtype).reshape([hidden, hidden]);
     let bias = match bias {

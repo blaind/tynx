@@ -9,7 +9,7 @@
 #[cfg(feature = "training")]
 use burn::tensor::module::embedding as burn_embedding;
 use burn::tensor::{
-    Bool, DType, Device, Distribution, IndexingUpdateOp, Int, Slice, Tensor, TensorData,
+    Bool, BoolStore, DType, Device, Distribution, IndexingUpdateOp, Int, Slice, Tensor, TensorData,
     activation,
     module::{
         adaptive_avg_pool2d as burn_adaptive_avg_pool2d, avg_pool2d as burn_avg_pool2d,
@@ -22,6 +22,7 @@ use crate::{
     device::{is_host, supports_dtype},
     error::{Result, TynxError},
     host,
+    workspace::{check_result, check_step, check_tensor},
 };
 
 /// Highest tensor rank represented by Tynx.
@@ -107,7 +108,7 @@ fn ensure_same_device(operation: &str, left: &Device, right: &Device) -> Result<
     })
 }
 
-fn broadcast_shape(left: &[usize], right: &[usize]) -> Result<Vec<usize>> {
+pub(crate) fn broadcast_shape(left: &[usize], right: &[usize]) -> Result<Vec<usize>> {
     let rank = left.len().max(right.len());
     let mut output = Vec::with_capacity(rank);
 
@@ -138,6 +139,9 @@ fn broadcast_shape(left: &[usize], right: &[usize]) -> Result<Vec<usize>> {
     Ok(output)
 }
 
+/// The number type of booleans on a device that has bytes. Others need four times as much.
+const SMALLEST_BOOL: DType = DType::Bool(BoolStore::Native);
+
 /// Refuse a reshape that changes the number of elements, on which Burn panics.
 fn check_reshape(from: &[usize], to: &[usize]) -> Result<()> {
     let elements = |dims: &[usize]| {
@@ -166,7 +170,8 @@ fn check_expand(from: &[usize], to: &[usize]) -> Result<()> {
     )))
 }
 
-fn validate_matmul_shapes(left: &[usize], right: &[usize]) -> Result<()> {
+/// The shape of a product of matrices or batches of them.
+fn matmul_shape(left: &[usize], right: &[usize]) -> Result<Vec<usize>> {
     if left.len() != right.len() || left.len() < 2 {
         return Err(TynxError::Shape(format!(
             "matmul requires matching ranks >= 2, got {} and {}",
@@ -183,8 +188,9 @@ fn validate_matmul_shapes(left: &[usize], right: &[usize]) -> Result<()> {
         )));
     }
 
-    broadcast_shape(&left[..left.len() - 2], &right[..right.len() - 2])?;
-    Ok(())
+    let mut output = broadcast_shape(&left[..left.len() - 2], &right[..right.len() - 2])?;
+    output.extend([left[left.len() - 2], right[right.len() - 1]]);
+    Ok(output)
 }
 
 fn pad_zero_axes(mut tensor: DynTensor) -> Result<DynTensor> {
@@ -751,6 +757,7 @@ macro_rules! impl_concat {
                 let first_dims = first.dims();
                 let first_dtype = first.dtype();
                 let first_device = first.device();
+                let mut output_dims = first_dims.clone();
                 for tensor in tensors.iter().skip(1) {
                     if tensor.dtype() != first_dtype {
                         return Err(TynxError::Shape(
@@ -773,7 +780,9 @@ macro_rules! impl_concat {
                             "concatenation shapes differ outside axis {dim}: {first_dims:?} and {dims:?}"
                         )));
                     }
+                    output_dims[dim] = output_dims[dim].saturating_add(dims[dim]);
                 }
+                check_step(&output_dims, first_dtype, &first_device)?;
 
                 Ok(match rank {
                     1 => Self::R1(Tensor::cat(
@@ -1483,6 +1492,7 @@ impl DynTensor {
         dtype: DType,
     ) -> Result<Self> {
         let dtype = stored_dtype(dtype, device);
+        check_tensor(dims, dtype, device)?;
         Ok(match dims {
             [d0] => Self::R1(Tensor::<1>::random([*d0], distribution, (device, dtype))),
             [d0, d1] => Self::R2(Tensor::<2>::random(
@@ -1517,6 +1527,7 @@ impl DynTensor {
     /// Create a floating-point tensor filled with one value and an explicit dtype.
     pub fn full(dims: &[usize], value: f64, device: &Device, dtype: DType) -> Result<Self> {
         let dtype = stored_dtype(dtype, device);
+        check_tensor(dims, dtype, device)?;
         Ok(match dims {
             [d0] => Self::R1(Tensor::<1>::full([*d0], value, (device, dtype))),
             [d0, d1] => Self::R2(Tensor::<2>::full([*d0, *d1], value, (device, dtype))),
@@ -1562,6 +1573,7 @@ impl DynTensor {
             )));
         }
         check_expand(&self.dims(), dims)?;
+        check_tensor(dims, self.dtype(), &self.device())?;
         // Burn cannot expand to an empty dimension.
         if dims.contains(&0) {
             return Self::empty(dims, &self.device(), self.dtype());
@@ -1624,7 +1636,11 @@ impl DynTensor {
                 self.rank()
             )));
         }
-        ensure_same_device("select", &self.device(), &indices.device())?;
+        let device = self.device();
+        ensure_same_device("select", &device, &indices.device())?;
+        let mut output_dims = self.dims();
+        output_dims[dim] = indices.dims().iter().product();
+        check_step(&output_dims, self.dtype(), &device)?;
         Ok(select_dyn!(self, dim, indices, DynTensor))
     }
 
@@ -1883,7 +1899,8 @@ impl DynTensor {
 
     /// Multiply matrices or batches of matrices with matching runtime ranks.
     pub fn matmul(self, other: Self) -> Result<Self> {
-        ensure_same_device("matmul", &self.device(), &other.device())?;
+        let device = self.device();
+        ensure_same_device("matmul", &device, &other.device())?;
         let left_dims = self.dims();
         let right_dims = other.dims();
         match (left_dims.as_slice(), right_dims.as_slice()) {
@@ -1920,16 +1937,9 @@ impl DynTensor {
             }
             _ => {}
         }
-        validate_matmul_shapes(&left_dims, &right_dims)?;
+        let output_dims = matmul_shape(&left_dims, &right_dims)?;
+        check_step(&output_dims, self.dtype(), &device)?;
         if left_dims.contains(&0) || right_dims.contains(&0) {
-            let mut output_dims = broadcast_shape(
-                &left_dims[..left_dims.len() - 2],
-                &right_dims[..right_dims.len() - 2],
-            )?;
-            output_dims.extend([
-                left_dims[left_dims.len() - 2],
-                right_dims[right_dims.len() - 1],
-            ]);
             let left = pad_zero_axes(self)?;
             let right = pad_zero_axes(other)?;
             let output = left.matmul(right)?;
@@ -2024,7 +2034,7 @@ impl DynTensor {
 
     /// Compare two tensors for equality with multidirectional broadcasting.
     pub fn equal_broadcast(self, other: Self) -> Result<DynBool> {
-        let (left, right) = Self::broadcast_pair(self, other)?;
+        let (left, right) = Self::broadcast_pair_to(self, other, SMALLEST_BOOL)?;
         Ok(zip_float_bool!(left, right, |left, right| left.equal(right)))
     }
 
@@ -2035,7 +2045,7 @@ impl DynTensor {
 
     /// Compare two tensors using greater-than with multidirectional broadcasting.
     pub fn greater_broadcast(self, other: Self) -> Result<DynBool> {
-        let (left, right) = Self::broadcast_pair(self, other)?;
+        let (left, right) = Self::broadcast_pair_to(self, other, SMALLEST_BOOL)?;
         Ok(zip_float_bool!(left, right, |left, right| left.greater(right)))
     }
 
@@ -2046,7 +2056,7 @@ impl DynTensor {
 
     /// Compare two tensors using greater-or-equal with multidirectional broadcasting.
     pub fn greater_equal_broadcast(self, other: Self) -> Result<DynBool> {
-        let (left, right) = Self::broadcast_pair(self, other)?;
+        let (left, right) = Self::broadcast_pair_to(self, other, SMALLEST_BOOL)?;
         Ok(zip_float_bool!(left, right, |left, right| left.greater_equal(right)))
     }
 
@@ -2057,7 +2067,7 @@ impl DynTensor {
 
     /// Compare two tensors using less-than with multidirectional broadcasting.
     pub fn less_broadcast(self, other: Self) -> Result<DynBool> {
-        let (left, right) = Self::broadcast_pair(self, other)?;
+        let (left, right) = Self::broadcast_pair_to(self, other, SMALLEST_BOOL)?;
         Ok(zip_float_bool!(left, right, |left, right| left.lower(right)))
     }
 
@@ -2068,7 +2078,7 @@ impl DynTensor {
 
     /// Compare two tensors using less-or-equal with multidirectional broadcasting.
     pub fn less_equal_broadcast(self, other: Self) -> Result<DynBool> {
-        let (left, right) = Self::broadcast_pair(self, other)?;
+        let (left, right) = Self::broadcast_pair_to(self, other, SMALLEST_BOOL)?;
         Ok(zip_float_bool!(left, right, |left, right| left.lower_equal(right)))
     }
 
@@ -2164,8 +2174,16 @@ impl DynTensor {
     }
 
     fn broadcast_pair(left: Self, right: Self) -> Result<(Self, Self)> {
-        ensure_same_device("elementwise operation", &left.device(), &right.device())?;
-        broadcast_shape(&left.dims(), &right.dims())?;
+        let dtype = left.dtype();
+        Self::broadcast_pair_to(left, right, dtype)
+    }
+
+    /// Broadcast two tensors for an operation that stores its result as `output`.
+    fn broadcast_pair_to(left: Self, right: Self, output: DType) -> Result<(Self, Self)> {
+        let device = left.device();
+        ensure_same_device("elementwise operation", &device, &right.device())?;
+        let dims = broadcast_shape(&left.dims(), &right.dims())?;
+        check_step(&dims, output, &device)?;
         let rank = left.rank().max(right.rank());
         Ok((left.to_rank(rank)?, right.to_rank(rank)?))
     }
@@ -2478,6 +2496,7 @@ impl DynTensor {
         let output_shape = broadcast_shape(&output_shape, &otherwise.dims())?;
         let rank = output_shape.len();
         let dtype = then.dtype();
+        check_step(&output_shape, dtype, &then.device())?;
         Ok(where_float!(
             condition.to_rank(rank)?.expand(&output_shape)?,
             then.to_rank(rank)?.expand(&output_shape)?,
@@ -2519,6 +2538,7 @@ impl DynInt {
         dtype: DType,
     ) -> Result<Self> {
         let dtype = stored_dtype(dtype, device);
+        check_tensor(dims, dtype, device)?;
         ensure_dtype_supported(dtype, device)?;
         Ok(match dims {
             [d0] => Self::R1(Tensor::<1, Int>::random(
@@ -2591,6 +2611,7 @@ impl DynInt {
             return Err(does_not_fit(declared, dtype));
         }
         ensure_dtype_supported(dtype, device)?;
+        check_tensor(dims, dtype, device)?;
         Ok(match dims {
             [d0] => Self::R1(Tensor::<1, Int>::full([*d0], value, (device, dtype))),
             [d0, d1] => Self::R2(Tensor::<2, Int>::full([*d0, *d1], value, (device, dtype))),
@@ -2640,6 +2661,7 @@ impl DynInt {
             )));
         }
         check_expand(&self.dims(), dims)?;
+        check_tensor(dims, self.dtype(), &self.device())?;
         // Burn cannot expand to an empty dimension.
         if dims.contains(&0) {
             return Self::empty(dims, &self.device(), self.dtype());
@@ -2782,7 +2804,11 @@ impl DynInt {
                 self.rank()
             )));
         }
-        ensure_same_device("select", &self.device(), &indices.device())?;
+        let device = self.device();
+        ensure_same_device("select", &device, &indices.device())?;
+        let mut output_dims = self.dims();
+        output_dims[dim] = indices.dims().iter().product();
+        check_step(&output_dims, self.dtype(), &device)?;
         Ok(select_dyn!(self, dim, indices, DynInt))
     }
 
@@ -3097,8 +3123,10 @@ impl DynInt {
 
     /// Multiply matrices or batches of matrices with matching runtime ranks.
     pub fn matmul(self, other: Self) -> Result<Self> {
-        ensure_same_device("matmul", &self.device(), &other.device())?;
-        validate_matmul_shapes(&self.dims(), &other.dims())?;
+        let device = self.device();
+        ensure_same_device("matmul", &device, &other.device())?;
+        let output_dims = matmul_shape(&self.dims(), &other.dims())?;
+        check_step(&output_dims, self.dtype(), &device)?;
         Ok(match (self, other) {
             (Self::R2(left), Self::R2(right)) => Self::R2(left.matmul(right)),
             (Self::R3(left), Self::R3(right)) => Self::R3(left.matmul(right)),
@@ -3260,7 +3288,7 @@ impl DynInt {
 
     /// Compare two integer tensors for equality with multidirectional broadcasting.
     pub fn equal_broadcast(self, other: Self) -> Result<DynBool> {
-        let (left, right) = Self::broadcast_pair(self, other)?;
+        let (left, right) = Self::broadcast_pair_to(self, other, SMALLEST_BOOL)?;
         Ok(zip_int_bool!(left, right, |left, right| left.equal(right)))
     }
 
@@ -3271,7 +3299,7 @@ impl DynInt {
 
     /// Compare two integer tensors using greater-than with multidirectional broadcasting.
     pub fn greater_broadcast(self, other: Self) -> Result<DynBool> {
-        let (left, right) = Self::broadcast_pair(self, other)?;
+        let (left, right) = Self::broadcast_pair_to(self, other, SMALLEST_BOOL)?;
         Ok(zip_int_bool!(left, right, |left, right| left.greater(right)))
     }
 
@@ -3282,7 +3310,7 @@ impl DynInt {
 
     /// Compare two integer tensors using greater-or-equal with multidirectional broadcasting.
     pub fn greater_equal_broadcast(self, other: Self) -> Result<DynBool> {
-        let (left, right) = Self::broadcast_pair(self, other)?;
+        let (left, right) = Self::broadcast_pair_to(self, other, SMALLEST_BOOL)?;
         Ok(zip_int_bool!(left, right, |left, right| left.greater_equal(right)))
     }
 
@@ -3293,7 +3321,7 @@ impl DynInt {
 
     /// Compare two integer tensors using less-than with multidirectional broadcasting.
     pub fn less_broadcast(self, other: Self) -> Result<DynBool> {
-        let (left, right) = Self::broadcast_pair(self, other)?;
+        let (left, right) = Self::broadcast_pair_to(self, other, SMALLEST_BOOL)?;
         Ok(zip_int_bool!(left, right, |left, right| left.lower(right)))
     }
 
@@ -3304,7 +3332,7 @@ impl DynInt {
 
     /// Compare two integer tensors using less-or-equal with multidirectional broadcasting.
     pub fn less_equal_broadcast(self, other: Self) -> Result<DynBool> {
-        let (left, right) = Self::broadcast_pair(self, other)?;
+        let (left, right) = Self::broadcast_pair_to(self, other, SMALLEST_BOOL)?;
         Ok(zip_int_bool!(left, right, |left, right| left.lower_equal(right)))
     }
 
@@ -3314,8 +3342,16 @@ impl DynInt {
     }
 
     fn broadcast_pair(left: Self, right: Self) -> Result<(Self, Self)> {
-        ensure_same_device("elementwise operation", &left.device(), &right.device())?;
-        broadcast_shape(&left.dims(), &right.dims())?;
+        let dtype = left.dtype();
+        Self::broadcast_pair_to(left, right, dtype)
+    }
+
+    /// Broadcast two tensors for an operation that stores its result as `output`.
+    fn broadcast_pair_to(left: Self, right: Self, output: DType) -> Result<(Self, Self)> {
+        let device = left.device();
+        ensure_same_device("elementwise operation", &device, &right.device())?;
+        let dims = broadcast_shape(&left.dims(), &right.dims())?;
+        check_step(&dims, output, &device)?;
         let rank = left.rank().max(right.rank());
         Ok((left.to_rank(rank)?, right.to_rank(rank)?))
     }
@@ -3365,6 +3401,7 @@ impl DynInt {
         let output_shape = broadcast_shape(&output_shape, &otherwise.dims())?;
         let rank = output_shape.len();
         let dtype = then.dtype();
+        check_step(&output_shape, dtype, &then.device())?;
         Ok(where_int!(
             condition.to_rank(rank)?.expand(&output_shape)?,
             then.to_rank(rank)?.expand(&output_shape)?,
@@ -3460,6 +3497,7 @@ impl DynBool {
             .enumerate()
             .filter_map(|(offset, set)| set.then_some(offset))
             .collect::<Vec<_>>();
+        check_result(&[dims.len(), set.len()], DType::I64, &device)?;
         let mut coordinates = Vec::with_capacity(dims.len() * set.len());
         for axis in 0..dims.len() {
             let stride = dims[axis + 1..].iter().product::<usize>();
@@ -3497,6 +3535,7 @@ impl DynBool {
             )));
         }
         check_expand(&self.dims(), dims)?;
+        check_tensor(dims, self.dtype(), &self.device())?;
         // Burn cannot expand to an empty dimension.
         if dims.contains(&0) {
             return Self::empty(dims, &self.device());
@@ -3559,7 +3598,11 @@ impl DynBool {
                 self.rank()
             )));
         }
-        ensure_same_device("select", &self.device(), &indices.device())?;
+        let device = self.device();
+        ensure_same_device("select", &device, &indices.device())?;
+        let mut output_dims = self.dims();
+        output_dims[dim] = indices.dims().iter().product();
+        check_step(&output_dims, self.dtype(), &device)?;
         Ok(select_dyn!(self, dim, indices, DynBool))
     }
 
@@ -3733,6 +3776,7 @@ impl DynBool {
         let output_shape = broadcast_shape(&condition.dims(), &then.dims())?;
         let output_shape = broadcast_shape(&output_shape, &otherwise.dims())?;
         let rank = output_shape.len();
+        check_step(&output_shape, then.dtype(), &then.device())?;
         Ok(where_bool!(
             condition.to_rank(rank)?.expand(&output_shape)?,
             then.to_rank(rank)?.expand(&output_shape)?,
@@ -3741,8 +3785,10 @@ impl DynBool {
     }
 
     fn broadcast_pair(left: Self, right: Self) -> Result<(Self, Self)> {
-        ensure_same_device("elementwise operation", &left.device(), &right.device())?;
-        broadcast_shape(&left.dims(), &right.dims())?;
+        let device = left.device();
+        ensure_same_device("elementwise operation", &device, &right.device())?;
+        let dims = broadcast_shape(&left.dims(), &right.dims())?;
+        check_step(&dims, left.dtype(), &device)?;
         let rank = left.rank().max(right.rank());
         Ok((left.to_rank(rank)?, right.to_rank(rank)?))
     }

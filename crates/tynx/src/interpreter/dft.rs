@@ -1,10 +1,13 @@
 //! Forward real-input ONNX DFT execution.
 
-use burn::tensor::{Device, Slice, TensorData};
+use burn::tensor::{DType, Device, Slice, TensorData};
 use onnx_ir::node::dft::DftNode;
 
 use super::{Env, resolve};
-use crate::{DynTensor, Result, TynxError, Value};
+use crate::{
+    DynTensor, Result, TynxError, Value,
+    workspace::{check_result, check_step},
+};
 
 pub(super) fn dft(node: &DftNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     if node.config.inverse || !node.config.is_real_input {
@@ -47,6 +50,12 @@ fn forward_real(
     let mut signal = input.reshape(signal_dims.clone())?;
     let input_length = signal_dims[axis];
     let length = dft_length.unwrap_or(input_length).max(1);
+    let frequencies = if onesided { length / 2 + 1 } else { length };
+    let mut output_dims = signal_dims.clone();
+    output_dims[axis] = frequencies;
+    output_dims.push(2);
+    check_result(&output_dims, dtype, device)?;
+    check_step(&[length, frequencies], DType::F64, device)?;
 
     if length < input_length {
         let end = isize::try_from(length)
@@ -60,8 +69,6 @@ fn forward_real(
         let zeros = DynTensor::full(&padding_dims, 0.0, device, dtype)?;
         signal = DynTensor::concat(vec![signal, zeros], axis)?;
     }
-
-    let frequencies = if onesided { length / 2 + 1 } else { length };
     let matrix_elements = length
         .checked_mul(frequencies)
         .ok_or_else(|| TynxError::Shape("DFT matrix size overflow".to_string()))?;

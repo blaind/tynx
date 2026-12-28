@@ -37,6 +37,7 @@ mod recurrent;
 mod reduction;
 mod resize;
 pub(crate) mod resolve;
+mod results;
 mod scaler;
 mod scatter;
 mod selection;
@@ -64,6 +65,7 @@ use crate::{
     device::{host_device, is_host},
     host,
     session::BodyValues,
+    workspace::{RoomScope, Workspace},
 };
 
 /// Values available to nodes, keyed by ONNX argument name.
@@ -109,7 +111,7 @@ pub(crate) fn preserve_attributes(data: &[u8], graph: &mut OnnxGraph) -> Result<
 ///
 /// The call waits for device tensors that the operator reads on the host.
 pub fn execute(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value>> {
-    host::waiting(execute_async(node, env, device, None))
+    host::waiting(execute_async(node, env, device, None, None))
 }
 
 /// Execute one ONNX node, awaiting what it reads on the host if the run is asynchronous.
@@ -118,12 +120,20 @@ pub(crate) async fn execute_async(
     env: &Env,
     device: &Device,
     bodies: Option<&BodyValues>,
+    workspace: Option<&Workspace>,
 ) -> Result<Vec<Value>> {
     match node {
-        Node::If(node) => control_flow::if_node(node, env, device, bodies).await,
-        Node::Loop(node) => control_flow::loop_node(node, env, device, bodies).await,
-        Node::Scan(node) => control_flow::scan(node, env, device, bodies).await,
-        node => host::step(|| execute_operator(node, env, device)).await,
+        Node::If(node) => control_flow::if_node(node, env, device, bodies, workspace).await,
+        Node::Loop(node) => control_flow::loop_node(node, env, device, bodies, workspace).await,
+        Node::Scan(node) => control_flow::scan(node, env, device, bodies, workspace).await,
+        node => {
+            let room = workspace.map(Workspace::room);
+            host::step(|| {
+                let _room = RoomScope::enter(room);
+                execute_operator(node, env, device)
+            })
+            .await
+        }
     }
 }
 
@@ -175,6 +185,7 @@ fn execute_operator(node: &Node, env: &Env, device: &Device) -> Result<Vec<Value
     if let Some(value) = unary::on_number(node, env, device)? {
         return Ok(vec![value]);
     }
+    results::check(node, env, device)?;
     dispatch(node, env, device)
 }
 

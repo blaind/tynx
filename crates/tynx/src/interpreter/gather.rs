@@ -5,7 +5,7 @@ use onnx_ir::node::{
     gather::GatherNode, gather_elements::GatherElementsNode, gathernd::GatherNDNode,
 };
 
-use super::{Env, resolve, shape};
+use super::{Env, resolve, results, shape};
 use crate::{DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value, tensor::check_index};
 
 pub(super) fn gather(node: &GatherNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
@@ -43,8 +43,12 @@ pub fn gather_values(data: Value, indices: Value, axis: usize, device: &Device) 
             data_dims.len()
         ))
     })?;
-    let indices = indices_in(indices, axis_size, device)?
-        .reshape(vec![indices_dims.iter().product::<usize>()])?;
+    let indices_count = indices_dims.iter().product::<usize>();
+    let mut output_dims = data_dims[..axis].to_vec();
+    output_dims.extend(indices_dims);
+    output_dims.extend_from_slice(&data_dims[axis + 1..]);
+    results::check_from(&data, &output_dims, device)?;
+    let indices = indices_in(indices, axis_size, device)?.reshape(vec![indices_count])?;
     let selected = match data {
         Value::Tensor(data) => Value::Tensor(data.select(axis, indices)?),
         Value::Int(data) => Value::Int(data.select(axis, indices)?),
@@ -56,9 +60,6 @@ pub fn gather_values(data: Value, indices: Value, axis: usize, device: &Device) 
         }
     };
 
-    let mut output_dims = data_dims[..axis].to_vec();
-    output_dims.extend(indices_dims);
-    output_dims.extend_from_slice(&data_dims[axis + 1..]);
     shape::reshape_value(selected, output_dims, device)
 }
 
@@ -85,6 +86,7 @@ pub(super) fn gather_elements(
             data_dims.len()
         ))
     })?;
+    results::check_from(&data, &indices_dims, device)?;
     let indices = indices_in(indices, axis_size, device)?;
     let output = match data {
         Value::Tensor(data) => Value::Tensor(data.gather(node.config.axis, indices)?),
@@ -127,11 +129,12 @@ pub(super) fn gather_nd(node: &GatherNDNode, env: &Env, device: &Device) -> Resu
         }
     }
 
+    let mut dims = indices_dims[..indices_rank - 1].to_vec();
+    dims.extend_from_slice(&data_dims[batch + tuple_size..]);
+    results::check_from(&data, &dims, device)?;
     let mut indices = indices_tensor(indices, device)?;
     // Burn rejects zero index tuples. The result still has the unindexed suffix.
     if indices_dims[..indices_rank - 1].contains(&0) {
-        let mut dims = indices_dims[..indices_rank - 1].to_vec();
-        dims.extend_from_slice(&data_dims[batch + tuple_size..]);
         let empty = match data {
             Value::Tensor(t) => Value::Tensor(DynTensor::full(&dims, 0., device, t.dtype())?),
             Value::Int(t) => Value::Int(DynInt::full(&dims, 0, device, t.dtype())?),

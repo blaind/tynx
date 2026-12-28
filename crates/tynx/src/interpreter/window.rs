@@ -12,7 +12,7 @@ use onnx_ir::{
 };
 
 use super::{Env, resolve, shape};
-use crate::{DynTensor, Result, TynxError, Value};
+use crate::{DynTensor, Result, TynxError, Value, workspace::check_result};
 
 pub(super) fn hann_window(node: &HannWindowNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     generate(
@@ -81,6 +81,7 @@ fn generate(
 ) -> Result<Vec<Value>> {
     let size = resolve_size(node_name, inputs, size, env, device)?;
     shape::check_output("window", &[size])?;
+    check_result(&[size], dtype, device)?;
     let output = match kind {
         WindowKind::Hann => signal::hann_window(size, periodic, (device, dtype)),
         WindowKind::Hamming => signal::hamming_window(size, periodic, (device, dtype)),

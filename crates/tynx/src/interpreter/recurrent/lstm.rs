@@ -64,6 +64,8 @@ pub(in crate::interpreter) fn lstm(
         }
     }
 
+    let states = [sequence, directions, batch, hidden];
+    common::check_outputs(node.outputs.len(), states, input.dtype(), device)?;
     let run = |index, reverse| {
         let slice = |value: &Tensor<3>| value.clone().narrow(0, index, 1);
         let direction = Direction {

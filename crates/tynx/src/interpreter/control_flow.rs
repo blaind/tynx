@@ -1,16 +1,17 @@
 //! ONNX If, Loop, and Scan execution.
 
-use burn::tensor::{Device, Slice};
+use burn::tensor::{DType, Device, Slice};
 use onnx_ir::{
     ir::{ArgType, Argument, Node, OnnxGraph},
     node::{if_node::IfNode, loop_node::LoopNode, scan_node::ScanNode},
 };
 
-use super::{Env, cast::cast_value, resolve, shape};
+use super::{Env, cast::cast_value, resolve, results, shape};
 use crate::{
     DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value, host,
     initializer::is_env_key,
     session::{BodyValues, run_graph},
+    workspace::{Room, RoomScope, Workspace, check_result, check_results, value_bytes},
 };
 
 pub(super) async fn if_node(
@@ -18,6 +19,7 @@ pub(super) async fn if_node(
     env: &Env,
     device: &Device,
     bodies: Option<&BodyValues>,
+    workspace: Option<&Workspace>,
 ) -> Result<Vec<Value>> {
     let condition =
         host::step(|| condition(resolve::setting(env, &node.name, &node.inputs, 0, device)?))
@@ -36,7 +38,8 @@ pub(super) async fn if_node(
         &node.config.scope_ref_names,
         device,
     )?;
-    run_graph(branch, &mut branch_env, device, bodies).await?;
+    let workspace = workspace.map(|outer| outer.of_body(0));
+    run_graph(branch, &mut branch_env, device, bodies, workspace).await?;
     graph_outputs(branch, &branch_env)
 }
 
@@ -45,6 +48,7 @@ pub(super) async fn loop_node(
     env: &Env,
     device: &Device,
     bodies: Option<&BodyValues>,
+    workspace: Option<&Workspace>,
 ) -> Result<Vec<Value>> {
     let body = &node.config.body;
     if body.inputs.len() < 2 {
@@ -72,6 +76,9 @@ pub(super) async fn loop_node(
         .collect::<Result<Vec<_>>>()?;
     let mut scans = vec![Vec::new(); scan_count];
     let mut iteration = 0_i64;
+    // The first iteration gets values of the graph around it, which count there.
+    let mut carried_bytes = 0;
+    let mut collected_bytes = 0;
 
     while keep_going && max_trip.is_none_or(|limit| iteration < limit) {
         if iteration >= 1_000_000 {
@@ -99,7 +106,8 @@ pub(super) async fn loop_node(
         for (input, value) in body.inputs[2..].iter().zip(&carried) {
             inner_env.insert(input.name.clone(), value.clone());
         }
-        run_graph(body, &mut inner_env, device, bodies).await?;
+        let inside = workspace.map(|outer| outer.of_body(carried_bytes + collected_bytes));
+        run_graph(body, &mut inner_env, device, bodies, inside).await?;
 
         keep_going = host::step(|| condition(output(&inner_env, &body.outputs[0])?)).await?;
         for (index, value) in carried.iter_mut().enumerate() {
@@ -111,13 +119,21 @@ pub(super) async fn loop_node(
                 &body.outputs[1 + carried_count + index],
             )?);
         }
+        if workspace.is_some() {
+            carried_bytes = held_bytes(&carried);
+            collected_bytes += last_bytes(&scans);
+        }
         iteration += 1;
     }
 
     let mut values = carried;
-    for (scan, element) in scans.into_iter().zip(&body.outputs[1 + carried_count..]) {
-        values.push(stack(scan, 0, element, device)?);
-    }
+    let stacks = scans
+        .into_iter()
+        .zip(&body.outputs[1 + carried_count..])
+        .map(|(scan, element)| Stack::new(scan, 0, element))
+        .collect::<Result<Vec<_>>>()?;
+    let room = workspace.map(|outer| outer.room().without(carried_bytes));
+    values.extend(stack_all(stacks, room, device)?);
     Ok(values)
 }
 
@@ -126,6 +142,7 @@ pub(super) async fn scan(
     env: &Env,
     device: &Device,
     bodies: Option<&BodyValues>,
+    workspace: Option<&Workspace>,
 ) -> Result<Vec<Value>> {
     let config = &node.config;
     let body = &config.body;
@@ -171,6 +188,7 @@ pub(super) async fn scan(
             leading,
             device,
             bodies,
+            workspace,
         )
         .await;
     }
@@ -183,21 +201,28 @@ pub(super) async fn scan(
             TynxError::Shape("Scan has no batched state or sequence input".to_string())
         })?;
     let mut batched_outputs = vec![Vec::new(); body.outputs.len()];
+    let mut collected_bytes = 0;
     for batch_index in 0..batch {
+        let room = workspace.map(|outer| outer.room().without(collected_bytes));
         let batch_state = host::step(|| {
+            let _room = RoomScope::enter(room);
             state
                 .iter()
                 .map(|value| scan_element(value, 0, batch_index, device))
                 .collect::<Result<Vec<_>>>()
         })
         .await?;
+        let state_bytes = held_bytes(&batch_state);
         let batch_sequences = host::step(|| {
+            let _room = RoomScope::enter(room.map(|room| room.without(state_bytes)));
             sequences
                 .iter()
                 .map(|value| scan_element(value, 0, batch_index, device))
                 .collect::<Result<Vec<_>>>()
         })
         .await?;
+        let batch_bytes = state_bytes + held_bytes(&batch_sequences);
+        let batch_workspace = workspace.map(|outer| outer.of_body(collected_bytes + batch_bytes));
         let outputs = scan_core(
             node,
             env,
@@ -207,17 +232,20 @@ pub(super) async fn scan(
             leading,
             device,
             bodies,
+            batch_workspace.as_ref(),
         )
         .await?;
+        collected_bytes += held_bytes(&outputs);
         for (values, value) in batched_outputs.iter_mut().zip(outputs) {
             values.push(value);
         }
     }
-    batched_outputs
+    let stacks = batched_outputs
         .into_iter()
         .zip(&body.outputs)
-        .map(|(values, element)| stack(values, 0, element, device))
-        .collect()
+        .map(|(values, element)| Stack::new(values, 0, element))
+        .collect::<Result<Vec<_>>>()?;
+    stack_all(stacks, workspace.map(Workspace::room), device)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -230,6 +258,7 @@ async fn scan_core(
     leading: usize,
     device: &Device,
     bodies: Option<&BodyValues>,
+    workspace: Option<&Workspace>,
 ) -> Result<Vec<Value>> {
     let config = &node.config;
     let body = &config.body;
@@ -254,7 +283,11 @@ async fn scan_core(
         }
     }
 
+    // The first iteration gets values of the graph around it, which count there.
+    let mut state_bytes = 0;
+    let mut collected_bytes = 0;
     for iteration in 0..iterations {
+        let mut inside = workspace.map(|outer| outer.of_body(state_bytes + collected_bytes));
         let mut inner_env = body_env(env);
         bind_scope(
             env,
@@ -273,20 +306,33 @@ async fn scan_core(
             } else {
                 iteration
             };
-            let element =
-                host::step(|| scan_element(sequence, axes[index], sequence_index, device)).await?;
-            inner_env.insert(body.inputs[state_count + index].name.clone(), element);
+            let room = inside.as_ref().map(Workspace::room);
+            let element = host::step(|| {
+                let _room = RoomScope::enter(room);
+                scan_element(sequence, axes[index], sequence_index, device)
+            })
+            .await?;
+            let name = &body.inputs[state_count + index].name;
+            if let Some(inside) = &mut inside {
+                inside.insert(name, &element);
+            }
+            inner_env.insert(name.clone(), element);
         }
-        run_graph(body, &mut inner_env, device, bodies).await?;
+        run_graph(body, &mut inner_env, device, bodies, inside).await?;
         for (index, value) in state.iter_mut().enumerate() {
             *value = output(&inner_env, &body.outputs[index])?;
         }
         for (index, values) in outputs.iter_mut().enumerate() {
             values.push(output(&inner_env, &body.outputs[state_count + index])?);
         }
+        if workspace.is_some() {
+            state_bytes = held_bytes(&state);
+            collected_bytes += last_bytes(&outputs);
+        }
     }
 
     let mut values = state;
+    let mut stacks = Vec::with_capacity(scan_output_count);
     let scan_elements = &body.outputs[state_count..];
     for (index, (mut scan_values, element)) in outputs.into_iter().zip(scan_elements).enumerate() {
         if config.scan_output_directions.get(index) == Some(&1) {
@@ -300,8 +346,10 @@ async fn scan_core(
             config.scan_output_axes.get(index).copied().unwrap_or(0),
             output_rank,
         )?;
-        values.push(stack(scan_values, axis, element, device)?);
+        stacks.push(Stack::new(scan_values, axis, element)?);
     }
+    let room = workspace.map(|outer| outer.room().without(state_bytes));
+    values.extend(stack_all(stacks, room, device)?);
     Ok(values)
 }
 
@@ -403,8 +451,20 @@ fn output(env: &Env, argument: &Argument) -> Result<Value> {
         .ok_or_else(|| TynxError::MissingValue(argument.name.clone()))
 }
 
+fn held_bytes(values: &[Value]) -> u64 {
+    values.iter().map(value_bytes).sum()
+}
+
+fn last_bytes(collected: &[Vec<Value>]) -> u64 {
+    let last = collected.iter().filter_map(|values| values.last());
+    last.map(value_bytes).sum()
+}
+
 fn scan_element(value: &Value, axis: usize, index: usize, device: &Device) -> Result<Value> {
-    let mut slices = vec![Slice::full(); shape::value_dims(value).len()];
+    let mut dims = shape::value_dims(value);
+    let mut slices = vec![Slice::full(); dims.len()];
+    dims.remove(axis);
+    check_result(&dims, results::element_type(value), device)?;
     let start = isize::try_from(index)
         .map_err(|_| TynxError::Shape("Scan index exceeds isize".to_string()))?;
     let end = start
@@ -421,44 +481,88 @@ fn scan_element(value: &Value, axis: usize, index: usize, device: &Device) -> Re
             )));
         }
     };
-    let mut dims = shape::value_dims(&sliced);
-    dims.remove(axis);
     shape::reshape_value(sliced, dims, device)
 }
 
-/// Stack per-iteration values; `element` is the body output that produced them.
-fn stack(values: Vec<Value>, axis: usize, element: &Argument, device: &Device) -> Result<Value> {
-    if values.is_empty() {
-        return Err(TynxError::Shape(
-            "cannot materialize an empty control-flow scan output".to_string(),
-        ));
-    }
-    let scalars = matches!(values.first(), Some(Value::Scalar(_)));
-    let expanded = values
-        .into_iter()
-        .map(|value| {
-            let value = value.on_device(device)?.ok_or_else(|| {
-                TynxError::Shape("a scan output is on another device".to_string())
-            })?;
-            let mut dims = shape::value_dims(&value);
-            if axis > dims.len() {
-                return Err(TynxError::Shape(format!(
-                    "scan output axis {axis} exceeds rank {}",
-                    dims.len() + 1
-                )));
-            }
-            dims.insert(axis, 1);
-            shape::reshape_value(value, dims, device)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let stacked = concat(expanded, axis)?;
-    match &element.ty {
-        // Scalars do not keep their element type, so restore the declared one.
-        ty if scalars && !matches!(ty, ArgType::Shape(_)) => {
-            cast_value(stacked, ty.elem_type(), device)
+/// The values of all iterations for one output of a control-flow node.
+struct Stack {
+    values: Vec<Value>,
+    axis: usize,
+    dims: Vec<usize>,
+    dtype: DType,
+}
+
+impl Stack {
+    /// Stack `values` along `axis`; `element` is the body output that produced them.
+    fn new(values: Vec<Value>, axis: usize, element: &Argument) -> Result<Self> {
+        let Some(first) = values.first() else {
+            return Err(TynxError::Shape(
+                "cannot materialize an empty control-flow scan output".to_string(),
+            ));
+        };
+        let mut dims = shape::value_dims(first);
+        if axis > dims.len() {
+            return Err(TynxError::Shape(format!(
+                "scan output axis {axis} exceeds rank {}",
+                dims.len() + 1
+            )));
         }
-        _ => Ok(stacked),
+        dims.insert(axis, values.len());
+        let dtype = match (first, &element.ty) {
+            // Scalars do not keep their element type, so restore the declared one.
+            (Value::Scalar(_), ty) if !matches!(ty, ArgType::Shape(_)) => ty.elem_type(),
+            (value, _) => results::element_type(value),
+        };
+        Ok(Self {
+            values,
+            axis,
+            dims,
+            dtype,
+        })
     }
+
+    fn into_value(self, device: &Device) -> Result<Value> {
+        let scalars = matches!(self.values.first(), Some(Value::Scalar(_)));
+        let expanded = self
+            .values
+            .into_iter()
+            .map(|value| {
+                let value = value.on_device(device)?.ok_or_else(|| {
+                    TynxError::Shape("a scan output is on another device".to_string())
+                })?;
+                let mut dims = shape::value_dims(&value);
+                if self.axis > dims.len() {
+                    return Err(TynxError::Shape(format!(
+                        "scan output axis {} exceeds rank {}",
+                        self.axis,
+                        dims.len() + 1
+                    )));
+                }
+                dims.insert(self.axis, 1);
+                shape::reshape_value(value, dims, device)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let stacked = concat(expanded, self.axis)?;
+        if scalars {
+            cast_value(stacked, self.dtype, device)
+        } else {
+            Ok(stacked)
+        }
+    }
+}
+
+/// Build all stacks if they fit into `room`. The values that they are made of go away with that.
+fn stack_all(stacks: Vec<Stack>, room: Option<Room>, device: &Device) -> Result<Vec<Value>> {
+    let _room = RoomScope::enter(room);
+    let sizes = stacks
+        .iter()
+        .map(|stack| (stack.dims.as_slice(), stack.dtype))
+        .collect::<Vec<_>>();
+    check_results(&sizes, device)?;
+    stacks
+        .into_iter()
+        .map(|stack| stack.into_value(device))
+        .collect()
 }
 
 fn concat(values: Vec<Value>, axis: usize) -> Result<Value> {
@@ -533,7 +637,8 @@ mod tests {
             ArgType::Tensor(TensorType::new(DType::F32, 1, None)),
         );
 
-        let output = stack(values, 0, &element, &device)
+        let output = Stack::new(values, 0, &element)
+            .and_then(|stack| stack.into_value(&device))
             .unwrap()
             .into_tensor()
             .unwrap();
@@ -554,7 +659,8 @@ mod tests {
         ];
         let element = Argument::new("scan_out", ArgType::ScalarNative(DType::F32));
 
-        let output = stack(values, 0, &element, &device)
+        let output = Stack::new(values, 0, &element)
+            .and_then(|stack| stack.into_value(&device))
             .unwrap()
             .into_tensor()
             .unwrap();

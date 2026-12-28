@@ -18,7 +18,9 @@ use onnx_ir::{
 };
 
 use super::{Env, resolve};
-use crate::{DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value};
+use crate::{
+    DynBool, DynInt, DynTensor, Result, Scalar, TynxError, Value, workspace::check_result,
+};
 
 pub(super) fn shape_of(node: &ShapeNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let input = resolve::first(env, &node.name, &node.inputs, device)?;
@@ -92,6 +94,7 @@ pub(super) fn constant_of_shape(
         return Ok(vec![Value::Scalar(fill)]);
     }
 
+    check_result(&dims, dtype, device)?;
     let output = if dtype.is_float() {
         Value::Tensor(DynTensor::full(&dims, fill.as_f64(), device, dtype)?)
     } else if dtype.is_int() || dtype.is_uint() {

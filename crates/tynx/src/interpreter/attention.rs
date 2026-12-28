@@ -4,7 +4,10 @@ use burn::tensor::{Device, TensorData};
 use onnx_ir::node::attention::{AttentionNode, AttentionQkMatmulOutputMode as QkOutputMode};
 
 use super::{Env, matrix, resolve, shape};
-use crate::{DynBool, DynTensor, Result, TynxError, Value};
+use crate::{
+    DynBool, DynTensor, Result, TynxError, Value,
+    workspace::{check_results, check_step},
+};
 
 pub(super) fn attention(node: &AttentionNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let query_input = resolve::at(env, &node.name, &node.inputs, 0, device)?.into_tensor()?;
@@ -25,10 +28,37 @@ pub(super) fn attention(node: &AttentionNode, env: &Env, device: &Device) -> Res
     }
 
     let mut past_length = 0;
-    if has_input(node, 4) {
+    let past = if has_input(node, 4) {
         let past_key = resolve::at(env, &node.name, &node.inputs, 4, device)?.into_tensor()?;
         let past_value = resolve::at(env, &node.name, &node.inputs, 5, device)?.into_tensor()?;
         past_length = past_key.dims()[2];
+        Some((past_key, past_value))
+    } else {
+        None
+    };
+    let present_dims = |new: &DynTensor| {
+        let mut dims = new.dims();
+        dims[2] = dims[2].saturating_add(past_length);
+        dims
+    };
+    let present = [present_dims(&key), present_dims(&value)];
+    let mut output_dims = query.dims();
+    output_dims[3] = present[1][3];
+    let mut score_dims = query.dims();
+    score_dims[3] = present[0][2];
+    let results = [
+        (output_dims.as_slice(), query.dtype()),
+        (&present[0], key.dtype()),
+        (&present[1], value.dtype()),
+        (&score_dims, query.dtype()),
+    ];
+    let count = if node.outputs.len() < 3 {
+        1
+    } else {
+        node.outputs.len()
+    };
+    check_results(&results[..count.min(results.len())], device)?;
+    if let Some((past_key, past_value)) = past {
         key = DynTensor::concat(vec![past_key, key], 2)?;
         value = DynTensor::concat(vec![past_value, value], 2)?;
     }
@@ -186,10 +216,12 @@ fn repeat_heads(input: DynTensor, q_heads: usize, kv_heads: usize) -> Result<Dyn
     // Each KV head serves `groups` consecutive query heads: [h0, h0, h1, h1, ...].
     let groups = q_heads / kv_heads;
     let dims = input.dims();
+    let output_dims = [dims[0], q_heads, dims[2], dims[3]];
+    check_step(&output_dims, input.dtype(), &input.device())?;
     input
         .reshape(vec![dims[0], dims[1], 1, dims[2] * dims[3]])?
         .repeat(&[1, 1, groups, 1])
-        .reshape(vec![dims[0], q_heads, dims[2], dims[3]])
+        .reshape(output_dims.to_vec())
 }
 
 fn collapse_heads(input: DynTensor) -> Result<DynTensor> {

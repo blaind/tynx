@@ -3,7 +3,7 @@
 use burn::tensor::{Device, Slice};
 use onnx_ir::node::split::{SplitNode, SplitSizesInput};
 
-use super::{Env, resolve, shape};
+use super::{Env, resolve, results, shape};
 use crate::{Result, TynxError, Value};
 
 pub(super) fn split(node: &SplitNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
@@ -36,6 +36,8 @@ pub(super) fn split(node: &SplitNode, env: &Env, device: &Device) -> Result<Vec<
         )));
     }
 
+    // All parts together have as many elements as the input.
+    results::check_from(&input, &dims, device)?;
     let mut offset = 0;
     sizes
         .into_iter()

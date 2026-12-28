@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use burn::tensor::{Device, Slice};
 use onnx_ir::node::slice::{SliceInput, SliceNode};
 
-use super::{Env, resolve, shape};
+use super::{Env, resolve, results, shape};
 use crate::{Result, TynxError, Value};
 
 pub(super) fn slice(node: &SliceNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
@@ -44,6 +44,12 @@ pub(super) fn slice(node: &SliceNode, env: &Env, device: &Device) -> Result<Vec<
         slices[axis] = normalize_slice(start, end, step, dims[axis])?;
     }
 
+    let output_dims = slices
+        .iter()
+        .zip(&dims)
+        .map(|(slice, &size)| slice.output_size(size))
+        .collect::<Vec<_>>();
+    results::check_from(&input, &output_dims, device)?;
     let output = match input {
         Value::Tensor(tensor) => Value::Tensor(tensor.slice(&slices)),
         Value::Int(tensor) => Value::Int(tensor.slice(&slices)),

@@ -6,7 +6,7 @@ use burn::tensor::Device;
 use onnx_ir::{ArgType, Argument, node::einsum::EinsumNode};
 
 use super::{Env, resolve, shape};
-use crate::{DynTensor, Result, TynxError, Value};
+use crate::{DynTensor, Result, TynxError, Value, workspace::check_result};
 
 pub(super) fn einsum(node: &EinsumNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     if node.inputs.len() != 2 {
@@ -26,6 +26,9 @@ pub(super) fn einsum(node: &EinsumNode, env: &Env, device: &Device) -> Result<Ve
         })?;
     let left = resolve::at(env, &node.name, &node.inputs, 0, device)?.into_tensor()?;
     let right = resolve::at(env, &node.name, &node.inputs, 1, device)?.into_tensor()?;
+    if let Some(dims) = parsed.output_dims(&left.dims(), &right.dims()) {
+        check_result(&dims, left.dtype(), device)?;
+    }
     let output = execute_two(left, right, &parsed)?;
     if parsed.output.is_empty() {
         return Ok(vec![shape::reshape_value(
@@ -95,6 +98,18 @@ impl ParsedEinsum {
             return Err(format!("output label '{c}' is not found in any input"));
         }
         Ok(Self { lhs, rhs, output })
+    }
+
+    /// The shape of the result, if the operands have the ranks of the equation.
+    fn output_dims(&self, lhs: &[usize], rhs: &[usize]) -> Option<Vec<usize>> {
+        let size = |label: &char| {
+            let find = |labels: &[char], dims: &[usize]| {
+                let axis = labels.iter().position(|other| other == label)?;
+                dims.get(axis).copied()
+            };
+            find(&self.lhs, lhs).or_else(|| find(&self.rhs, rhs))
+        };
+        self.output.iter().map(size).collect()
     }
 
     fn select(&self, from_lhs: bool, in_other: bool, in_output: bool) -> Vec<char> {

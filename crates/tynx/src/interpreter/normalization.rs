@@ -15,7 +15,7 @@ use onnx_ir::{
 };
 
 use super::{Env, resolve, shape};
-use crate::{DynTensor, Result, TynxError, Value};
+use crate::{DynTensor, Result, TynxError, Value, workspace::check_results};
 
 pub(super) fn batch_normalization(
     node: &BatchNormalizationNode,
@@ -165,9 +165,18 @@ pub fn layer_normalization_values(
     } else {
         output_dtype
     };
-    let input = input.cast(compute_dtype);
     let input_rank = input.rank();
     let axes = (input_rank - normalized_rank..input_rank).collect::<Vec<_>>();
+    let input_dims = input.dims();
+    let mut mean_dims = input_dims.clone();
+    mean_dims[input_rank - normalized_rank..].fill(1);
+    let results = [
+        (input_dims.as_slice(), output_dtype),
+        (&mean_dims, compute_dtype),
+        (&mean_dims, compute_dtype),
+    ];
+    check_results(&results[..output_count], &input.device())?;
+    let input = input.cast(compute_dtype);
     let mean = input.clone().mean_dims(&axes);
     let centered = input.sub_broadcast(mean.clone())?;
     let variance = centered.clone().powi_scalar(2).mean_dims(&axes);

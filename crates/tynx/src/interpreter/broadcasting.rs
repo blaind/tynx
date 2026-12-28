@@ -6,8 +6,8 @@ use onnx_ir::node::{
     tile::{TileInput, TileNode},
 };
 
-use super::{Env, resolve, shape};
-use crate::{Result, TynxError, Value};
+use super::{Env, resolve, results, shape};
+use crate::{Result, TynxError, Value, workspace::check_result};
 
 pub(super) fn expand(node: &ExpandNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     let input = resolve::first(env, &node.name, &node.inputs, device)?;
@@ -23,6 +23,7 @@ pub(super) fn expand(node: &ExpandNode, env: &Env, device: &Device) -> Result<Ve
     };
     let output_dims = expand_dims(&shape::value_dims(&input), &requested)?;
     shape::check_output("Expand", &output_dims)?;
+    check_result(&output_dims, results::element_type(&input), device)?;
     Ok(vec![expand_value(input, output_dims, device)?])
 }
 
@@ -58,6 +59,7 @@ pub(super) fn tile(node: &TileNode, env: &Env, device: &Device) -> Result<Vec<Va
         .map(|(dim, &repeat)| dim.saturating_mul(repeat))
         .collect::<Vec<_>>();
     shape::check_output("Tile", &output_dims)?;
+    results::check_from(&input, &output_dims, device)?;
 
     Ok(vec![match input {
         Value::Tensor(tensor) => Value::Tensor(tensor.repeat(&repeats)),

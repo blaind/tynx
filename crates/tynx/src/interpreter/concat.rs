@@ -4,7 +4,7 @@ use burn::tensor::{DType, Device, TensorData};
 use onnx_ir::{ir::ArgType, node::concat::ConcatNode};
 
 use super::{Env, cast, resolve, shape};
-use crate::{Result, Scalar, TynxError, Value};
+use crate::{Result, Scalar, TynxError, Value, workspace::check_result};
 
 pub(super) fn concat(node: &ConcatNode, env: &Env, device: &Device) -> Result<Vec<Value>> {
     if matches!(
@@ -38,7 +38,8 @@ pub(super) fn concat(node: &ConcatNode, env: &Env, device: &Device) -> Result<Ve
         .into_iter()
         .map(|value| host_to_tensor(value, target, device))
         .collect::<Result<Vec<_>>>()?;
-    validate_shapes(&values, node.config.axis)?;
+    let output_dims = concat_dims(&values, node.config.axis)?;
+    check_result(&output_dims, target, device)?;
 
     let output = if target.is_float() {
         let tensors = values
@@ -83,7 +84,7 @@ fn host_to_tensor(value: Value, target: DType, device: &Device) -> Result<Value>
     cast::cast_value(Value::from_tensor_data(data, 1, device)?, target, device)
 }
 
-fn validate_shapes(values: &[Value], axis: usize) -> Result<()> {
+fn concat_dims(values: &[Value], axis: usize) -> Result<Vec<usize>> {
     let Some(first) = values.first() else {
         return Err(TynxError::Shape(
             "Concat requires at least one input".to_string(),
@@ -96,6 +97,7 @@ fn validate_shapes(values: &[Value], axis: usize) -> Result<()> {
             expected.len()
         )));
     }
+    let mut output = expected.clone();
     for dims in values.iter().skip(1).map(shape::value_dims) {
         if dims.len() != expected.len()
             || dims
@@ -108,8 +110,9 @@ fn validate_shapes(values: &[Value], axis: usize) -> Result<()> {
                 "Concat input shape {dims:?} is incompatible with {expected:?} on axis {axis}"
             )));
         }
+        output[axis] = output[axis].saturating_add(dims[axis]);
     }
-    Ok(())
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -174,6 +177,6 @@ mod tests {
             ),
         ];
 
-        assert!(validate_shapes(&values, 1).is_err());
+        assert!(concat_dims(&values, 1).is_err());
     }
 }
