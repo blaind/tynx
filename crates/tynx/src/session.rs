@@ -193,8 +193,9 @@ impl RunOptions {
     /// every value until the run ends. Its bodies keep theirs until they end, and those count
     /// together with the values around the body and with what a `Loop` or `Scan` has collected.
     ///
-    /// A node fails before it computes a result that does not fit. Only `NonZero` has to read its
-    /// input first, because the size of its result depends on the data.
+    /// The limit is checked after each step, or against the inputs if the graph has no steps.
+    /// A node checks the size of its results before computing them when their shape is known.
+    /// `NonZero` and `NonMaxSuppression` need the input data to determine the size.
     ///
     /// The limit bounds what a run retains, not its peak allocation: the inputs of a node stay
     /// until it has run, and what its operator allocates meanwhile does not count. A product, a
@@ -737,6 +738,12 @@ impl PreparedSession {
         self.validate_input_devices(&env)?;
         self.session.internalize_inputs(&mut env)?;
         let mut workspace = workspace_limit.map(|limit| Workspace::new(limit, &env));
+        // A graph can return its inputs directly without ever reaching a node check.
+        if self.session.graph.nodes.is_empty()
+            && let Some(workspace) = &workspace
+        {
+            workspace.check_inputs()?;
+        }
         for (id, value) in self.initializers.iter() {
             if !matches!(id, InitializerId::Unnamed { .. }) {
                 env.insert(env_key(id), value.clone());

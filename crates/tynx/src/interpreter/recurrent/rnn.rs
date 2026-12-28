@@ -80,7 +80,7 @@ pub(in crate::interpreter) fn rnn(
             ),
             node.config.hidden_activation,
         )?;
-        let mask = common::active_mask(lengths.as_deref(), timestep, batch, dtype, device);
+        let mask = common::padding_mask(lengths.as_deref(), timestep, device);
         let (next, output) = common::masked_state(candidate, state, mask);
         state = next;
         outputs[timestep] = output.reshape([1, batch, hidden]);

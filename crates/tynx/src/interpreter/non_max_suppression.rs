@@ -78,6 +78,8 @@ pub(super) fn non_max_suppression(
                 let overlaps =
                     |&other: &usize| corners[index].overlap(&corners[other]) > max_overlap;
                 if !kept.iter().any(overlaps) {
+                    // The number of rows depends on the selections so far.
+                    check_result(&[selected.len() / 3 + 1, 3], DType::I64, device)?;
                     kept.push(index);
                     selected.extend([batch as i64, class as i64, index as i64]);
                 }

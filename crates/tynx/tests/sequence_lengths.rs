@@ -84,12 +84,12 @@ fn every_sequence_of_a_batch_ends_at_its_own_length() {
     let lengths = [2_usize, 4, 1];
     let sequences = lengths.map(|length| {
         let values = (0..STEPS * VALUES).map(|index| {
-            // What stands behind the end must not matter, so it is large.
+            // Padding must not affect the output or the final states, even if it is NaN.
             let is_part = index < length * VALUES;
             if is_part {
                 index as f32 * 0.4 - 1.0
             } else {
-                100.0
+                f32::NAN
             }
         });
         values.collect::<Vec<_>>()

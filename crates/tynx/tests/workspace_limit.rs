@@ -1190,3 +1190,46 @@ fn a_constant_of_the_model_does_not_count() {
     assert_eq!(limit, 16 + 32_768);
     assert_eq!(refusals.last().unwrap().0, "MatMul_wide");
 }
+
+#[test]
+fn a_graph_returning_its_input_checks_the_limit() {
+    let device = Device::flex();
+    let model = Model {
+        name: "pass",
+        inputs: vec![ramp("x", &[16])],
+        constants: vec![],
+        nodes: vec![],
+        outputs: vec![("x", FLOAT, 1)],
+    };
+    let session = model.prepare(&device);
+    for asynchronous in [false, true] {
+        let limited = |limit| run(&session, model.env(&device), limit, asynchronous);
+        assert_eq!(
+            refusal(limited(63), 63),
+            ("graph inputs".to_string(), 0, 64)
+        );
+        assert_eq!(total(&limited(64).unwrap()), 64);
+    }
+}
+
+#[test]
+fn suppression_stops_at_the_first_row_that_does_not_fit() {
+    let device = Device::flex();
+    let model = Model {
+        name: "boxes",
+        inputs: vec![
+            floats("boxes", &[1, 1, 4], &[0., 0., 1., 1.]),
+            ramp("scores", &[1, 4, 1]),
+        ],
+        constants: vec![int_matrix("one", &[], &[1])],
+        nodes: vec![op("NonMaxSuppression", &["boxes", "scores", "one"])],
+        outputs: vec![("y", INT64, 2)],
+    };
+    let session = model.prepare(&device);
+    for asynchronous in [false, true] {
+        let limited = |limit| run(&session, model.env(&device), limit, asynchronous);
+        // One row of three int64 values per class. Refuse row two before selecting all four.
+        assert_eq!(refusal(limited(47), 47).2, 48);
+        assert_eq!(total(&limited(96).unwrap()), 96);
+    }
+}
