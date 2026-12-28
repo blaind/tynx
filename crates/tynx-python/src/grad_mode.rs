@@ -90,6 +90,19 @@ impl PyNoGradFunction {
 }
 
 fn no_grad_wrapper(py: Python<'_>, function: Py<PyAny>) -> PyResult<Py<PyAny>> {
+    // A generator runs its body after the call returns, so each resumption needs the guard.
+    let is_generator = py
+        .import("inspect")?
+        .getattr("isgeneratorfunction")?
+        .call1((function.bind(py),))?
+        .is_truthy()?;
+    if is_generator {
+        return Ok(py
+            .import("tynx._generators")?
+            .getattr("no_grad_generator")?
+            .call1((function,))?
+            .unbind());
+    }
     let wrapper = Py::new(
         py,
         PyNoGradFunction {

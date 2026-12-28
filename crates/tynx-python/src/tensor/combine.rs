@@ -242,7 +242,7 @@ pub(crate) fn meshgrid_py(
         .iter()
         .enumerate()
         .map(|(index, input)| {
-            let axis = if indexing == "xy" && index < 2 {
+            let axis = if indexing == "xy" && rank >= 2 && index < 2 {
                 1 - index
             } else {
                 index

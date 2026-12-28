@@ -107,8 +107,7 @@ pub(crate) fn cast_state_py(tensors: Vec<PyRef<'_, PyTensor>>, dtype: &str) -> P
         planned.push((slot, trainable));
     }
     for (slot, trainable) in planned {
-        let value = slot.value().cast(target);
-        slot.rebind(value, trainable).map_err(to_python_error)?;
+        slot.cast(target, trainable).map_err(to_python_error)?;
     }
     Ok(())
 }

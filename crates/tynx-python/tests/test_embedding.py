@@ -101,3 +101,11 @@ def test_embedding_rejects_out_of_range_indices(index: int) -> None:
 
     with pytest.raises(IndexError, match=rf"embedding index {index}.*size 5"):
         layer(indices)
+
+
+def test_embedding_of_no_indices_is_empty() -> None:
+    layer = tynx.nn.Embedding(5, 3)
+    indices = tynx.zeros(0, dtype="int64")
+
+    assert layer(indices).shape == (0, 3)
+    assert F.embedding(indices, _weight()).shape == (0, _weight().shape[1])

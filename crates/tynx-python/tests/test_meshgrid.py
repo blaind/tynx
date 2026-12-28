@@ -1,5 +1,7 @@
 """PyTorch-shaped coordinate-grid behavior."""
 
+from typing import Literal
+
 import pytest
 import tynx
 
@@ -91,3 +93,10 @@ def test_meshgrid_validates_inputs_and_indexing() -> None:
         tynx.meshgrid(value, tynx.Tensor([1], dtype="int64"), indexing="ij")
     with pytest.raises(ValueError, match="indexing"):
         tynx.meshgrid(value, indexing="yx")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("indexing", ["ij", "xy"])
+def test_meshgrid_of_one_tensor_returns_it(indexing: Literal["ij", "xy"]) -> None:
+    (grid,) = tynx.meshgrid(tynx.Tensor([1.0, 2.0, 3.0]), indexing=indexing)
+
+    assert grid.tolist() == [1.0, 2.0, 3.0]

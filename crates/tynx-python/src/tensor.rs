@@ -1338,7 +1338,8 @@ impl PyTensor {
                 .as_ref()
                 .and_then(|leaf| leaf.grad.borrow().clone()),
         };
-        gradient.map(Self::from_inner)
+        // A gradient is float16 after `Module.half()` converted it with its Parameter.
+        gradient.map(|gradient| Self::from_value(TensorValue::from_float(gradient)))
     }
 
     /// Copy tensor values to nested Python lists.
