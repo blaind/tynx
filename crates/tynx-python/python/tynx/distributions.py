@@ -58,6 +58,7 @@ class Categorical:
     ) -> None:
         if (probs is None) == (logits is None):
             raise ValueError("Categorical requires exactly one of probs or logits")
+        self._from_probs = probs is not None
         if logits is not None:
             self.logits = logits.log_softmax(dim=-1)
             self.probs = self.logits.exp()
@@ -77,10 +78,9 @@ class Categorical:
     ) -> Tensor:
         """Draw detached int64 class indices, advancing native device RNG state."""
         sample_shape = _sample_shape(sample_shape)
-        logits = _expand_to(
-            self.logits,
-            (*sample_shape, *self.logits.shape),
-        )
+        # Clamping for log_prob must not give an impossible class a chance to win.
+        weights = self.probs.log() if self._from_probs else self.logits
+        logits = _expand_to(weights, (*sample_shape, *weights.shape))
         return _categorical_sample(logits, seed)
 
     def log_prob(self, value: Tensor) -> Tensor:
