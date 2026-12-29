@@ -52,6 +52,11 @@ fn prepare_graph(graph: &mut GraphProto) -> bool {
     let mut changed = false;
     let mut nodes = Vec::with_capacity(graph.node.len());
     for mut node in std::mem::take(&mut graph.node) {
+        // The parser takes an empty name at the end for steps that only the run knows.
+        while node.op_type == "Slice" && node.input.last().is_some_and(String::is_empty) {
+            node.input.pop();
+            changed = true;
+        }
         let mut passes = Vec::new();
         if let Some((rule, settings)) = rule(&node, &constants) {
             let input = node.input.first().cloned().unwrap_or_default();
@@ -150,6 +155,8 @@ fn rule(node: &NodeProto, constants: &HashSet<String>) -> Option<(&'static str, 
         "Resize" if node.input.len() == 2 => by(SCALED, known(1)),
         "Resize" if input(3).is_some() => by(SIZED, known(3)),
         "Resize" => by(SCALED, known(2)),
+        // Without axes before the steps, the parser would keep the dimensions of the input.
+        "Slice" if input(3).is_none() && input(4).is_some() => unknown,
         "Slice" if (1..5).all(|index| input(index).is_none() || known(index).is_some()) => {
             return None;
         }

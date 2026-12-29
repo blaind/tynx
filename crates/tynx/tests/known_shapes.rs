@@ -100,6 +100,27 @@ fn models() -> Vec<(Model, usize)> {
             1,
         ),
         (
+            // Without axes, the settings are for the first three.
+            sizes_of(
+                "Slice with steps and no axes",
+                vec![large("Slice", &["x", "from", "to", "", "steps"])],
+                &[
+                    ints("from", &[0, 0, 0]),
+                    ints("to", &[1, 2, 4]),
+                    ints("steps", &[1, 1, 3]),
+                ],
+            ),
+            2,
+        ),
+        (
+            sizes_of(
+                "Slice with an empty name for the steps",
+                vec![large("Slice", &["x", "one", "three", "two", ""])],
+                &[],
+            ),
+            2,
+        ),
+        (
             sizes_of(
                 "Conv that pads itself",
                 vec![
@@ -210,6 +231,41 @@ fn a_model_gets_the_size_that_an_operator_really_returns() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+#[test]
+fn a_slice_without_axes_takes_the_first_ones() {
+    let device = tynx::default_device();
+    for (inputs, expected) in [
+        (&["x", "from", "to", "", "steps"][..], [0.0, 2.0, 8.0, 10.0]),
+        (&["x", "from", "to", "", ""], [0.0, 1.0, 4.0, 5.0]),
+    ] {
+        let mut constants = vec![ints("from", &[0, 0]), ints("to", &[3, 3])];
+        if inputs.contains(&"steps") {
+            constants.push(ints("steps", &[2, 2]));
+        } else {
+            constants[1] = ints("to", &[2, 2]);
+        }
+        let model = Model {
+            name: "Slice without axes",
+            inputs: vec![floats(
+                "x",
+                &[3, 4],
+                &std::array::from_fn::<_, 12, _>(|i| i as f32),
+            )],
+            constants,
+            nodes: vec![node("Slice", inputs, &["y"])],
+            outputs: vec![("y", FLOAT, 2)],
+        };
+        for simplify in [false, true] {
+            let session = Session::from_bytes_with(&model.bytes(), simplify).unwrap();
+            let session = session.prepare(&device).unwrap();
+            let outputs = session.run(model.env(&device)).unwrap();
+            let outputs = drive(session.read_outputs(outputs)).0.unwrap();
+            assert_eq!(outputs["y"].shape().to_vec(), [2, 2]);
+            assert_eq!(outputs["y"].iter::<f32>().collect::<Vec<_>>(), expected);
+        }
+    }
+}
+
 /// What a Loop collects has one dimension more than an iteration, so the last one is another.
 #[test]
 fn the_last_axis_of_what_a_loop_collects_is_its_own() {
@@ -252,6 +308,8 @@ fn the_last_axis_of_what_a_loop_collects_is_its_own() {
 fn sizes_that_follow_from_the_model_are_known_before_the_run() {
     let computed = [
         "Slice to a computed end",
+        // The parser does not know the axes here.
+        "Slice with steps and no axes",
         "If with branches of two sizes",
         "Loop that grows its state",
         "Pad and Split in a branch",

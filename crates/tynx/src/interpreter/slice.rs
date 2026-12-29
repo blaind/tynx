@@ -13,7 +13,12 @@ pub(super) fn slice(node: &SliceNode, env: &Env, device: &Device) -> Result<Vec<
     let dims = shape::value_dims(&input);
     let starts = resolve_input(&node.config.starts, node, env, device)?;
     let ends = resolve_input(&node.config.ends, node, env, device)?;
-    let axes = match &node.config.axes {
+    // The parser takes the empty name before the steps for a value of the run.
+    let axes = node.config.axes.as_ref().filter(|axes| match axes {
+        SliceInput::Static(_) => true,
+        SliceInput::Runtime(reference) => !node.inputs[reference.input_index].is_optional(),
+    });
+    let axes = match axes {
         Some(value) => resolve_input(value, node, env, device)?,
         None => (0..starts.len()).map(|axis| axis as i64).collect(),
     };
