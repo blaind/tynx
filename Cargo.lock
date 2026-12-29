@@ -6482,6 +6482,7 @@ dependencies = [
  "cubecl",
  "cubecl-runtime",
  "cubek-matmul",
+ "cubek-random",
  "getrandom 0.4.3",
  "half",
  "log",

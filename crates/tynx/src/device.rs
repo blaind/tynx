@@ -78,70 +78,76 @@ pub fn synchronize_initialized_default_device() -> Result<()> {
 mod probe {
     use std::sync::{Arc, OnceLock};
 
+    #[cfg(not(feature = "vulkan"))]
+    use burn::backend::wgpu::graphics::AutoGraphicsApi as Api;
+    #[cfg(feature = "vulkan")]
+    use burn::backend::wgpu::graphics::Vulkan as Api;
+    use burn::backend::wgpu::{
+        RuntimeOptions, WgpuDevice, WgpuInitError, WgpuSetup, graphics::GraphicsApi, try_init_setup,
+    };
+
     use super::record_device_error;
 
-    static CONFIGURED: OnceLock<()> = OnceLock::new();
-    static DEFAULT_DEVICE_USABLE: OnceLock<bool> = OnceLock::new();
+    static USABLE: OnceLock<bool> = OnceLock::new();
     static DEFAULT_BUFFER_SIZE_LIMIT: OnceLock<u64> = OnceLock::new();
     static DEFAULT_HAS_SUBGROUPS: OnceLock<bool> = OnceLock::new();
     #[cfg(all(test, feature = "vulkan"))]
-    static CONFIGURED_SETUP: OnceLock<burn::backend::wgpu::WgpuSetup> = OnceLock::new();
+    static CONFIGURED_SETUP: OnceLock<WgpuSetup> = OnceLock::new();
 
+    /// Set up the default GPU at the first call. Without one that works, say so and why.
     pub(super) fn default_device_usable() -> bool {
-        *DEFAULT_DEVICE_USABLE.get_or_init(|| {
-            let usable = adapter_available();
-            if !usable {
-                let message =
-                    "tynx: no usable GPU device found; falling back to the Flex CPU backend";
-                log::warn!("{message}");
-                // Also print directly: Python and CLI users rarely have a log backend
-                // installed, and silent CPU fallback would misrepresent performance.
-                eprintln!("{message}");
-            }
-            usable
+        *USABLE.get_or_init(|| {
+            let setup = RuntimeOptions::try_default()
+                .and_then(|options| try_init_setup::<Api>(&WgpuDevice::default(), options));
+            let Err(reason) = use_setup(setup) else {
+                return true;
+            };
+            let message = format!(
+                "tynx: no usable GPU device found; falling back to the Flex CPU backend \
+                 (tried {:?}: {reason})",
+                Api::backend()
+            );
+            log::warn!("{message}");
+            // Also print directly: Python and CLI users rarely have a log backend
+            // installed, and silent CPU fallback would misrepresent performance.
+            eprintln!("{message}");
+            false
         })
     }
 
-    pub(super) fn configure_default_device() {
-        CONFIGURED.get_or_init(|| {
-            let device = burn::backend::wgpu::WgpuDevice::default();
-            #[cfg(feature = "vulkan")]
-            let setup = burn::backend::wgpu::try_init_setup::<
-                burn::backend::wgpu::graphics::Vulkan,
-            >(&device, Default::default());
-            #[cfg(all(not(feature = "vulkan"), feature = "wgpu"))]
-            let setup = burn::backend::wgpu::try_init_setup::<
-                burn::backend::wgpu::graphics::AutoGraphicsApi,
-            >(&device, Default::default());
+    /// Take over a device that was set up, or tell why there is none.
+    pub(super) fn use_setup(setup: Result<WgpuSetup, WgpuInitError>) -> Result<(), WgpuInitError> {
+        let setup = match setup {
+            Ok(setup) => setup,
             // Burn may already have initialized the default device lazily; keep using it.
-            let setup = match setup {
-                Ok(setup) => setup,
-                Err(error) => {
-                    log::warn!("tynx: default wgpu device was not configured by Tynx: {error}");
-                    return;
-                }
-            };
+            Err(error @ WgpuInitError::Registration { .. }) => {
+                log::warn!("tynx: default wgpu device was not configured by Tynx: {error}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
 
-            let limits = setup.device.limits();
-            let buffer_size_limit = limits
-                .max_buffer_size
-                .min(limits.max_storage_buffer_binding_size);
-            let _ = DEFAULT_BUFFER_SIZE_LIMIT.set(buffer_size_limit);
-            let features = setup.device.features();
-            let _ = DEFAULT_HAS_SUBGROUPS.set(features.contains(wgpu::Features::SUBGROUP));
+        let limits = setup.device.limits();
+        let buffer_size_limit = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
+        let _ = DEFAULT_BUFFER_SIZE_LIMIT.set(buffer_size_limit);
+        let features = setup.device.features();
+        let _ = DEFAULT_HAS_SUBGROUPS.set(features.contains(wgpu::Features::SUBGROUP));
 
-            setup.device.on_uncaptured_error(Arc::new(|error| {
-                record_device_error(error.to_string());
-                log::error!("asynchronous wgpu device error: {error}");
-            }));
+        setup.device.on_uncaptured_error(Arc::new(|error| {
+            record_device_error(error.to_string());
+            log::error!("asynchronous wgpu device error: {error}");
+        }));
 
-            #[cfg(all(test, feature = "vulkan"))]
-            let _ = CONFIGURED_SETUP.set(setup);
-        });
+        #[cfg(all(test, feature = "vulkan"))]
+        let _ = CONFIGURED_SETUP.set(setup);
+        Ok(())
     }
 
+    /// Whether the default GPU was set up before. This does not do it.
     pub(super) fn default_device_configured() -> bool {
-        CONFIGURED.get().is_some()
+        USABLE.get() == Some(&true)
     }
 
     /// Whether that is known.
@@ -159,36 +165,14 @@ mod probe {
             .get()
             .expect("default_device must initialize the CubeCL wgpu setup first")
     }
-
-    /// Ask wgpu for the adapter the GPU device server would request, without entering the
-    /// server's infallible init path. Mirrors cubecl's `AutoGraphicsApi` backend choice
-    /// (Metal on macOS, Vulkan elsewhere) so the probe and the real init agree.
-    fn adapter_available() -> bool {
-        let backends = if cfg!(target_os = "macos") {
-            wgpu::Backends::METAL
-        } else {
-            wgpu::Backends::VULKAN
-        };
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-            ..Default::default()
-        }))
-        .is_ok()
-    }
 }
 
 /// The process-default execution device, verified usable.
 ///
 /// With a GPU backend compiled in, [`Device::default`](burn::tensor::Device::default) prefers
-/// the GPU but aborts deep in the device server when no adapter exists (headless hosts,
-/// containers, CI). This asks wgpu for the same adapter once per process and falls back to the
-/// Flex CPU device with a warning instead of crashing.
+/// the GPU but aborts deep in the device server when it cannot be set up: there is no adapter
+/// (headless hosts, containers, CI), or its driver gives no device that can compute. This sets it
+/// up once per process and falls back to the Flex CPU device with a warning instead of crashing.
 pub fn default_device() -> burn::tensor::Device {
     #[cfg(feature = "guess")]
     crate::kernels::register_guesses();
@@ -201,9 +185,28 @@ pub fn default_device() -> burn::tensor::Device {
         if !probe::default_device_usable() {
             return burn::tensor::Device::flex();
         }
-        probe::configure_default_device();
     }
     burn::tensor::Device::default()
+}
+
+/// Seed the random numbers of all devices.
+///
+/// This creates no device. A program that computes on the device of an engine, for example, would
+/// otherwise get a second one that it never uses.
+#[cfg(not(target_family = "wasm"))]
+pub fn seed(seed: u64) {
+    #[cfg(all(any(feature = "wgpu", feature = "vulkan"), feature = "flex"))]
+    {
+        if probe::default_device_configured() {
+            // This also finishes its queued work, which has to get numbers of the old seed.
+            burn::tensor::Device::default().seed(seed);
+        }
+        // All GPU devices share this state, also the one of an engine.
+        cubek_random::seed(seed);
+    }
+    if let Some(host) = host_device() {
+        host.seed(seed);
+    }
 }
 
 /// Whether `device` can compute in `dtype`, not only store it.
@@ -306,6 +309,33 @@ mod tests {
     fn vulkan_backend_is_fusion_wrapped() {
         // Burn 0.22 selects the graphics API through the device; `Vulkan` only aliases `Wgpu`.
         assert_fusion_backend::<burn::backend::wgpu::Wgpu>();
+    }
+
+    #[cfg(all(
+        any(feature = "wgpu", feature = "vulkan"),
+        feature = "flex",
+        not(target_family = "wasm")
+    ))]
+    #[test]
+    fn only_a_device_that_exists_already_survives_a_failed_setup() {
+        use burn::backend::wgpu::{WgpuDevice, WgpuInitError};
+
+        use super::probe::use_setup;
+
+        let message = || "the reason".to_string();
+        let exists = WgpuInitError::Registration { message: message() };
+        assert!(use_setup(Err(exists)).is_ok());
+        for error in [
+            WgpuInitError::RequestDevice { message: message() },
+            WgpuInitError::AdapterUnavailable {
+                device: WgpuDevice::default(),
+                message: message(),
+            },
+            WgpuInitError::InvalidConfiguration { message: message() },
+        ] {
+            let error = use_setup(Err(error)).unwrap_err().to_string();
+            assert!(error.contains("the reason"), "{error}");
+        }
     }
 
     #[test]

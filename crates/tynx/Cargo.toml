@@ -17,11 +17,12 @@ cubecl = { version = "0.11.4", optional = true, default-features = false }
 cubecl-runtime = { version = "0.11.4", optional = true, default-features = false }
 # The release that Burn resolves: its matrix products are recognized by the type of their key.
 cubek-matmul = { version = "=0.3.1", optional = true, default-features = false }
+# The same release: its seed is a static.
+cubek-random = { version = "=0.3.1", optional = true, default-features = false }
 log = "0.4"
 # onnx-ir 0.22.0 is burn-onnx 96660512a3fa72cf21c4a77226659b37e95d9f64; tests/conformance.json
 # pins its corpus to the same revision.
 onnx-ir = "0.22.0"
-pollster = { version = "0.4", optional = true }
 protobuf = "3"
 thiserror = "2"
 web-time = "1"
@@ -39,8 +40,8 @@ guess = ["dep:cubecl-runtime", "dep:cubek-matmul"]
 multithread = ["burn/rayon"]
 simd = ["burn/simd"]
 training = ["burn/autodiff"]
-vulkan = ["burn/vulkan", "burn/autotune", "burn/fusion", "flex", "cubecl?/wgpu-spirv", "dep:wgpu", "dep:pollster"]
-wgpu = ["burn/wgpu", "burn/autotune", "burn/fusion", "flex", "cubecl?/wgpu", "dep:wgpu", "dep:pollster"]
+vulkan = ["burn/vulkan", "burn/autotune", "burn/fusion", "flex", "cubecl?/wgpu-spirv", "dep:cubek-random", "dep:wgpu"]
+wgpu = ["burn/wgpu", "burn/autotune", "burn/fusion", "flex", "cubecl?/wgpu", "dep:cubek-random", "dep:wgpu"]
 x86-v4 = ["burn/x86-v4"]
 
 [target.'cfg(target_family = "wasm")'.dependencies]
@@ -50,6 +51,7 @@ wasm-bindgen-futures = "0.4"
 [dev-dependencies]
 burn-fusion = { version = "0.22.1", default-features = false }
 half = "2"
+pollster = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 wgpu = { version = "=30.0.1", default-features = false, features = ["noop"] }

@@ -19,6 +19,8 @@ mod workspace;
 #[cfg(feature = "training")]
 pub use burn::tensor::Gradients;
 pub use burn::tensor::{BoolStore, DType, Device, Distribution, Slice, TensorData};
+#[cfg(not(target_family = "wasm"))]
+pub use device::seed;
 pub use device::{
     allocation_size_limit, default_device, supports_dtype, synchronize,
     synchronize_initialized_default_device, take_device_error,

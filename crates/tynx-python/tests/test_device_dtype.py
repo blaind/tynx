@@ -231,3 +231,38 @@ def test_flex_burn_device_remains_supported() -> None:
 
     assert "Flex(Cpu)" in result.stdout
     assert result.stdout.rstrip().endswith("1.0")
+
+
+def _run_with_a_gpu_that_cannot_be_set_up(program: str) -> subprocess.CompletedProcess[str]:
+    environment = os.environ.copy()
+    environment["CUBECL_WGPU_MAX_TASKS"] = "0"
+    return subprocess.run(
+        [sys.executable, "-c", program],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def test_a_gpu_that_cannot_be_set_up_is_replaced_by_the_cpu() -> None:
+    result = _run_with_a_gpu_that_cannot_be_set_up(
+        "import tynx; print(tynx.get_default_device()); print(tynx.ones(3).sum().item())"
+    )
+
+    assert "Flex(Cpu)" in result.stdout
+    assert result.stdout.rstrip().endswith("3.0")
+    assert result.stderr.count("falling back") <= 1
+    assert "panicked at" not in result.stderr
+
+
+def test_manual_seed_creates_no_device() -> None:
+    result = _run_with_a_gpu_that_cannot_be_set_up(
+        "import tynx\n"
+        "def draw() -> list[float]:\n"
+        "    tynx.manual_seed(7)\n"
+        "    return tynx.randn((4,), device=tynx.Device('cpu')).tolist()\n"
+        "assert draw() == draw()\n"
+    )
+
+    assert result.stderr == ""

@@ -29,7 +29,7 @@ runs in Rust, Python, and the browser.
   JIT-generated at runtime, not shipped as binaries.
 - **Broad GPU support.** wgpu uses Vulkan on Linux and Windows and Metal on macOS, covering
   supported NVIDIA, AMD, Intel, and Apple adapters. Tynx falls back to the Flex CPU backend when
-  no compatible GPU adapter is available.
+  no compatible GPU adapter is available or a GPU cannot be set up.
 - **PyTorch-shaped, eager by default.** Ordinary Python classes, a dynamic autograd tape, explicit
   `zero_grad()` / `backward()` / `step()`. `tynx.compile` is an optional accelerator, never a
   requirement.
