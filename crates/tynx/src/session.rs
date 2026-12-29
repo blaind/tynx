@@ -297,12 +297,26 @@ impl Session {
         let declared_output_names = declared_output_names(data)?;
         let prepared = crate::interpreter::prepare_model(data)?;
         let parse_data = prepared.as_ref().map_or(data, |model| &model.data);
-        let initializer_names = declared_initializer_names(parse_data)?;
+        let mut initializer_names = declared_initializer_names(parse_data)?;
+        if let Some(model) = &prepared {
+            for name in initializer_names.values_mut() {
+                *name = model.old_name(name).to_string();
+            }
+        }
         let mut graph = OnnxGraphBuilder::new()
             .simplify(simplify)
             .with_custom_op_inference(Arc::new(NodeTypes))
-            .parse_bytes(parse_data)?;
-        if prepared.is_some_and(|model| model.has_placeholders) {
+            .parse_bytes(parse_data)
+            .map_err(|error| match &prepared {
+                Some(model) => model.with_old_names(error),
+                None => error.into(),
+            })?;
+        let renamed = prepared.as_ref().and_then(|model| model.renamed.as_deref());
+        let data = renamed.unwrap_or(data);
+        if prepared
+            .as_ref()
+            .is_some_and(|model| model.has_placeholders)
+        {
             crate::interpreter::restore_dynamic_conv_inputs(data, &mut graph)?;
         }
         crate::interpreter::finish_model(&mut graph);
@@ -480,8 +494,23 @@ impl Session {
         Ok(outputs)
     }
 
-    /// Replace the parser's name of a failed node by its name in the model.
+    /// The name in the model of an input, or `internal` itself for any other value.
+    fn public_name(&self, internal: &str) -> String {
+        let mut names = self.input_name_mapping();
+        let input = names.find(|(_, name)| *name == internal);
+        input.map_or(internal, |(public, _)| public).to_string()
+    }
+
+    /// Replace the parser's names of a failed node and of a missing input by those in the model.
     fn with_model_name(&self, mut error: TynxError) -> TynxError {
+        let mut cause = &mut error;
+        loop {
+            match cause {
+                TynxError::Node { source, .. } => cause = source,
+                TynxError::MissingValue(name) => break *name = self.public_name(name),
+                _ => break,
+            }
+        }
         let (TynxError::Node { node, .. } | TynxError::WorkspaceLimit { node, .. }) = &mut error
         else {
             return error;
@@ -504,7 +533,7 @@ impl Session {
                 let value = env
                     .get(&internal.name)
                     .cloned()
-                    .ok_or_else(|| TynxError::MissingValue(internal.name.clone()))?;
+                    .ok_or_else(|| TynxError::MissingValue(self.public_name(&internal.name)))?;
                 Ok((public.name.clone(), value))
             })
             .collect()
@@ -1489,7 +1518,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_input_names_that_collide_after_parser_normalization() {
+    fn keeps_input_names_apart_that_the_parser_folds() {
         let mut graph = GraphProto::new();
         graph.input.push(value_info("Input"));
         graph.input.push(value_info("input"));
@@ -1505,11 +1534,12 @@ mod tests {
         model.opset_import.push(Default::default());
         model.opset_import[0].version = 13;
 
-        let error = Session::from_bytes(&model.write_to_bytes().unwrap()).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("distinct ONNX input names collide after parser name normalization")
+        let session = Session::from_bytes(&model.write_to_bytes().unwrap()).unwrap();
+        let names: Vec<_> = session.inputs().iter().map(|input| &input.name).collect();
+        assert_eq!(names, ["Input", "input"]);
+        assert_ne!(
+            session.internal_input_name("Input"),
+            session.internal_input_name("input")
         );
     }
 

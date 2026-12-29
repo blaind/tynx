@@ -14,7 +14,7 @@ use onnx_ir::{
     ir::{ArgType, Argument, TensorType},
 };
 
-use super::{extra, recurrent::lengths, resize::scaled_size, visit_graphs};
+use super::{extra, names::Names, recurrent::lengths, resize::scaled_size, visit_graphs};
 
 /// Domain of the nodes that pass a value on. Their inputs are the value, the input of the
 /// operator before it, and the settings of that operator that decide the shape.
@@ -35,13 +35,13 @@ const UNKNOWN: &str = "Unknown";
 const RANK: &str = "rank";
 
 /// Put a node behind every operator whose output shape the parser may get wrong.
-pub(super) fn prepare_model(model: &mut ModelProto) -> bool {
+pub(super) fn prepare_model(model: &mut ModelProto, names: &mut Names) -> bool {
     let mut changed = false;
-    visit_graphs(model, &mut |graph| changed |= prepare_graph(graph));
+    visit_graphs(model, &mut |graph| changed |= prepare_graph(graph, names));
     changed
 }
 
-fn prepare_graph(graph: &mut GraphProto) -> bool {
+fn prepare_graph(graph: &mut GraphProto, names: &mut Names) -> bool {
     let embedded = graph.initializer.iter().map(|tensor| &tensor.name);
     let computed = graph
         .node
@@ -58,8 +58,8 @@ fn prepare_graph(graph: &mut GraphProto) -> bool {
             let collected = collected_ranks(&node);
             let outputs = node.output.iter_mut().enumerate();
             for (index, output) in outputs.filter(|(_, name)| !name.is_empty()) {
-                let name = output.clone();
-                output.push_str("__tynx_before_shape");
+                let before = names.fresh(&format!("{output}__tynx_before_shape"));
+                let name = std::mem::replace(output, before);
                 let mut pass = NodeProto::new();
                 pass.domain = DOMAIN.to_string();
                 pass.op_type = rule.to_string();

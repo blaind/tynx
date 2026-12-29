@@ -28,6 +28,7 @@ mod known_shape;
 mod logical;
 pub(crate) mod matrix;
 mod mel_weight_matrix;
+mod names;
 mod non_max_suppression;
 pub(crate) mod normalization;
 mod pad;
@@ -84,31 +85,56 @@ pub type Env = HashMap<String, Value>;
 /// A model rewritten for the parser.
 pub(crate) struct PreparedModel {
     pub(crate) data: Vec<u8>,
+    /// The model before the rewrites, if the parser would have confused some of its values.
+    pub(crate) renamed: Option<Vec<u8>>,
+    /// The names that these values had, by their new ones.
+    old_names: HashMap<String, String>,
     /// Whether [`restore_dynamic_conv_inputs`] has to put weights back.
     pub(crate) has_placeholders: bool,
+}
+
+impl PreparedModel {
+    /// The name in the model of a value that may have a new one.
+    pub(crate) fn old_name<'a>(&'a self, name: &'a str) -> &'a str {
+        self.old_names.get(name).map_or(name, String::as_str)
+    }
+
+    /// An error of the parser with the names in the model.
+    pub(crate) fn with_old_names(&self, error: impl std::fmt::Display) -> TynxError {
+        let mut message = error.to_string();
+        for (new, old) in &self.old_names {
+            message = message.replace(&format!("'{new}'"), &format!("'{old}'"));
+        }
+        TynxError::Parse(message)
+    }
 }
 
 /// Rewrite what the parser refuses or gets wrong, or return `None` if there is nothing.
 pub(crate) fn prepare_model(data: &[u8]) -> Result<Option<PreparedModel>> {
     let mut model =
         ModelProto::parse_from_bytes(data).map_err(|error| TynxError::Parse(error.to_string()))?;
+    let write = |model: &ModelProto| {
+        let data = model.write_to_bytes();
+        data.map_err(|error| TynxError::Parse(error.to_string()))
+    };
+    let (mut names, old_names) = names::make_distinct(&mut model);
+    let renamed = (!old_names.is_empty()).then(|| write(&model)).transpose()?;
     let has_placeholders = convolution::prepare_model(&mut model);
-    let mut changed = has_placeholders;
+    let mut changed = has_placeholders || renamed.is_some();
     changed |= scatter::prepare_model(&mut model);
     changed |= pooling::prepare_model(&mut model)?;
     changed |= extra::prepare_model(&mut model);
     visit_graphs(&mut model, &mut |graph| {
-        changed |= recurrent::lengths::prepare_graph(graph);
+        changed |= recurrent::lengths::prepare_graph(graph, &mut names);
     });
-    changed |= known_shape::prepare_model(&mut model);
+    changed |= known_shape::prepare_model(&mut model, &mut names);
     if !changed {
         return Ok(None);
     }
-    let data = model
-        .write_to_bytes()
-        .map_err(|error| TynxError::Parse(error.to_string()))?;
     Ok(Some(PreparedModel {
-        data,
+        data: write(&model)?,
+        renamed,
+        old_names,
         has_placeholders,
     }))
 }

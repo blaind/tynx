@@ -10,13 +10,15 @@ use onnx_ir::{
     ir::{Argument, OnnxGraph},
 };
 
+use crate::interpreter::names::Names;
+
 /// Domain of the node that holds the lengths. Its inputs are the sequences and their lengths.
 pub(in crate::interpreter) const DOMAIN: &str = "tynx.lengths";
 
 /// Input of LSTM, GRU and RNN with the lengths.
 const LENGTHS: usize = 4;
 
-pub(in crate::interpreter) fn prepare_graph(graph: &mut GraphProto) -> bool {
+pub(in crate::interpreter) fn prepare_graph(graph: &mut GraphProto, names: &mut Names) -> bool {
     let mut changed = false;
     let mut nodes = Vec::with_capacity(graph.node.len());
     for mut node in std::mem::take(&mut graph.node) {
@@ -24,9 +26,9 @@ pub(in crate::interpreter) fn prepare_graph(graph: &mut GraphProto) -> bool {
             && matches!(node.domain.as_str(), "" | "ai.onnx");
         if is_recurrent && node.input.get(LENGTHS).is_some_and(|name| !name.is_empty()) {
             let lengths = std::mem::take(&mut node.input[LENGTHS]);
-            // Every node has another first output, so the name is new.
             let named = node.output.iter().find(|name| !name.is_empty());
-            let sequences = format!("{}__tynx_sequences", named.map_or("", String::as_str));
+            let output = named.map_or("", String::as_str);
+            let sequences = names.fresh(&format!("{output}__tynx_sequences"));
             let mut holder = NodeProto::new();
             holder.domain = DOMAIN.to_string();
             holder.op_type = "Lengths".to_string();

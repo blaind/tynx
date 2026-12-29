@@ -133,6 +133,15 @@ _CONV_TRANSPOSE3D_MODEL = bytes.fromhex(
     "08010a020802621f0a0179121a0a18080112140a0208010a0208010a0208010a0208010a02"
     "0802"
 )
+_NAMES_MODEL = bytes.fromhex(
+    "080812003a83020a1f0a01580a0f6c61796572732e312e77656967687412014122064d61744d756c0a1f0a01"
+    "780a0f6c61796572735f315f77656967687412016122064d61744d756c0a0e0a01410a016112015922034164"
+    "640a0e0a01410a0161120179220353756212056e616d65732a2108020801100122080000803f00000040420f"
+    "6c61796572732e312e7765696768742a210802080110012208000020410000a041420f6c61796572735f315f"
+    "7765696768745a130a0158120e0a0c080112080a0208010a0208025a130a0178120e0a0c080112080a020801"
+    "0a02080262130a0159120e0a0c080112080a0208010a02080162130a0179120e0a0c080112080a0208010a02"
+    "080142040a001012"
+)
 
 
 def _model_path(tmp_path: Path) -> Path:
@@ -529,3 +538,25 @@ def test_one_python_loop_trains_authored_and_imported_models(tmp_path: Path) -> 
     assert train(cast(_TrainableModel, imported)).flatten().tolist() == pytest.approx(
         [-5.0, 4.0], abs=1e-3
     )
+
+
+@pytest.mark.parametrize("simplify", [False, True])
+def test_names_that_differ_in_case_or_punctuation_stay_apart(
+    tmp_path: Path, simplify: bool
+) -> None:
+    path = tmp_path / "names.onnx"
+    path.write_bytes(_NAMES_MODEL)
+    model = tynx.load(path, trainable="auto", simplify=simplify)
+
+    assert model.inputs == ["X", "x"]
+    assert model.outputs == ["Y", "y"]
+    names = [name for name, _ in model.named_parameters()]
+    assert sorted(names) == ["layers.1.weight", "layers_1_weight"]
+
+    first, second = tynx.Tensor([[1.0, 1.0]]), tynx.Tensor([[1.0, 2.0]])
+    result = model(x=second, X=first)
+    assert isinstance(result, dict)
+    assert result["Y"].tolist() == [[53.0]]
+    assert result["y"].tolist() == [[-47.0]]
+    with pytest.raises(TypeError, match=r'missing required inputs \["X"\]'):
+        model(x=second)
